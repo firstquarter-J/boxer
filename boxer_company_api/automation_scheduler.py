@@ -16,6 +16,7 @@ from boxer_company.automation import (
     AutomationCycleName,
     build_default_automation_cycle_service,
 )
+from boxer_company.automation_contracts import has_complete_daily_device_round_options
 from boxer_company.automation_schedule import (
     AutomationScheduleConfig,
     AutomationScheduleCycle,
@@ -113,16 +114,7 @@ class AutomationSchedulerSettings:
         }
         if set(self.delivery_targets) != expected_targets:
             raise ValueError("automation scheduler delivery targets are invalid")
-        expected_daily_options = {
-            "autoUpdateAgent",
-            "autoUpdateBoxFree",
-            "autoUpdateBoxPaid",
-            "autoCleanupTrashCan",
-            "autoPowerOff",
-        }
-        if set(self.daily_options) != expected_daily_options or any(
-            type(value) is not bool for value in self.daily_options.values()
-        ):
+        if not has_complete_daily_device_round_options(self.daily_options):
             raise ValueError("automation scheduler daily options are invalid")
         object.__setattr__(
             self,

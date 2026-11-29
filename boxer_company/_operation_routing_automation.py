@@ -10,12 +10,22 @@ AUTO_UPDATE_OPTION_KEYS = {
     "agent": "autoUpdateAgent",
     "box_free": "autoUpdateBoxFree",
     "box_paid": "autoUpdateBoxPaid",
+    "box_all": "autoUpdateBoxAll",
 }
 AUTO_UPDATE_LABELS = {
     "agent": "에이전트",
     "box_free": "마미박스 무료병원",
     "box_paid": "마미박스 유료병원",
+    "box_all": "마미박스",
 }
+
+
+def get_daily_auto_update_labels(country: str) -> dict[str, str]:
+    if country == "us":
+        targets = ("agent", "box_all")
+    else:
+        targets = ("agent", "box_free", "box_paid")
+    return {target: AUTO_UPDATE_LABELS[target] for target in targets}
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +57,7 @@ def parse_daily_auto_update_command(question: str) -> DailyAutoUpdateCommand | N
     prefix, _, suffix = compact.partition("자동업데이트")
     targets = {"에이전트": "agent", "agent": "agent"}
     for box in ("마미박스", "박스", "mommybox", "box"):
+        # Slack은 명령만 분류하고 API는 배포 국가에 따라 무수식 대상을 해석한다.
         targets[box] = "box_qualifier_required"
         for qualifier, target in (("무료", "box_free"), ("유료", "box_paid")):
             for hospital in ("", "병원"):

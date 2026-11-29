@@ -29,6 +29,7 @@ from boxer_company.automation import (
     AutomationDelivery,
     AutomationDeliveryReceipt,
 )
+from boxer_company.automation_contracts import has_complete_daily_device_round_options
 
 
 _DELIVERY_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"
@@ -46,13 +47,6 @@ _CONTINUOUS_CYCLES = frozenset(
         "device_notification_alert",
         "sms_delivery",
     }
-)
-_DAILY_OPTION_KEYS = (
-    "autoUpdateAgent",
-    "autoUpdateBoxFree",
-    "autoUpdateBoxPaid",
-    "autoCleanupTrashCan",
-    "autoPowerOff",
 )
 
 
@@ -1093,11 +1087,7 @@ def validate_automation_trigger_admission(
         raise AutomationCycleContractError(
             "daily automation cycle key is invalid"
         )
-    trigger_options = dict(trigger.options)
-    if (
-        set(trigger_options) != set(_DAILY_OPTION_KEYS)
-        or any(type(value) is not bool for value in trigger_options.values())
-    ):
+    if not has_complete_daily_device_round_options(trigger.options):
         raise AutomationCycleContractError(
             "daily automation options are invalid"
         )

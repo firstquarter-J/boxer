@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 import hashlib
 from importlib import resources
 import re
@@ -11,7 +10,6 @@ import threading
 import time
 from typing import Any, Callable
 
-from boxer_company.utils import _display_value
 from boxer_company import settings as cs
 from boxer_company.routers.device_ssh_security import (
     _mark_company_api_mutation_attempted,
@@ -21,6 +19,8 @@ from boxer_company.routers.device_update import (
     _run_remote_ssh_command,
 )
 from boxer_company.routers.mda_graphql import (
+    _IdleAssessment,
+    _assess_mda_device_idle,
     _get_mda_device_detail,
     _send_mda_device_ping,
 )
@@ -56,17 +56,6 @@ class DeviceScannerAbiPatchError(RuntimeError):
         super().__init__(fallback_reason)
         self.user_message = str(user_message).strip()
         self.fallback_reason = str(fallback_reason).strip()
-
-
-@dataclass(frozen=True, slots=True)
-class _IdleAssessment:
-    ok: bool
-    reason: str
-    status: str
-    is_recording: bool | None
-    is_uploading: bool | None
-    updated_at: str
-    updated_epoch: float | None
 
 
 class _RemoteOutputTail:
@@ -166,23 +155,6 @@ def _build_device_scanner_abi_patch_command_message() -> str:
     )
 
 
-def _parse_mda_datetime(value: Any) -> datetime | None:
-    normalized = str(value or "").strip()
-    if not normalized:
-        return None
-    try:
-        parsed = datetime.fromisoformat(
-            normalized[:-1] + "+00:00"
-            if normalized.endswith("Z")
-            else normalized
-        )
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
-
-
 def _assess_device_idle(
     device_info: dict[str, Any] | None,
     *,
@@ -190,57 +162,15 @@ def _assess_device_idle(
     now: datetime | None = None,
     require_fresh: bool = True,
 ) -> _IdleAssessment:
-    """누락·문자열 false·부분 장비 일치를 모두 유휴로 인정하지 않는다."""
-
-    info = device_info if isinstance(device_info, dict) else {}
-    status = _display_value(info.get("deviceStatus"), default="").upper()
-    is_recording = info.get("isRecording")
-    is_uploading = info.get("isUploading")
-    updated_at = _display_value(info.get("deviceUpdatedAt"), default="")
-    parsed_updated_at = _parse_mda_datetime(updated_at)
-    reference_now = (now or datetime.now(timezone.utc)).astimezone(
-        timezone.utc
-    )
-    updated_epoch = (
-        parsed_updated_at.timestamp() if parsed_updated_at is not None else None
-    )
-    max_age_sec = max(
-        1,
-        int(cs.DEVICE_SCANNER_ABI_PATCH_STATE_MAX_AGE_SEC or 120),
-    )
-
-    reason = "ready"
-    if _display_value(info.get("deviceName"), default="") != expected_device:
-        reason = "device_identity_mismatch"
-    elif info.get("isConnected") is not True:
-        reason = "agent_disconnected"
-    elif info.get("deviceIsConnected") is not True:
-        reason = "device_disconnected"
-    elif status != "NOSESS":
-        reason = "device_not_standby"
-    elif is_recording is not False:
-        reason = "recording_state_unknown_or_active"
-    elif is_uploading is not False:
-        reason = "upload_state_unknown_or_active"
-    elif require_fresh and parsed_updated_at is None:
-        reason = "device_state_timestamp_invalid"
-    elif require_fresh:
-        age_sec = (reference_now - parsed_updated_at).total_seconds()
-        if age_sec < -30 or age_sec > max_age_sec:
-            reason = "device_state_stale"
-
-    return _IdleAssessment(
-        ok=reason == "ready",
-        reason=reason,
-        status=status,
-        is_recording=(
-            is_recording if isinstance(is_recording, bool) else None
+    return _assess_mda_device_idle(
+        device_info,
+        expected_device=expected_device,
+        now=now,
+        max_age_sec=(
+            max(1, int(cs.DEVICE_SCANNER_ABI_PATCH_STATE_MAX_AGE_SEC or 120))
+            if require_fresh
+            else None
         ),
-        is_uploading=(
-            is_uploading if isinstance(is_uploading, bool) else None
-        ),
-        updated_at=updated_at,
-        updated_epoch=updated_epoch,
     )
 
 

@@ -17,10 +17,11 @@ _COUNTRY_DEFAULTS = {
     "kr": ("ap-northeast-2", "Asia/Seoul"),
     "us": ("us-east-1", "America/Los_Angeles"),
 }
-_DAILY_OPTION_ENV_KEYS = {
+DAILY_DEVICE_ROUND_OPTION_ENV_KEYS = {
     "autoUpdateAgent": "DAILY_DEVICE_ROUND_AUTO_UPDATE_AGENT",
     "autoUpdateBoxFree": "DAILY_DEVICE_ROUND_AUTO_UPDATE_BOX_FREE",
     "autoUpdateBoxPaid": "DAILY_DEVICE_ROUND_AUTO_UPDATE_BOX_PAID",
+    "autoUpdateBoxAll": "DAILY_DEVICE_ROUND_AUTO_UPDATE_BOX_ALL",
     "autoCleanupTrashCan": "DAILY_DEVICE_ROUND_AUTO_CLEANUP_TRASHCAN",
     "autoPowerOff": "DAILY_DEVICE_ROUND_AUTO_POWER_OFF",
 }
@@ -106,13 +107,14 @@ def validate_daily_device_round_options(
     *,
     profile: DeploymentProfile | None = None,
 ) -> None:
-    """미국 순회는 에이전트 업데이트만 허용하고 한국의 기존 선택은 유지한다."""
+    """미국은 전체 병원, 한국은 병원 그룹별 앱 업데이트 옵션을 사용한다."""
 
-    if (profile or get_deployment_profile()).country == "us" and any(
-        options.get(key, False)
-        for key in _DAILY_OPTION_ENV_KEYS
-        if key != "autoUpdateAgent"
-    ):
+    country = (profile or get_deployment_profile()).country
+    if country == "us":
+        forbidden = DAILY_DEVICE_ROUND_OPTION_ENV_KEYS.keys() - {"autoUpdateAgent", "autoUpdateBoxAll"}
+    else:
+        forbidden = {"autoUpdateBoxAll"}
+    if any(options.get(key, False) for key in forbidden):
         raise ValueError("company_deployment_configuration_invalid")
 
 
@@ -192,12 +194,17 @@ def validate_deployment_settings(
     # 신규 flag는 한국에서도 오타를 거부하되 기존 설치의 기본값을 유지한다.
     sms_enabled = _sms_sending_enabled(source, profile)
     if profile.country == "kr":
+        # 기존 한국 환경 설정을 유지하면서 미국 전용 일괄 옵션만 검사한다.
+        validate_daily_device_round_options(
+            {"autoUpdateBoxAll": _enabled(source, DAILY_DEVICE_ROUND_OPTION_ENV_KEYS["autoUpdateBoxAll"])},
+            profile=profile,
+        )
         return profile
 
-    # env, 저장된 override와 실행 handler가 같은 에이전트 전용 정책을 쓴다.
+    # env, 저장된 override와 실행 handler가 같은 미국 순회 정책을 쓴다.
     _enabled(source, "DAILY_DEVICE_ROUND_ENABLED")
     validate_daily_device_round_options(
-        {option: _enabled(source, key) for option, key in _DAILY_OPTION_ENV_KEYS.items()},
+        {option: _enabled(source, key) for option, key in DAILY_DEVICE_ROUND_OPTION_ENV_KEYS.items()},
         profile=profile,
     )
     # 미국은 승인된 운영 범위만 연다. 질문이나 client flag로 확대하지 않는다.

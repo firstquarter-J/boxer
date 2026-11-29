@@ -19,6 +19,7 @@ from boxer_company.routers.device_update import (
     _agent_installer_release_valid,
     _merge_device_snapshot,
     _describe_agent_box_update_gate,
+    _is_forward_v2_box_update,
     _query_device_update_status,
     _request_device_agent_update,
     _request_device_box_update,
@@ -52,6 +53,10 @@ _DAILY_DEVICE_ROUND_HOSPITAL_SCOPE_LABELS = {
 }
 _DailyDeviceRoundProgressCallback = Callable[[str, dict[str, Any]], None]
 _AGENT_UPDATE_FAILURE_STATUSES = {"dispatch_failed", "rolled_back", "failed", "rollback_failed", "prepare_failed"}
+_BOX_UPDATE_DEFERRAL_DETAILS = {
+    "idle_deferred": "최근 유휴 상태 확인 필요",
+    "runtime_deferred": "정상 실행 중인 이전 V2 버전 확인 필요",
+}
 
 
 def _daily_device_round_timezone() -> ZoneInfo:
@@ -609,6 +614,9 @@ def _build_daily_device_round_update_plan(update_payload: dict[str, Any]) -> dic
     agent_latest = bool(agent_healthy and agent_repo_confirmed_latest)
     agent_should_update = bool(device_connected and not ssh_unavailable and (not agent_healthy or agent_repo_needs_update))
     box_already_latest = bool(latest_box_version and current_box_version == latest_box_version)
+    box_can_upgrade = not update_payload.get("safeAutomaticBox") or _is_forward_v2_box_update(
+        box_process, latest_box_version,
+    )
     agent_gate_version = _display_value(agent_gate.get("version"), default="")
 
     if not device_connected:
@@ -646,6 +654,8 @@ def _build_daily_device_round_update_plan(update_payload: dict[str, Any]) -> dic
         box_reason = "박스 최신"
     elif not bool(agent_gate.get("ok")):
         box_reason = _display_value(agent_gate.get("reason"), default="박스 업데이트 선행조건 미충족")
+    elif not box_can_upgrade:
+        box_reason = _BOX_UPDATE_DEFERRAL_DETAILS["runtime_deferred"]
     else:
         box_reason = f"박스 {current_box_version or '미확인'} -> {latest_box_version}"
 
@@ -666,7 +676,7 @@ def _build_daily_device_round_update_plan(update_payload: dict[str, Any]) -> dic
             "connected": device_connected,
             "alreadyLatest": box_already_latest,
             "gateOk": bool(agent_gate.get("ok")),
-            "shouldUpdate": bool(device_connected and latest_box_version and not box_already_latest and agent_gate.get("ok")),
+            "shouldUpdate": bool(device_connected and latest_box_version and not box_already_latest and agent_gate.get("ok") and box_can_upgrade),
             "reason": "앱 업데이트 점검 생략" if update_payload.get("agentOnly") else box_reason,
             "runtimeStatus": _display_value(box_process.get("status"), default=""),
         },
@@ -775,6 +785,8 @@ def _describe_daily_device_round_action(
             return "박스 업데이트 완료"
         if status == "dispatch_failed":
             return "박스 업데이트 실패"
+        if status in _BOX_UPDATE_DEFERRAL_DETAILS:
+            return "박스 업데이트 보류"
         return "박스 업데이트 확인 필요"
 
     if plan.get("alreadyLatest"):
@@ -912,6 +924,8 @@ def _describe_daily_device_round_route_summary(
             return "success", "업데이트 완료", f"버전 `{final_version or '미확인'}`"
         if status == "dispatch_failed":
             return "failed", "업데이트 실패", _display_value(plan.get("reason"), default="업데이트 실패")
+        if status in _BOX_UPDATE_DEFERRAL_DETAILS:
+            return "pending", "업데이트 보류", _BOX_UPDATE_DEFERRAL_DETAILS[status]
         return "check", "확인 필요", _display_value(plan.get("reason"), default="업데이트 확인 필요")
     if plan.get("alreadyLatest"):
         return "latest", "업데이트 불필요", f"버전 `{current_version or latest_version or '미확인'}`"
@@ -1305,10 +1319,13 @@ def _run_daily_device_round_for_device(
     *,
     auto_update_agent: bool = False,
     auto_update_box: bool = False,
+    safe_automatic_box: bool = False,
     auto_cleanup_trashcan: bool = False,
     auto_power_off: bool = False,
 ) -> dict[str, Any]:
     device_info = _get_mda_device_detail(device_name) or {}
+    # 기존 한국 실행과 장비 단건 요청은 기존 인자를 그대로 쓴다.
+    box_options = {"safe_automatic": True} if safe_automatic_box else {}
     agent_only = auto_update_agent and not (auto_update_box or auto_cleanup_trashcan or auto_power_off)
     if agent_only or not device_info.get("isConnected"):
         update_status_text, update_status_payload = _query_device_update_status(
@@ -1335,6 +1352,7 @@ def _run_daily_device_round_for_device(
         update_status_text, update_status_payload = _query_device_update_status(
             device_name, device_info=device_info,
             unavailable_ssh=None if (status_payload.get("ssh") or {}).get("ready") else status_payload.get("ssh") or {"ready": False},
+            **box_options,
         )
     initial_update_status_text = update_status_text
     initial_plan = _build_daily_device_round_update_plan(update_status_payload)
@@ -1356,7 +1374,7 @@ def _run_daily_device_round_for_device(
                 device_name, agent_runtime={**update_status_payload["agentRuntime"], "device": update_status_payload["device"]},
             )
         else:
-            update_status_text, update_status_payload = _query_device_update_status(device_name)
+            update_status_text, update_status_payload = _query_device_update_status(device_name, **box_options)
 
     box_plan = _build_daily_device_round_update_plan(update_status_payload)
     box_action = None
@@ -1364,12 +1382,14 @@ def _run_daily_device_round_for_device(
         box_text, box_payload = _request_device_box_update(
             f"{device_name} 장비 업데이트",
             device_name=device_name,
+            **box_options,
         )
         box_action = _build_daily_device_round_action_result(
             result_text=box_text,
             result_payload=box_payload,
         )
-        update_status_text, update_status_payload = _query_device_update_status(device_name)
+        if box_action["status"] not in _BOX_UPDATE_DEFERRAL_DETAILS:
+            update_status_text, update_status_payload = _query_device_update_status(device_name, **box_options)
 
     power_action = None
     if auto_power_off:
@@ -1499,12 +1519,14 @@ def _build_daily_device_round_summary(
     auto_update_agent: bool = False,
     auto_update_box_free: bool = False,
     auto_update_box_paid: bool = False,
+    auto_update_box_all: bool = False,
     auto_cleanup_trashcan: bool = False,
     auto_power_off: bool = False,
     progress_callback: _DailyDeviceRoundProgressCallback | None = None,
 ) -> dict[str, Any]:
     local_now = _coerce_daily_device_round_now(now)
-    hospital_scope = _daily_device_round_hospital_scope()
+    # 미국의 통합 앱 업데이트는 이전 무료병원 기본 범위에 묶이지 않는다.
+    hospital_scope = "all" if auto_update_box_all else _daily_device_round_hospital_scope()
     hospital_scope_label = _daily_device_round_hospital_scope_label(hospital_scope)
     hospital_order = _daily_device_round_hospital_order()
     candidates = _load_daily_device_round_hospital_candidates(
@@ -1537,9 +1559,10 @@ def _build_daily_device_round_summary(
             "hospitalName": "미선정",
             "deviceCount": 0,
             "autoUpdateAgent": bool(auto_update_agent),
-            "autoUpdateBox": bool(auto_update_box_free or auto_update_box_paid),
+            "autoUpdateBox": bool(auto_update_box_all or auto_update_box_free or auto_update_box_paid),
             "autoUpdateBoxFree": bool(auto_update_box_free),
             "autoUpdateBoxPaid": bool(auto_update_box_paid),
+            "autoUpdateBoxAll": bool(auto_update_box_all),
             "hospitalScope": hospital_scope,
             "hospitalCandidateScope": hospital_scope_label,
             "hospitalOrder": hospital_order,
@@ -1581,12 +1604,12 @@ def _build_daily_device_round_summary(
             ),
         }
 
-    # 에이전트 업데이트는 병원 유·무료 구분 없이 실행하고, 마미박스 업데이트는
-    # 무료(핑크바코드)/유료 플래그를 병원 단위로 골라 적용한다. 휴지통 정리와
-    # 전원 차단은 기존 운영 범위였던 무료병원에만 유지한다.
+    # 통합 옵션은 핑크바코드와 무관하게 적용한다. 한국 앱 업데이트와
+    # 휴지통 정리, 전원 차단은 기존 병원 분류를 계속 사용한다.
     hospital_is_free_barcode = hospital.get("isPinkBarcode") is not None
     auto_update_box = bool(
-        auto_update_box_free if hospital_is_free_barcode else auto_update_box_paid
+        auto_update_box_all
+        or (auto_update_box_free if hospital_is_free_barcode else auto_update_box_paid)
     )
     hospital_auto_cleanup_trashcan = bool(
         auto_cleanup_trashcan and hospital_is_free_barcode
@@ -1627,6 +1650,7 @@ def _build_daily_device_round_summary(
                     _display_value(device.get("deviceName"), default=""),
                     auto_update_agent=auto_update_agent,
                     auto_update_box=auto_update_box,
+                    **({"safe_automatic_box": True} if auto_update_box_all else {}),
                     auto_cleanup_trashcan=hospital_auto_cleanup_trashcan,
                     auto_power_off=hospital_auto_power_off,
                 )
@@ -1684,7 +1708,7 @@ def _build_daily_device_round_summary(
         if box_action:
             if box_action.get("ok"):
                 update_counts["boxUpdated"] += 1
-            else:
+            elif box_action.get("status") not in _BOX_UPDATE_DEFERRAL_DETAILS:
                 update_counts["boxUpdateFailed"] += 1
 
         cleanup = item.get("trashcanCleanup") if isinstance(item.get("trashcanCleanup"), dict) else {}
@@ -1719,10 +1743,11 @@ def _build_daily_device_round_summary(
         "deviceCount": len(device_results),
         "scheduledDeviceCount": int(hospital.get("deviceCount") or len(device_results)),
         "autoUpdateAgent": bool(auto_update_agent),
-        # autoUpdateBox는 이번 병원에 실제 적용된 값이고, Free/Paid는 요청된 원본 플래그다.
+        # autoUpdateBox는 이번 병원에 적용된 값이고, Free/Paid/All은 원래 설정이다.
         "autoUpdateBox": bool(auto_update_box),
         "autoUpdateBoxFree": bool(auto_update_box_free),
         "autoUpdateBoxPaid": bool(auto_update_box_paid),
+        "autoUpdateBoxAll": bool(auto_update_box_all),
         "hospitalFreeBarcode": bool(hospital_is_free_barcode),
         "hospitalScope": hospital_scope,
         "hospitalCandidateScope": hospital_scope_label,

@@ -18,6 +18,7 @@ from boxer_company.automation_contracts import (
     AutomationDeliveryReceipt,
     AutomationDeliveryStatus,
     AutomationProgressCallback,
+    DAILY_DEVICE_ROUND_OPTION_KEYS,
     _assert_safe_cycle_output,
     _redact_cycle_payload,
     _SENSITIVE_VALUE_PATTERN,
@@ -25,6 +26,7 @@ from boxer_company.automation_contracts import (
 )
 
 from boxer_company.daily_device_round import (
+    _BOX_UPDATE_DEFERRAL_DETAILS,
     _build_daily_device_round_blocks,
     _build_daily_device_round_summary,
     _daily_device_round_agent_outcome,
@@ -268,15 +270,7 @@ class DailyDeviceRoundCycleHandler:
     _MAX_ROUND_NUMBER = 10 ** (
         128 - len("daily_device_round:0000-00-00:18446744073709551615:round:")
     ) - 1
-    _OPTION_KEYS = frozenset(
-        {
-            "autoUpdateAgent",
-            "autoUpdateBoxFree",
-            "autoUpdateBoxPaid",
-            "autoCleanupTrashCan",
-            "autoPowerOff",
-        }
-    )
+    _OPTION_KEYS = DAILY_DEVICE_ROUND_OPTION_KEYS
 
     def validate(self, request: AutomationCycleRequest) -> None:
         unknown_options = set(request.options) - self._OPTION_KEYS
@@ -332,6 +326,7 @@ class DailyDeviceRoundCycleHandler:
             auto_update_agent=options["autoUpdateAgent"],
             auto_update_box_free=options["autoUpdateBoxFree"],
             auto_update_box_paid=options["autoUpdateBoxPaid"],
+            auto_update_box_all=options["autoUpdateBoxAll"],
             auto_cleanup_trashcan=options["autoCleanupTrashCan"],
             auto_power_off=options["autoPowerOff"],
             progress_callback=(
@@ -934,6 +929,13 @@ def _project_daily_update_presentation(
                 "statusKind": "failed",
                 "label": "업데이트 실패",
                 "summary": "업데이트 요청 실패",
+            }
+        if status in _BOX_UPDATE_DEFERRAL_DETAILS:
+            return {
+                "actionable": True,
+                "statusKind": "pending",
+                "label": "업데이트 보류",
+                "summary": _BOX_UPDATE_DEFERRAL_DETAILS[status],
             }
         return {
             "actionable": True,

@@ -437,7 +437,7 @@ def test_us_idle_scheduler_keeps_transport_owner_without_delivery_targets() -> N
     assert settings.enabled_cycles == ()
     assert settings.delivery_targets == {}
     assert settings.schedule.timezone == ZoneInfo("America/Los_Angeles")
-    assert settings.daily_options == _DAILY_OPTIONS
+    assert settings.daily_options == {**_DAILY_OPTIONS, "autoUpdateBoxAll": False}
 
 
 def test_idle_scheduler_waits_without_state_or_domain_calls(

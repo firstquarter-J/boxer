@@ -145,6 +145,22 @@ class MdaLatestDeviceVersionTests(unittest.TestCase):
         self.assertTrue(result["visibleFlag"])
 
     @patch("boxer_company.routers.mda_graphql._execute_mda_graphql")
+    def test_automatic_update_uses_only_visible_v2_releases(self, execute) -> None:
+        visible_v2 = {"versionName": "2.11.320", "visibleFlag": True}
+        other_versions = [
+            {"versionName": "2.11.321", "visibleFlag": False},
+            {"versionName": "3.2.10", "visibleFlag": True},
+        ]
+        execute.return_value = {"deviceVersions": [visible_v2, *other_versions]}
+        self.assertEqual(
+            _get_mda_latest_device_version(visible_major=2)["versionName"],
+            "2.11.320",
+        )
+        execute.return_value = {"deviceVersions": other_versions}
+        with self.assertRaisesRegex(RuntimeError, "최신 박스 버전"):
+            _get_mda_latest_device_version(visible_major=2)
+
+    @patch("boxer_company.routers.mda_graphql._execute_mda_graphql")
     def test_raises_when_no_semver_version_exists(
         self,
         mock_execute_mda_graphql,

@@ -49,7 +49,8 @@ from boxer_company_api.daily_auto_update import (
 )
 from boxer_company_api.settings import CompanyApiCallerSettings, CompanyApiSettings
 
-_DEFAULTS = {"agent": True, "box_free": True, "box_paid": False}
+_DEFAULTS = {"agent": True, "box_free": True, "box_paid": False, "box_all": False}
+_US_DEFAULTS = {**_DEFAULTS, "box_free": False}
 _TOKEN = "t" * 48
 
 
@@ -66,11 +67,11 @@ def _request(question: str, request_id: str = "command-1") -> CompanyAssistantRe
     )
 
 
-def _controller(path: Path) -> DailyAutoUpdateController:
+def _controller(path: Path, defaults: dict[str, bool] = _DEFAULTS) -> DailyAutoUpdateController:
     return DailyAutoUpdateController(
         JsonAutomationCycleStateStore(path),
         tenant_id="T1",
-        defaults=_DEFAULTS,
+        defaults=defaults,
         daily_enabled=True,
     )
 
@@ -178,6 +179,7 @@ def test_concurrent_settings_updates_preserve_each_target(state_path: Path) -> N
         for future in futures:
             future.result()
     assert _controller(state_path).read(_request("")).enabled == {
+        **_DEFAULTS,
         "agent": False,
         "box_free": False,
         "box_paid": True,
@@ -283,7 +285,7 @@ def test_us_agent_override_is_effective_but_box_enable_never_writes(
     monkeypatch.setenv("BOXER_COMPANY_COUNTRY", "us")
     monkeypatch.setenv("AWS_REGION", "us-east-1")
     monkeypatch.setenv("BOXER_COMPANY_TIMEZONE", "America/Los_Angeles")
-    defaults = {"agent": True, "box_free": False, "box_paid": False}
+    defaults = _US_DEFAULTS
     control = DailyAutoUpdateController(
         JsonAutomationCycleStateStore(state_path), tenant_id="T1", defaults=defaults, daily_enabled=True,
     )
@@ -295,8 +297,9 @@ def test_us_agent_override_is_effective_but_box_enable_never_writes(
         **options, "autoUpdateAgent": False,
     }
     before = state_path.read_bytes()
-    with pytest.raises(ValueError, match="configuration_invalid"):
-        control.set_enabled(_request("", "box-on"), target, True)
+    for enabled in (True, False):
+        with pytest.raises(ValueError, match="configuration_invalid"):
+            control.set_enabled(_request("", "cross-country-box"), target, enabled)
     assert state_path.read_bytes() == before
     control.set_enabled(_request("", "agent-on"), "agent", True)
     assert control.read(_request("")).enabled == defaults
@@ -315,7 +318,7 @@ def test_us_existing_box_override_blocks_read_and_resolution_without_overwrite(
     monkeypatch.setenv("BOXER_COMPANY_TIMEZONE", "America/Los_Angeles")
     control = DailyAutoUpdateController(
         JsonAutomationCycleStateStore(state_path), tenant_id="T1",
-        defaults={"agent": True, "box_free": False, "box_paid": False}, daily_enabled=True,
+        defaults=_US_DEFAULTS, daily_enabled=True,
     )
     with pytest.raises(ValueError, match="configuration_invalid"):
         control.read(_request(""))
@@ -324,12 +327,37 @@ def test_us_existing_box_override_blocks_read_and_resolution_without_overwrite(
     assert state_path.read_bytes() == before
 
 
-def test_us_defaults_use_injected_profile_and_reject_box_updates() -> None:
+def test_us_defaults_use_injected_profile_and_allow_only_ungrouped_box_updates() -> None:
     env = {"BOXER_COMPANY_COUNTRY": "us", "DAILY_DEVICE_ROUND_AUTO_UPDATE_AGENT": "true"}
-    assert load_daily_auto_update_defaults(env) == {"agent": True, "box_free": False, "box_paid": False}
+    assert load_daily_auto_update_defaults(env) == _US_DEFAULTS
+    assert load_daily_auto_update_defaults({**env, "DAILY_DEVICE_ROUND_AUTO_UPDATE_BOX_ALL": "true"}) == {
+        **_US_DEFAULTS, "box_all": True,
+    }
     for key in ("DAILY_DEVICE_ROUND_AUTO_UPDATE_BOX_FREE", "DAILY_DEVICE_ROUND_AUTO_UPDATE_BOX_PAID"):
         with pytest.raises(ValueError, match="configuration_invalid"):
             load_daily_auto_update_defaults({**env, key: "true"})
+
+
+def test_us_box_toggle_round_trips_to_scheduler(state_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BOXER_COMPANY_COUNTRY", "us")
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("BOXER_COMPANY_TIMEZONE", "America/Los_Angeles")
+    store = JsonAutomationCycleStateStore(state_path)
+    options = {"autoUpdateAgent": True, "autoUpdateBoxAll": False}
+    for enabled in (True, False):
+        control = DailyAutoUpdateController(store, tenant_id="T1", defaults=_US_DEFAULTS, daily_enabled=True)
+        control.set_enabled(_request("", f"all-{enabled}"), "box_all", enabled)
+        assert control.read(_request("")).enabled == {**_US_DEFAULTS, "box_all": enabled}
+        assert resolve_daily_auto_update_options(store, "T1", options) == {**options, "autoUpdateBoxAll": enabled}
+    validate_automation_delivery_state(store)
+
+
+def test_kr_rejects_us_box_toggle(state_path: Path) -> None:
+    before = state_path.read_bytes()
+    for enabled in (True, False):
+        with pytest.raises(ValueError, match="configuration_invalid"):
+            _controller(state_path).set_enabled(_request(""), "box_all", enabled)
+    assert state_path.read_bytes() == before
 
 
 @pytest.mark.parametrize(
@@ -407,9 +435,20 @@ def test_control_rejects_non_scheduler_scope(state_path: Path, changes: dict) ->
         )
 
 
+@pytest.mark.parametrize(
+    "country,question,target,enabled",
+    [
+        ("kr", "마미박스 무료병원 자동 업데이트 꺼", "box_free", False),
+        ("us", "마미박스 자동 업데이트 켜", "box_all", True),
+    ],
+)
 def test_http_turn_permissions_dispatch_replay_and_slack_contract(
     state_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    country: str,
+    question: str,
+    target: str,
+    enabled: bool,
 ) -> None:
     # 실제 factory·HTTP 경계를 통과하되 장비/Slack/LLM provider는 호출하지 않는다.
     # 로컬 권한·replay 검증을 개발 환경의 S3 복구 설정에서 분리하고 외부 복구도 금지한다.
@@ -422,10 +461,15 @@ def test_http_turn_permissions_dispatch_replay_and_slack_contract(
         "boxer.observability.request_log._restore_request_log_from_s3",
         restore,
     )
+    defaults = _DEFAULTS
+    if country == "us":
+        monkeypatch.setenv("BOXER_COMPANY_COUNTRY", "us")
+        monkeypatch.setenv("AWS_REGION", "us-east-1")
+        monkeypatch.setenv("BOXER_COMPANY_TIMEZONE", "America/Los_Angeles")
+        defaults = _US_DEFAULTS
+    control = _controller(state_path, defaults)
     with patch("boxer_company.assistant.factory.core_settings.LLM_PROVIDER", ""):
-        runtime = create_company_assistant_runtime(
-            daily_auto_update_control=_controller(state_path)
-        )
+        runtime = create_company_assistant_runtime(daily_auto_update_control=control)
     caller = CompanyApiCallerSettings(
         caller_id="slack-test",
         token=_TOKEN,
@@ -442,16 +486,25 @@ def test_http_turn_permissions_dispatch_replay_and_slack_contract(
         request_log_enabled=True,
         request_log_path=str(state_path.with_name("requests.db")),
     )
+    if country == "us":
+        settings = replace(
+            settings,
+            deployment_country="us",
+            deployment_aws_region="us-east-1",
+            deployment_timezone_name="America/Los_Angeles",
+        )
     payload = {
         "tenantId": "T1",
         "actorId": "U1",
         "channel": "slack",
         "conversationId": "C1",
-        "question": "마미박스 무료병원 자동 업데이트 꺼",
+        "question": question,
         "locale": "ko",
         "contextEntries": [],
     }
     headers = {"Authorization": f"Bearer {_TOKEN}", "X-Request-ID": "http-control-1"}
+    if country == "us":
+        headers["X-Boxer-Country"] = "us"
     for allowed, status in ((False, 403), (True, 200)):
         current = (
             settings
@@ -463,9 +516,12 @@ def test_http_turn_permissions_dispatch_replay_and_slack_contract(
                 ),
             )
         )
-        app = create_company_api_app(
-            settings=current, assistant_runtime=runtime, readiness_probe=lambda: True
-        )
+        # 실제 운영은 프로세스 시작 전에 국가별 provider를 불러온다. 테스트는
+        # 한 프로세스에서 두 배포를 검증하므로 해당 스냅샷 검증만 대체한다.
+        with patch("boxer_company_api.app._deployment_matches_process", return_value=True):
+            app = create_company_api_app(
+                settings=current, assistant_runtime=runtime, readiness_probe=lambda: True
+            )
         with TestClient(app) as client:
             response = client.post(
                 "/internal/v1/assistant/turns", headers=headers, json=payload
@@ -474,6 +530,7 @@ def test_http_turn_permissions_dispatch_replay_and_slack_contract(
             if allowed:
                 assert response.json()["route"] == DAILY_AUTO_UPDATE_ROUTE
                 assert response.json()["outcome"] == "answered"
+                assert control.read(_request("")).enabled == {**defaults, target: enabled}
                 before = state_path.read_bytes()
                 replay = client.post(
                     "/internal/v1/assistant/turns", headers=headers, json=payload
@@ -489,5 +546,5 @@ def test_http_turn_permissions_dispatch_replay_and_slack_contract(
                     == DAILY_AUTO_UPDATE_ROUTE
                 )
             else:
-                assert _controller(state_path).read(_request("")).enabled == _DEFAULTS
+                assert control.read(_request("")).enabled == defaults
     restore.assert_not_called()
