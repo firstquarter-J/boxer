@@ -20,6 +20,26 @@ AutomationCycleOutcome = Literal["completed", "no_change"]
 AutomationDeliveryStatus = Literal["sent", "failed"]
 AutomationProgressCallback = Callable[[Mapping[str, Any]], None]
 
+# 기존 scheduler 입력은 전체 앱 업데이트 옵션 없이도 계속 읽는다.
+_DAILY_DEVICE_ROUND_REQUIRED_OPTIONS = frozenset({
+    "autoUpdateAgent",
+    "autoUpdateBoxFree",
+    "autoUpdateBoxPaid",
+    "autoCleanupTrashCan",
+    "autoPowerOff",
+})
+DAILY_DEVICE_ROUND_OPTION_KEYS = _DAILY_DEVICE_ROUND_REQUIRED_OPTIONS | {
+    "autoUpdateBoxAll",
+}
+
+
+def has_complete_daily_device_round_options(options: Mapping[str, Any]) -> bool:
+    return (
+        _DAILY_DEVICE_ROUND_REQUIRED_OPTIONS <= options.keys() <= DAILY_DEVICE_ROUND_OPTION_KEYS
+        and all(type(value) is bool for value in options.values())
+    )
+
+
 _AUTOMATION_CYCLE_NAMES = frozenset(
     {
         "weekly_recordings",

@@ -1408,6 +1408,34 @@ class DailyDeviceRoundSummaryTests(unittest.TestCase):
             auto_power_off=False,
         )
 
+    @patch("boxer_company.daily_device_round._run_daily_device_round_for_device")
+    @patch("boxer_company.daily_device_round._load_daily_device_round_devices")
+    @patch("boxer_company.daily_device_round._load_daily_device_round_hospital_candidates")
+    def test_all_scope_updates_both_hospital_types_and_reports_idle_deferral(
+        self, load_candidates, load_devices, process_device,
+    ) -> None:
+        load_devices.return_value = [{"deviceName": "MB2-C00010"}]
+        process_device.return_value = {
+            "overallLabel": "정상",
+            "initialPlan": {"box": {"shouldUpdate": True}},
+            "finalPlan": {"box": {"shouldUpdate": True}},
+            "boxAction": {"ok": False, "status": "idle_deferred"},
+        }
+        for marker in (None, "2026-06-01"):
+            with self.subTest(pink_barcode=marker):
+                load_candidates.return_value = [
+                    {"hospitalSeq": 30, "hospitalName": "미국 병원", "isPinkBarcode": marker},
+                ]
+                summary = rounder._build_daily_device_round_summary(auto_update_box_all=True)
+
+                self.assertEqual(load_candidates.call_args.kwargs["hospital_scope"], "all")
+                self.assertTrue(summary["autoUpdateBoxAll"])
+                self.assertTrue(summary["autoUpdateBox"])
+                self.assertTrue(process_device.call_args.kwargs["auto_update_box"])
+                self.assertTrue(process_device.call_args.kwargs["safe_automatic_box"])
+                self.assertEqual(summary["updateCounts"]["boxCandidates"], 1)
+                self.assertEqual(summary["updateCounts"]["boxUpdateFailed"], 0)
+
     def test_formats_report_with_hospital_label_and_multiline_device_lines(self) -> None:
         report_text = rounder._format_daily_device_round_report(
             {

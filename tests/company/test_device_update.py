@@ -1,6 +1,7 @@
 import json
 import shlex
 import unittest
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 from boxer_company.operation_routing import (
@@ -17,8 +18,10 @@ from boxer_company.routers.device_update import (
     _AGENT_INSTALLER_CLI,
     _AGENT_INSTALLER_SETUP_COMMAND,
     _build_device_update_activity_input,
+    _confirm_fresh_box_update_idle,
     _DeviceSshOpenBudget,
     _dispatch_device_agent_install_script,
+    _is_forward_v2_box_update,
     _parse_agent_installer_result,
     _parse_agent_repo_state,
     _query_device_update_status,
@@ -57,6 +60,88 @@ class DeviceUpdateRoutingTests(unittest.TestCase):
 
 
 class DeviceUpdateExecutionTests(unittest.TestCase):
+    @patch("boxer_company.routers.device_update._wait_for_box_update_completion")
+    @patch("boxer_company.routers.device_update._update_mda_device_box")
+    @patch("boxer_company.routers.device_update._send_mda_device_ping")
+    @patch("boxer_company.routers.device_update._read_agent_runtime_state")
+    @patch("boxer_company.routers.device_update._read_box_runtime_state")
+    @patch("boxer_company.routers.device_update._get_mda_latest_device_version")
+    @patch("boxer_company.routers.device_update._get_mda_device_detail")
+    def test_automatic_update_requires_current_idle_state_before_dispatch(
+        self, get_device, get_latest, read_box, read_agent, send_ping, dispatch, wait,
+    ) -> None:
+        device_name = "MB2-C00419"
+        now = datetime.now(UTC)
+        previous = {
+            "deviceName": device_name,
+            "isConnected": True,
+            "deviceIsConnected": True,
+            "deviceStatus": "NOSESS",
+            "isRecording": False,
+            "isUploading": False,
+            "deviceUpdatedAt": (now - timedelta(seconds=180)).isoformat(),
+        }
+        current = {**previous, "deviceUpdatedAt": now.isoformat()}
+        get_latest.return_value = {"versionName": "2.11.320"}
+        read_box.return_value = {
+            "ssh": {"ready": True},
+            "process": {"name": "mommybox-v2", "status": "online", "version": "2.11.316"},
+        }
+        read_agent.return_value = {
+            "ssh": {"ready": True},
+            "process": {"name": "mommybox-agent", "status": "online", "version": "2.0.4"},
+        }
+        send_ping.return_value = {"status": True}
+        dispatch.return_value = {"status": True}
+        wait.return_value = {"ok": True, "status": "completed"}
+
+        # ping 전에는 유휴였더라도 응답 시점의 활동 상태를 확인한다.
+        for changes in (
+            {"isRecording": True},
+            {"isUploading": None},
+            {"deviceStatus": "SESSION"},
+            {"deviceIsConnected": False},
+        ):
+            with self.subTest(changes=changes):
+                get_device.side_effect = [previous, previous, {**current, **changes}]
+                _, payload = _request_device_box_update(f"{device_name} 박스 업데이트", safe_automatic=True)
+                self.assertEqual(payload["wait"]["status"], "idle_deferred")
+                dispatch.assert_not_called()
+
+        get_device.side_effect = [previous, previous, current]
+        _, payload = _request_device_box_update(f"{device_name} 박스 업데이트", safe_automatic=True)
+        get_latest.assert_called_with(visible_major=2)
+        dispatch.assert_called_once_with(device_name, version="2.11.320", silent=False)
+        self.assertEqual(payload["wait"]["status"], "completed")
+
+    @patch("boxer_company.routers.device_update.time.monotonic", side_effect=[0, 0, 11, 11])
+    @patch("boxer_company.routers.device_update._send_mda_device_ping", return_value={"status": True})
+    @patch("boxer_company.routers.device_update._get_mda_device_detail")
+    def test_automatic_idle_confirmation_rejects_unchanged_timestamp(self, get_device, send_ping, monotonic) -> None:
+        device_name = "MB2-C00419"
+        get_device.return_value = {
+            "deviceName": device_name,
+            "isConnected": True,
+            "deviceIsConnected": True,
+            "deviceStatus": "NOSESS",
+            "isRecording": False,
+            "isUploading": False,
+            "deviceUpdatedAt": datetime.now(UTC).isoformat(),
+        }
+        self.assertEqual(
+            _confirm_fresh_box_update_idle(device_name),
+            "device_ping_state_not_refreshed",
+        )
+        send_ping.assert_called_once_with(device_name)
+
+    def test_automatic_update_requires_online_v2_and_strictly_newer_target(self) -> None:
+        self.assertTrue(_is_forward_v2_box_update(
+            {"version": "2.11.316", "status": "online"}, "2.11.320",
+        ))
+        for version, status in (("2.11.321", "online"), ("3.2.0", "online"), ("2.11.316", "stopped")):
+            with self.subTest(version=version, status=status):
+                self.assertFalse(_is_forward_v2_box_update({"version": version, "status": status}, "2.11.320"))
+
     def test_parses_agent_repo_state_with_package_version(self) -> None:
         parsed = _parse_agent_repo_state(
             "\n".join(

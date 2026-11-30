@@ -12,6 +12,7 @@ from boxer_company._operation_routing_automation import AUTO_UPDATE_OPTION_KEYS
 from boxer_company.assistant.contracts import CompanyAssistantRequest
 from boxer_company.assistant.daily_auto_update_route import DailyAutoUpdateStatus
 from boxer_company.deployment import (
+    DAILY_DEVICE_ROUND_OPTION_ENV_KEYS,
     load_deployment_profile,
     validate_daily_device_round_options,
 )
@@ -21,11 +22,6 @@ from boxer_company_api.automation import (
 )
 
 _CONTROL_KIND = "daily_auto_update_control"
-_ENV_KEYS = {
-    "agent": "DAILY_DEVICE_ROUND_AUTO_UPDATE_AGENT",
-    "box_free": "DAILY_DEVICE_ROUND_AUTO_UPDATE_BOX_FREE",
-    "box_paid": "DAILY_DEVICE_ROUND_AUTO_UPDATE_BOX_PAID",
-}
 
 
 def load_daily_auto_update_defaults(
@@ -33,7 +29,8 @@ def load_daily_auto_update_defaults(
 ) -> dict[str, bool]:
     source = os.environ if env is None else env
     values: dict[str, bool] = {}
-    for target, key in _ENV_KEYS.items():
+    for target, option in AUTO_UPDATE_OPTION_KEYS.items():
+        key = DAILY_DEVICE_ROUND_OPTION_ENV_KEYS[option]
         raw = str(source.get(key, "")).strip().lower()
         if raw not in {"", "0", "false", "no", "off", "1", "true", "yes", "on"}:
             raise ValueError("daily auto update default is invalid")
@@ -171,8 +168,9 @@ class DailyAutoUpdateController:
         self._check_request(request)
         if target not in AUTO_UPDATE_OPTION_KEYS or type(enabled) is not bool:
             raise ValueError("daily auto update target is invalid")
-        # 저장 전에 검사해 거부된 미국 앱 업데이트 요청은 상태 파일도 바꾸지 않는다.
-        validate_daily_device_round_options({AUTO_UPDATE_OPTION_KEYS[target]: enabled})
+        # 끄기 요청도 해당 국가에 존재하는 대상만 저장한다. 과거에 저장된
+        # 다른 국가의 꺼짐 값은 상태를 읽을 때 계속 허용한다.
+        validate_daily_device_round_options({AUTO_UPDATE_OPTION_KEYS[target]: True})
         key = _control_key(self._tenant_id)
 
         def update(

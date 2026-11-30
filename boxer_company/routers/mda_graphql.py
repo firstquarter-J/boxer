@@ -1,3 +1,5 @@
+from dataclasses import dataclass
+from datetime import UTC, datetime
 import hashlib
 import json
 import threading
@@ -476,6 +478,90 @@ def _normalize_mda_device_detail(row: dict[str, Any], *, device_name: str) -> di
     }
 
 
+@dataclass(frozen=True, slots=True)
+class _IdleAssessment:
+    ok: bool
+    reason: str
+    status: str
+    is_recording: bool | None
+    is_uploading: bool | None
+    updated_at: str
+    updated_epoch: float | None
+
+
+
+def _parse_mda_datetime(value: Any) -> datetime | None:
+    normalized = str(value or "").strip()
+    if not normalized:
+        return None
+    try:
+        parsed = datetime.fromisoformat(
+            normalized[:-1] + "+00:00"
+            if normalized.endswith("Z")
+            else normalized
+        )
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _assess_mda_device_idle(
+    device_info: dict[str, Any] | None,
+    *,
+    expected_device: str,
+    now: datetime | None = None,
+    max_age_sec: int | None = 120,
+) -> _IdleAssessment:
+    """일치하는 장비의 온라인, 유휴 상태를 확인하고 필요하면 시각도 검증한다."""
+
+    info = device_info if isinstance(device_info, dict) else {}
+    status = _display_value(info.get("deviceStatus"), default="").upper()
+    is_recording = info.get("isRecording")
+    is_uploading = info.get("isUploading")
+    updated_at = _display_value(info.get("deviceUpdatedAt"), default="")
+    parsed_updated_at = _parse_mda_datetime(updated_at)
+    reference_now = (now or datetime.now(UTC)).astimezone(UTC)
+    updated_epoch = (
+        parsed_updated_at.timestamp() if parsed_updated_at is not None else None
+    )
+
+    reason = "ready"
+    if _display_value(info.get("deviceName"), default="") != expected_device:
+        reason = "device_identity_mismatch"
+    elif info.get("isConnected") is not True:
+        reason = "agent_disconnected"
+    elif info.get("deviceIsConnected") is not True:
+        reason = "device_disconnected"
+    elif status != "NOSESS":
+        reason = "device_not_standby"
+    elif is_recording is not False:
+        reason = "recording_state_unknown_or_active"
+    elif is_uploading is not False:
+        reason = "upload_state_unknown_or_active"
+    elif max_age_sec is not None and parsed_updated_at is None:
+        reason = "device_state_timestamp_invalid"
+    elif max_age_sec is not None:
+        age_sec = (reference_now - parsed_updated_at).total_seconds()
+        if age_sec < -30 or age_sec > max_age_sec:
+            reason = "device_state_stale"
+
+    return _IdleAssessment(
+        ok=reason == "ready",
+        reason=reason,
+        status=status,
+        is_recording=(
+            is_recording if isinstance(is_recording, bool) else None
+        ),
+        is_uploading=(
+            is_uploading if isinstance(is_uploading, bool) else None
+        ),
+        updated_at=updated_at,
+        updated_epoch=updated_epoch,
+    )
+
+
 def _get_mda_device_detail(device_name: str) -> dict[str, Any] | None:
     data = _execute_mda_graphql(
         _PAGINATED_DEVICES_QUERY,
@@ -742,7 +828,7 @@ def _parse_semver_parts(version: Any) -> tuple[int, int, int] | None:
     return int(parts[0]), int(parts[1]), int(parts[2])
 
 
-def _get_mda_latest_device_version() -> dict[str, Any]:
+def _get_mda_latest_device_version(*, visible_major: int | None = None) -> dict[str, Any]:
     data = _execute_mda_graphql(_DEVICE_VERSIONS_QUERY, {})
     rows = data.get("deviceVersions")
     if not isinstance(rows, list):
@@ -759,6 +845,9 @@ def _get_mda_latest_device_version() -> dict[str, Any]:
         if parts is None:
             continue
         is_visible = bool(row.get("visibleFlag"))
+        # 미국 앱 순회는 MDA에서 공개한 지정 세대의 릴리즈만 설치한다.
+        if visible_major is not None and (parts[0] != visible_major or not is_visible):
+            continue
         if (
             best_parts is None
             or (is_visible and not best_visible)

@@ -8,7 +8,7 @@ import logging
 import re
 import shlex
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,6 +22,7 @@ from boxer_company.routers.device_ssh_security import (
 )
 from boxer_company.routers.device_status_probe import _connect_runtime_probe, _parse_pm2_processes
 from boxer_company.routers.mda_graphql import (
+    _assess_mda_device_idle,
     _get_mda_device_agent_ssh,
     _get_mda_device_detail,
     _get_mda_latest_device_version,
@@ -84,6 +85,7 @@ _AGENT_INSTALLER_ACTIVE_STATUS_COMMAND = (
 _AGENT_UPDATE_REQUEST_PATTERN = re.compile(r"^[a-f0-9]{32}$")
 _AGENT_UPDATE_REVISION_PATTERN = re.compile(r"^[a-f0-9]{40}$")
 _BOX_UPDATE_WAIT_TIMEOUT_SEC = 300
+_BOX_UPDATE_IDLE_REFRESH_TIMEOUT_SEC = 10
 _AGENT_UPDATE_WAIT_TIMEOUT_SEC = max(300, int(cs.DEVICE_AGENT_UPDATE_WAIT_TIMEOUT_SEC or 600))
 _AGENT_INSTALL_SCRIPT_TIMEOUT_SEC = max(120, _AGENT_UPDATE_WAIT_TIMEOUT_SEC)
 _DEVICE_POWER_OFF_WAIT_TIMEOUT_SEC = max(15, int(cs.DEVICE_POWER_OFF_WAIT_TIMEOUT_SEC or 60))
@@ -1168,19 +1170,76 @@ def _build_device_update_started_notice(result_payload: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _latest_box_version_for_update(*, safe_automatic: bool) -> dict[str, Any]:
+    # 미국 자동 순회의 계획과 실행에서 동일한 공개 V2 릴리즈를 선택한다.
+    if safe_automatic:
+        return _get_mda_latest_device_version(visible_major=2)
+    return _get_mda_latest_device_version()
+
+
+def _is_forward_v2_box_update(process: Mapping[str, Any], latest_version: str) -> bool:
+    current_parts = _parse_semver_parts(process.get("version"))
+    latest_parts = _parse_semver_parts(latest_version)
+    return (
+        _display_value(process.get("status"), default="").strip().lower() == "online"
+        and current_parts is not None
+        and latest_parts is not None
+        and current_parts[0] == latest_parts[0] == 2
+        and current_parts < latest_parts
+    )
+
+
+def _confirm_fresh_box_update_idle(device_name: str) -> str:
+    """직전 ping 이후 새로 확인한 MDA 상태에서만 업데이트를 허용한다."""
+
+    try:
+        previous = _assess_mda_device_idle(
+            _get_mda_device_detail(device_name),
+            expected_device=device_name,
+            max_age_sec=None,
+        )
+        if not previous.ok:
+            return previous.reason
+        if previous.updated_epoch is None:
+            return "device_state_timestamp_invalid"
+        if _send_mda_device_ping(device_name).get("status") is not True:
+            return "device_ping_failed"
+
+        deadline = time.monotonic() + _BOX_UPDATE_IDLE_REFRESH_TIMEOUT_SEC
+        while time.monotonic() < deadline:
+            current = _assess_mda_device_idle(
+                _get_mda_device_detail(device_name),
+                expected_device=device_name,
+                max_age_sec=_BOX_UPDATE_IDLE_REFRESH_TIMEOUT_SEC,
+            )
+            if current.updated_epoch is not None and current.updated_epoch > previous.updated_epoch:
+                if time.monotonic() >= deadline:
+                    break
+                return "" if current.ok else current.reason
+            if not current.ok and current.reason != "device_state_stale":
+                return current.reason
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(1, remaining))
+    except (RuntimeError, OSError, ValueError):
+        return "device_state_refresh_failed"
+    return "device_ping_state_not_refreshed"
+
+
 def _request_device_box_update(
     question: str,
     device_name: str | None = None,
     on_dispatched: _DeviceUpdateDispatchNoticeFn | None = None,
     *,
     resend_ssh_open: bool = True,
+    safe_automatic: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     normalized_device_name = _resolve_update_device_name(question, device_name)
     if _extract_requested_update_version(question):
         raise ValueError("박스 업데이트는 최신만 지원해. 예: `MB2-C00419 박스 업데이트`")
 
     device_info = _get_mda_device_detail(normalized_device_name)
-    latest_device_version = _get_mda_latest_device_version()
+    latest_device_version = _latest_box_version_for_update(safe_automatic=safe_automatic)
     latest_version = _display_value(latest_device_version.get("versionName"), default="")
     snapshot = _build_device_snapshot(normalized_device_name, device_info)
     # 명시적으로 재전송을 끈 호출만 precheck와 완료 poll이 예산을 공유한다.
@@ -1266,6 +1325,20 @@ def _request_device_box_update(
         lines.append(f"• 안내: {_display_value(agent_gate.get('reason'), default='에이전트 2.0 이상이 필요해')}")
         lines.append(f"• 조치: 먼저 `{normalized_device_name} 에이전트 업데이트`를 실행해")
         return "\n".join(lines), payload
+
+    if safe_automatic:
+        # 확인된 V2 앱에 한해 앞으로만 갱신하고, 전송 직전 장비 상태를 읽는다.
+        if not _is_forward_v2_box_update(pre_process, latest_version):
+            payload["wait"] = {"ok": False, "status": "runtime_deferred"}
+            lines.append("• 결과: *업데이트 보류*")
+            lines.append("• 안내: 현재 앱이 정상 실행 중인 이전 V2 버전인지 확인해줘")
+            return "\n".join(lines), payload
+        idle_reason = _confirm_fresh_box_update_idle(normalized_device_name)
+        if idle_reason:
+            payload["wait"] = {"ok": False, "status": "idle_deferred", "reason": idle_reason}
+            lines.append("• 결과: *업데이트 보류*")
+            lines.append("• 안내: 장비의 최근 유휴 상태를 확인하지 못했어")
+            return "\n".join(lines), payload
 
     dispatch_result = _update_mda_device_box(normalized_device_name, version=latest_version, silent=False)
     payload["dispatch"] = dispatch_result
@@ -1575,6 +1648,7 @@ def _query_device_update_status(
     agent_only: bool = False,
     device_info: dict[str, Any] | None = None,
     unavailable_ssh: dict[str, Any] | None = None,
+    safe_automatic: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     normalized_device_name = str(device_name or "").strip()
     if not normalized_device_name:
@@ -1586,7 +1660,10 @@ def _query_device_update_status(
     device_info = device_info if nightly else _get_mda_device_detail(normalized_device_name)
     if nightly and not bool((device_info or {}).get("isConnected")):
         unavailable_ssh = {"ready": False, "reason": "device_offline"}
-    latest_device_version = {} if agent_only or unavailable_ssh is not None else _get_mda_latest_device_version()
+    latest_device_version = (
+        {} if agent_only or unavailable_ssh is not None
+        else _latest_box_version_for_update(safe_automatic=safe_automatic)
+    )
     latest_version = _display_value(latest_device_version.get("versionName"), default="")
     # 재전송 제한 호출만 두 runtime 조회가 한 open 예산을 공유한다.
     ssh_open_budget = (
@@ -1631,6 +1708,8 @@ def _query_device_update_status(
         "agentGate": agent_gate,
         "agentOnly": agent_only,
     }
+    if safe_automatic:
+        payload["safeAutomaticBox"] = True
     return (
         _render_device_update_status_result(
             device_name=normalized_device_name,

@@ -305,6 +305,7 @@ def test_daily_cycle_reuses_sync_domain_once_and_redacts_raw_error(
                 "autoUpdateAgent": True,
                 "autoUpdateBoxFree": False,
                 "autoUpdateBoxPaid": False,
+                "autoUpdateBoxAll": country == "us",
                 "autoCleanupTrashCan": country == "kr",
                 "autoPowerOff": False,
             },
@@ -315,6 +316,7 @@ def test_daily_cycle_reuses_sync_domain_once_and_redacts_raw_error(
     assert calls[0]["auto_update_agent"] is True
     assert calls[0]["auto_update_box_free"] is False
     assert calls[0]["auto_update_box_paid"] is False
+    assert calls[0]["auto_update_box_all"] is (country == "us")
     assert calls[0]["auto_cleanup_trashcan"] is (country == "kr")
     assert calls[0]["auto_power_off"] is False
     assert result.cursor["processedHospitalSeqs"] == [21, 22]

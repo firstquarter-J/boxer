@@ -1,7 +1,18 @@
+from boxer_company._operation_routing_automation import get_daily_auto_update_labels
+from boxer_company.deployment import get_deployment_profile
+
 _PUBLIC_EXAMPLE_BARCODE = "12345678910"
 
 
 def _build_usage_help_response() -> str:
+    country = get_deployment_profile().country
+    update_labels = get_daily_auto_update_labels(country)
+    agent_label = update_labels.pop("agent")
+    update_scope = (
+        "마미박스 설정은 미국 순회 대상 전체에 적용돼"
+        if country == "us"
+        else "마미박스는 무료, 유료 병원을 구분해서 요청해줘"
+    )
     return "\n".join(
         [
             "*사용법*",
@@ -85,14 +96,13 @@ def _build_usage_help_response() -> str:
             "• `MB2-C00419 업데이트 상태`",
             "• `MB2-C00419 장비 종료`",
             "• `데일리 자동 업데이트 상태`",
-            "• `마미박스 무료병원 자동 업데이트 켜`",
-            "• `마미박스 무료병원 자동 업데이트 꺼`",
-            "• `마미박스 유료병원 자동 업데이트 켜`",
-            "• `마미박스 유료병원 자동 업데이트 꺼`",
-            "• `에이전트 자동 업데이트 켜`",
-            "• `에이전트 자동 업데이트 꺼`",
+            *(
+                f"• `{label} 자동 업데이트 {action}`"
+                for label in (*update_labels.values(), agent_label)
+                for action in ("켜", "꺼")
+            ),
             # 장비 즉시 업데이트와 다음 순회에 적용할 설정 변경을 구별한다.
-            "자동 업데이트 설정은 다음 병원 순회부터 적용돼. 마미박스는 무료·유료 병원을 구분해서 요청해줘",
+            f"자동 업데이트 설정은 다음 병원 순회부터 적용돼. {update_scope}",
             "",
             "*구조화 조회*",
             "• `2026년 병원 개수`",

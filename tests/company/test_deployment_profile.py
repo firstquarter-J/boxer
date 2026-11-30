@@ -171,6 +171,13 @@ class DeploymentProfileTests(unittest.TestCase):
             profile=load_deployment_profile({}),
         )
 
+    def test_ungrouped_box_updates_are_us_only(self) -> None:
+        flag = "DAILY_DEVICE_ROUND_AUTO_UPDATE_BOX_ALL"
+        self.assertEqual(validate_deployment_settings(self._us_env(**{flag: "true"}), role="slack").country, "us")
+        for value in ("true", "typo"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "configuration_invalid"):
+                validate_deployment_settings({flag: value}, role="api")
+
     def test_us_daily_uses_existing_la_overnight_window_across_dst(self) -> None:
         settings = load_automation_scheduler_settings(self._us_env(
             BOXER_COMPANY_TIMEZONE="America/Los_Angeles",
@@ -196,6 +203,7 @@ class DeploymentProfileTests(unittest.TestCase):
         self.assertEqual(settings.delivery_targets["daily_device_round"].channel_id, "C0CGU9T9EGP")
         self.assertEqual(settings.daily_options, {
             "autoUpdateAgent": True, "autoUpdateBoxFree": False, "autoUpdateBoxPaid": False,
+            "autoUpdateBoxAll": False,
             "autoCleanupTrashCan": False, "autoPowerOff": False,
         })
 
