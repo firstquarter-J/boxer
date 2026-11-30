@@ -1,3 +1,6 @@
+import ssl
+from functools import cache
+from pathlib import Path
 from typing import Any
 
 from boxer.core import settings as s
@@ -11,11 +14,20 @@ def _load_pymysql() -> Any:
     return pymysql
 
 
+@cache
+def _rds_tls_context() -> ssl.SSLContext:
+    # AWS의 공개 RDS CA를 한 번 로드하고 연결마다 서버 인증서와 호스트명을 검증한다.
+    return ssl.create_default_context(cafile=Path(__file__).with_name("global-bundle.pem"))
+
+
 def _create_db_connection(timeout_sec: int | None = None) -> Any:
     pymysql = _load_pymysql()
     actual_timeout = max(1, timeout_sec if timeout_sec is not None else s.DB_QUERY_TIMEOUT_SEC)
+    # DNS의 마지막 점은 RDS 인증서의 호스트명에 포함되지 않는다.
+    rds_hostname = s.DB_HOST.removesuffix(".")
+    is_rds = rds_hostname.lower().endswith(".rds.amazonaws.com")
     connection = pymysql.connect(
-        host=s.DB_HOST,
+        host=rds_hostname if is_rds else s.DB_HOST,
         port=s.DB_PORT,
         user=s.DB_USERNAME,
         password=s.DB_PASSWORD,
@@ -26,6 +38,8 @@ def _create_db_connection(timeout_sec: int | None = None) -> Any:
         charset="utf8mb4",
         autocommit=True,
         cursorclass=pymysql.cursors.DictCursor,
+        ssl=_rds_tls_context() if is_rds else None,
+        ssl_disabled=not is_rds,
     )
     try:
         with connection.cursor() as cursor:

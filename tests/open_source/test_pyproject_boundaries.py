@@ -34,10 +34,10 @@ class PyprojectBoundaryTests(unittest.TestCase):
         self.assertEqual(
             optional_dependencies,
             {
-                "db": ["pymysql==1.1.1"],
+                "db": ["pymysql==1.2.4"],
                 "s3": ["boto3==1.34.162"],
                 "all": [
-                    "pymysql==1.1.1",
+                    "pymysql==1.2.4",
                     "boto3==1.34.162",
                 ],
             },
