@@ -23,9 +23,11 @@ def _rds_tls_context() -> ssl.SSLContext:
 def _create_db_connection(timeout_sec: int | None = None) -> Any:
     pymysql = _load_pymysql()
     actual_timeout = max(1, timeout_sec if timeout_sec is not None else s.DB_QUERY_TIMEOUT_SEC)
-    is_rds = s.DB_HOST.rstrip(".").lower().endswith(".rds.amazonaws.com")
+    # DNS의 마지막 점은 RDS 인증서의 호스트명에 포함되지 않는다.
+    rds_hostname = s.DB_HOST.removesuffix(".")
+    is_rds = rds_hostname.lower().endswith(".rds.amazonaws.com")
     connection = pymysql.connect(
-        host=s.DB_HOST,
+        host=rds_hostname if is_rds else s.DB_HOST,
         port=s.DB_PORT,
         user=s.DB_USERNAME,
         password=s.DB_PASSWORD,
