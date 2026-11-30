@@ -1,15 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { WidgetShell } from "../components/widget-shell";
+import { WidgetShell } from "./shell";
 import { normalizeLanguage, readLanguageFromContext, resolveInitialLanguage } from "./language";
 import type {
   ConversationContext,
   ConversationSnapshot,
-  MessageRecord,
+  WidgetLanguage,
+} from "../shared/conversation";
+import type {
   QuickActionEntry,
   StarterEntry,
   WidgetConfig,
-  WidgetLanguage,
   WidgetWorkflowChoice,
   WidgetServerEvent,
 } from "./types";
@@ -20,14 +21,14 @@ const SDK_SOURCE = "boxer-widget-sdk";
 
 export function WidgetApp() {
   const serverOrigin = useMemo(resolveServerOrigin, []);
-  const initialLanguage = resolveInitialLanguage({
+  // 초기 언어 판별은 입력창을 다시 그릴 때마다 반복하지 않는다.
+  const [language, setLanguage] = useState<WidgetLanguage>(() => resolveInitialLanguage({
     storedLanguage: window.localStorage.getItem(LANGUAGE_STORAGE_KEY),
     navigatorLanguages: window.navigator.languages,
     navigatorLanguage: window.navigator.language,
     intlLocale: Intl.DateTimeFormat().resolvedOptions().locale,
     documentLanguage: document.documentElement.lang,
-  });
-  const [language, setLanguage] = useState<WidgetLanguage>(initialLanguage);
+  }));
   const [conversation, setConversation] = useState<ConversationSnapshot | null>(null);
   const [draft, setDraft] = useState("");
   const [isSending, setIsSending] = useState(false);
@@ -38,7 +39,7 @@ export function WidgetApp() {
   const reconnectTimerRef = useRef<number | null>(null);
   const identityRef = useRef<Record<string, unknown> | null>(null);
   const contextRef = useRef<ConversationContext | null>(null);
-  const languageRef = useRef<WidgetLanguage>(initialLanguage);
+  const languageRef = useRef<WidgetLanguage>(language);
 
   const websocketUrl = useMemo(() => {
     const boxerWebUrl = new URL(serverOrigin);
@@ -50,16 +51,19 @@ export function WidgetApp() {
   useEffect(() => {
     connect();
     return () => {
-      if (reconnectTimerRef.current) {
+      if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
       }
-      socketRef.current?.close();
+      // 닫힌 이전 소켓의 이벤트는 다음 마운트에 재연결을 예약할 수 없다.
+      const socket = socketRef.current;
+      socketRef.current = null;
+      socket?.close();
     };
   }, [websocketUrl]);
 
   useEffect(() => {
     // 위젯 첫 화면 문구와 빠른 선택지는 서버 설정으로 받아 두고, 없으면 기본 empty state로 남긴다.
-    void requestJson<WidgetConfig>(serverOrigin, "/api/widget/config")
+    void loadWidgetConfig(serverOrigin)
       .then((config) => setWidgetConfig(config))
       .catch(() => setWidgetConfig({}));
   }, [serverOrigin]);
@@ -120,19 +124,17 @@ export function WidgetApp() {
     socketRef.current = socket;
 
     socket.addEventListener("open", () => {
+      if (socketRef.current !== socket) return;
       setConnectionState("connected");
-      sendEvent("session.init", {
-        sessionId: window.localStorage.getItem(SESSION_STORAGE_KEY),
-        identity: identityRef.current ?? undefined,
-        context: buildSessionContext(contextRef.current, languageRef.current),
-      });
+      reinitialize();
     });
 
     socket.addEventListener("message", (message) => {
+      if (socketRef.current !== socket) return;
       const event = JSON.parse(String(message.data)) as WidgetServerEvent;
       if (event.type === "session.ready" || event.type === "conversation.updated") {
         setIsSending(false);
-        const nextConversation = event.payload as ConversationSnapshot;
+        const nextConversation = event.payload;
         if (event.type === "conversation.updated" && nextConversation.status === "closed") {
           window.localStorage.removeItem(SESSION_STORAGE_KEY);
           setDraft("");
@@ -156,14 +158,11 @@ export function WidgetApp() {
         setDraft("");
         setUnreadCount(0);
         setConversation(null);
-        sendEvent("session.init", {
-          identity: identityRef.current ?? undefined,
-          context: buildSessionContext(contextRef.current, languageRef.current),
-        });
+        reinitialize("new");
         return;
       }
       if (event.type === "message.created") {
-        const nextMessage = event.payload as MessageRecord;
+        const nextMessage = event.payload;
         if (nextMessage.senderType !== "user") {
           setIsSending(false);
         }
@@ -193,6 +192,7 @@ export function WidgetApp() {
     });
 
     socket.addEventListener("close", () => {
+      if (socketRef.current !== socket) return;
       setConnectionState("offline");
       setIsSending(false);
       // alpha 단계는 단일 소켓만 유지하므로 짧은 interval 재연결이면 운영 복잡도 없이 충분하다.
@@ -209,9 +209,9 @@ export function WidgetApp() {
     return true;
   }
 
-  function reinitialize() {
+  function reinitialize(session: "restore" | "new" = "restore") {
     // SDK가 identify/context를 늦게 주입해도 현재 conversation에 바로 합쳐지도록 init 이벤트를 다시 보낸다.
-    const sessionId = window.localStorage.getItem(SESSION_STORAGE_KEY);
+    const sessionId = session === "restore" ? window.localStorage.getItem(SESSION_STORAGE_KEY) : undefined;
     sendEvent("session.init", {
       sessionId,
       identity: identityRef.current ?? undefined,
@@ -219,77 +219,20 @@ export function WidgetApp() {
     });
   }
 
+  // 모든 사용자 동작은 활성 세션에 한 번 보내고, 전송 성공 뒤에만 입력을 비운다.
+  function sendAction(
+    type: "message.send" | "workflow.start" | "handoff.request" | "session.end",
+    payload: Record<string, unknown> = {},
+  ) {
+    if (conversation && !isSending && sendEvent(type, { sessionId: conversation.sessionId, ...payload })) {
+      setIsSending(true);
+      setDraft("");
+    }
+  }
+
   function sendMessage() {
-    if (!conversation || !draft.trim() || isSending) {
-      return;
-    }
-    const nextText = draft.trim();
-    const didSend = sendEvent("message.send", {
-      sessionId: conversation.sessionId,
-      text: nextText,
-    });
-    if (!didSend) {
-      return;
-    }
-
-    // 서버 응답을 받기 전까지는 중복 Enter 연타를 막아서 같은 메시지가 여러 번 저장되지 않게 한다.
-    setIsSending(true);
-    setDraft("");
-  }
-
-  function selectStarterOption(entry: StarterEntry) {
-    if (!conversation || isSending) {
-      return;
-    }
-    const didSend = sendEvent("workflow.start", {
-      sessionId: conversation.sessionId,
-      workflowKey: entry.key,
-    });
-    if (didSend) {
-      setIsSending(true);
-      setDraft("");
-    }
-  }
-
-  function requestHandoff() {
-    if (!conversation || isSending) {
-      return;
-    }
-    const didSend = sendEvent("handoff.request", {
-      sessionId: conversation.sessionId,
-      reason: draft.trim() || undefined,
-    });
-    if (didSend) {
-      setIsSending(true);
-      setDraft("");
-    }
-  }
-
-  function sendQuickAction(action: QuickActionEntry) {
-    if (!conversation || isSending) {
-      return;
-    }
-    const didSend = sendEvent("message.send", {
-      sessionId: conversation.sessionId,
-      text: action.value,
-    });
-    if (didSend) {
-      setIsSending(true);
-      setDraft("");
-    }
-  }
-
-  function endSession() {
-    if (!conversation || isSending) {
-      return;
-    }
-    const didSend = sendEvent("session.end", {
-      sessionId: conversation.sessionId,
-    });
-    if (didSend) {
-      setIsSending(true);
-      setDraft("");
-    }
+    const text = draft.trim();
+    if (text) sendAction("message.send", { text });
   }
 
   return (
@@ -304,13 +247,13 @@ export function WidgetApp() {
       welcomeTitle={widgetConfig.welcomeTitle ?? null}
       welcomeMessage={widgetConfig.welcomeMessage ?? null}
       starterEntries={normalizeStarterEntries(widgetConfig)}
-      welcomeTimeZones={widgetConfig.welcomeTimeZones ?? {}}
+      welcomeTimeZones={widgetConfig.welcomeTimeZones}
       onDraftChange={setDraft}
       onLanguageChange={setLanguage}
-      onQuickActionSelect={sendQuickAction}
-      onStarterOptionSelect={selectStarterOption}
-      onHandoffRequest={requestHandoff}
-      onEndSession={endSession}
+      onQuickActionSelect={(action) => sendAction("message.send", { text: action.value })}
+      onStarterOptionSelect={(entry) => sendAction("workflow.start", { workflowKey: entry.key })}
+      onHandoffRequest={() => sendAction("handoff.request", { reason: draft.trim() || undefined })}
+      onEndSession={() => sendAction("session.end")}
       onSend={sendMessage}
     />
   );
@@ -478,18 +421,9 @@ function resolveServerOrigin(): string {
   return boxerWebUrl.origin;
 }
 
-async function requestJson<T>(serverOrigin: string, path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(new URL(path, serverOrigin), {
-    ...init,
-    headers: {
-      "content-type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-    // 서비스 origin에서 실행되는 widget은 Boxer Web의 관리자 cookie를 전송하지 않는다.
-    credentials: "omit",
-  });
-  if (!response.ok) {
-    throw new Error(await response.text());
-  }
-  return (await response.json()) as T;
+async function loadWidgetConfig(serverOrigin: string): Promise<WidgetConfig> {
+  // 공개 설정은 GET으로 읽고 관리자 쿠키를 보내지 않는다.
+  const response = await fetch(new URL("/api/widget/config", serverOrigin), { credentials: "omit" });
+  if (!response.ok) throw new Error(await response.text());
+  return response.json();
 }

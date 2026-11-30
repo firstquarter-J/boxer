@@ -1,4 +1,4 @@
-import type { ConversationContext, WidgetLanguage } from "./types";
+import type { ConversationContext, WidgetLanguage } from "../shared/conversation";
 
 export interface BrowserLanguageSnapshot {
   storedLanguage?: unknown;

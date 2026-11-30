@@ -12,7 +12,7 @@ export default defineConfig(({ mode }) => {
   return {
     // widget과 admin은 제공 주체가 다르므로 서로 독립된 정적 build output으로 만든다.
     base: "./",
-    root: resolve(projectRoot, "src/entries", entryName),
+    root: resolve(projectRoot, "src", entryName),
     plugins: [react()],
     build: {
       outDir: resolve(projectRoot, "dist", entryName),

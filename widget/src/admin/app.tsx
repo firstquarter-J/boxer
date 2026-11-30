@@ -1,11 +1,11 @@
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
+import type { ConversationSnapshot } from "../shared/conversation";
 import type {
   AdminAuthResponse,
   AdminRealtimeEvent,
   AdminUser,
   ConversationListResponse,
-  ConversationSnapshot,
   KnowledgeDocumentDetail,
   KnowledgeDocumentSummary,
   KnowledgeStatus,

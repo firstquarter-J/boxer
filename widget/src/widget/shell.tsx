@@ -1,12 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 
-import type {
-  ConversationSnapshot,
-  QuickActionEntry,
-  StarterEntry,
-  WidgetLanguage,
-  WidgetTimeZoneMap,
-} from "../app/types";
+import type { ConversationSnapshot, WidgetLanguage } from "../shared/conversation";
+import type { QuickActionEntry, StarterEntry, WidgetTimeZoneMap } from "./types";
 
 interface WidgetShellProps {
   conversation: ConversationSnapshot | null;
@@ -19,7 +14,7 @@ interface WidgetShellProps {
   welcomeTitle?: string | null;
   welcomeMessage?: string | null;
   starterEntries: StarterEntry[];
-  welcomeTimeZones?: WidgetTimeZoneMap;
+  welcomeTimeZones: WidgetTimeZoneMap | undefined;
   onDraftChange: (value: string) => void;
   onLanguageChange: (language: WidgetLanguage) => void;
   onQuickActionSelect: (action: QuickActionEntry) => void;
@@ -257,7 +252,7 @@ export function WidgetShell({
                   <button
                     key={action.key}
                     type="button"
-                    className={`quick-reply-option ${action.tone ?? "primary"}`}
+                    className={`quick-reply-option ${action.tone}`}
                     onClick={() => handleQuickActionClick(action)}
                     disabled={isSending}
                   >
