@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
-from unittest.mock import Mock
+from unittest.mock import Mock, call
+
+import pytest
 
 from boxer_company.assistant.contracts import CompanyAssistantRequest
 from boxer_company.assistant.device_file_operations_route import (
@@ -12,6 +14,8 @@ from boxer_company.assistant.device_file_operations_route import (
     needs_device_file_operation_context,
 )
 from boxer_company.operation_routing import match_device_file_operation_route
+from boxer_company.routers import barcode_log
+from boxer_company.routers import device_file_probe as device_files
 from boxer_company_api.schemas import (
     DeviceFileDownloadDeliveryActionInput,
 )
@@ -19,6 +23,9 @@ from boxer_company_api.schemas import (
 
 _BARCODE = "48194663047"
 _DEVICE = "MB2-C00419"
+_MULTILINE_ROOM_DOWNLOAD = (
+    "12345678901\n테스트산부인과(춘천)\n방사선과\n2026-03-06\n영상 다운로드"
+)
 
 
 def _request(
@@ -246,6 +253,126 @@ def test_file_execution_uses_first_explicit_barcode_and_device() -> None:
         }
     ]
 
+    assert locate.call_args.kwargs["allow_hospital_expansion"] is False
+
+
+@pytest.mark.parametrize(
+    ("question", "room_name"),
+    [
+        pytest.param(_MULTILINE_ROOM_DOWNLOAD, "방사선과", id="unlabeled_multiline"),
+        pytest.param(
+            (
+                "12345678901 병원명: 테스트산부인과(춘천) 병실명: 방사선과 "
+                "날짜: 2026-03-06 영상 다운로드"
+            ),
+            "방사선과",
+            id="labeled_single_line",
+        ),
+        pytest.param(
+            _MULTILINE_ROOM_DOWNLOAD.replace("방사선과", "A-2"),
+            "A-2",
+            id="device_like_room_name",
+        ),
+        pytest.param(
+            _MULTILINE_ROOM_DOWNLOAD.replace("방사선과", "11-29"),
+            "11-29",
+            id="date_like_room_name",
+        ),
+    ],
+)
+def test_download_search_stays_in_requested_room_when_no_files_are_found(
+    question: str,
+    room_name: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    room_loader = Mock(
+        return_value=[{"deviceName": _DEVICE, "roomName": room_name}]
+    )
+    other_rooms_loader = Mock(
+        return_value=[{"deviceName": "MB2-C00999", "roomName": "7진료실"}]
+    )
+    fetch_log = Mock(return_value={"found": False})
+    monkeypatch.setattr(
+        barcode_log,
+        "_lookup_device_contexts_by_hospital_seqs",
+        other_rooms_loader,
+    )
+    monkeypatch.setattr(device_files, "_fetch_s3_device_log_lines", fetch_log)
+    deps = _deps(
+        recordings_loader=Mock(
+            return_value={
+                "summary": {"recordingCount": 1},
+                "rows": [{"deviceSeq": None, "hospitalSeq": 1}],
+            }
+        ),
+        hospital_room_device_loader=room_loader,
+        locate_files=device_files._locate_barcode_file_candidates,
+    )
+
+    result = DeviceFileOperationsAssistantRoute(deps).handle(_request(question))
+
+    assert result is not None
+    assert result.route == "device_file_download"
+    assert result.outcome == "answered"
+    assert result.operation_result is None
+    room_loader.assert_called_once_with("테스트산부인과(춘천)", room_name)
+    other_rooms_loader.assert_not_called()
+    fetch_log.assert_called_once_with(
+        deps.s3_client_factory.return_value, _DEVICE, "2026-03-06", tail_only=False
+    )
+
+
+@pytest.mark.parametrize(
+    ("question", "room_devices", "expected_room_calls"),
+    [
+        pytest.param(
+            _MULTILINE_ROOM_DOWNLOAD,
+            [],
+            [call("테스트산부인과(춘천)", "방사선과")],
+            id="unknown_room",
+        ),
+        pytest.param(
+            "12345678901 병실명: 방사선과 날짜: 2026-03-06 영상 다운로드",
+            [],
+            [],
+            id="missing_hospital",
+        ),
+        pytest.param(
+            (
+                "12345678901 병원명: 테스트산부인과(춘천) 병실명: 방사선과 "
+                "날짜: 2026-03-06 장비명: MB2-C00999 영상 다운로드"
+            ),
+            [{"deviceName": _DEVICE}],
+            [call("테스트산부인과(춘천)", "방사선과")],
+            id="device_from_different_room",
+        ),
+    ],
+)
+def test_unresolved_download_scope_does_not_fall_back_to_recording_mapping(
+    question: str,
+    room_devices: list[dict[str, str]],
+    expected_room_calls: list[object],
+) -> None:
+    room_loader = Mock(return_value=room_devices)
+    mapping_loader = Mock(return_value=[{"deviceName": "MB2-C00999"}])
+    locate = Mock(return_value=("*파일 조회 결과*", {"records": []}))
+    route = DeviceFileOperationsAssistantRoute(
+        _deps(
+            hospital_room_device_loader=room_loader,
+            device_contexts_loader=mapping_loader,
+            locate_files=locate,
+        )
+    )
+
+    result = route.handle(_request(question))
+
+    assert result is not None
+    assert result.outcome == "needs_input"
+    assert result.fallback_reason == "device_scope_required"
+    assert room_loader.call_args_list == expected_room_calls
+    mapping_loader.assert_not_called()
+    locate.assert_not_called()
+
 
 def test_log_upload_dispatches_mda_command_at_most_once() -> None:
     send_command = Mock(return_value={"ok": True})
@@ -420,6 +547,7 @@ def test_download_uses_single_api_probe_with_private_links() -> None:
     assert locate.call_args.kwargs["device_contexts"] == [
         {"deviceName": _DEVICE}
     ]
+    assert locate.call_args.kwargs.get("allow_hospital_expansion", True) is True
     assert locate.call_args.kwargs["retry_remote_probe"] is False
     assert locate.call_args.kwargs["resend_ssh_open"] is False
 

@@ -4,7 +4,9 @@ from __future__ import annotations
 from boxer_company._operation_routing_file import (
     _BARCODE_PATTERN,
     _explicit_device_names,
+    _extract_multiline_file_location,
     _first_metadata_text,
+    _has_explicit_file_room_label,
     _request_file_hospital_room,
     _request_log_hospital_room,
     _single_request_barcode,
@@ -333,9 +335,26 @@ class DeviceFileOperationsAssistantRoute:
         if config_result is not None:
             return config_result
 
-        log_date, has_requested_date = _extract_log_date_with_presence(
-            request.question
-        )
+        question = request.question
+        multiline_location = _extract_multiline_file_location(question)
+        if multiline_location is not None:
+            hospital_name, room_name, date_question = multiline_location
+            explicit_device = None
+        else:
+            hospital_name, room_name = _request_file_hospital_room(request)
+            date_question = question
+            device_question = question
+            # 병실 이름에 포함된 A-2 같은 식별자를 장비로 해석하지 않는다.
+            for location_name in (hospital_name, room_name):
+                if location_name:
+                    device_question = re.sub(
+                        rf"(?<![\w-]){re.escape(location_name)}(?![\w-])",
+                        " ",
+                        device_question,
+                    )
+            explicit_device = _single_explicit_device_name(device_question)
+
+        log_date, has_requested_date = _extract_log_date_with_presence(date_question)
         if not has_requested_date:
             return _result(
                 route=route,
@@ -356,23 +375,21 @@ class DeviceFileOperationsAssistantRoute:
             )
 
         recordings_context = self._deps.recordings_loader(barcode)
-        explicit_device = _single_explicit_device_name(request.question)
-        hospital_name, room_name = _request_file_hospital_room(request)
+        has_exact_scope = bool(hospital_name and room_name) or explicit_device is not None
         device_contexts: list[dict[str, Any]] | None
-        if explicit_device is not None:
-            # Slack 로컬의 2차 입력처럼 명시 장비를 가장 먼저 쓴다.
-            device_contexts = [
-                {
-                    "deviceName": explicit_device,
-                    "hospitalName": hospital_name,
-                    "roomName": room_name,
-                }
-            ]
-        elif hospital_name and room_name:
+        if hospital_name and room_name:
             device_contexts = self._deps.hospital_room_device_loader(
                 hospital_name,
                 room_name,
             )
+            if explicit_device is not None:
+                # 위치와 장비를 함께 명시하면 지정 병실에 연결된 장비만 사용한다.
+                requested_device = explicit_device.casefold()
+                device_contexts = [
+                    context
+                    for context in device_contexts
+                    if str(context.get("deviceName") or "").casefold() == requested_device
+                ]
             if not device_contexts:
                 return _result(
                     route=route,
@@ -389,6 +406,30 @@ class DeviceFileOperationsAssistantRoute:
                     ),
                     fallback_reason="device_scope_required",
                 )
+        elif (
+            multiline_location is not None
+            or room_name
+            or _has_explicit_file_room_label(question)
+        ):
+            return _result(
+                route=route,
+                outcome="needs_input",
+                body=slack_mrkdwn_to_commonmark(
+                    _build_device_file_scope_request_message(
+                        barcode,
+                        "검색할 병원명과 병실명을 함께 입력해줘",
+                    )
+                ),
+                fallback_reason="device_scope_required",
+            )
+        elif explicit_device is not None:
+            device_contexts = [
+                {
+                    "deviceName": explicit_device,
+                    "hospitalName": hospital_name,
+                    "roomName": room_name,
+                }
+            ]
         else:
             summary = recordings_context.get("summary") or {}
             recording_count = int(summary.get("recordingCount") or 0)
@@ -431,18 +472,18 @@ class DeviceFileOperationsAssistantRoute:
                     ),
                     fallback_reason="device_scope_required",
                 )
+            has_exact_scope = True
 
-        question = request.question
         download = route == DEVICE_FILE_DOWNLOAD_ROUTE
         recovery = route == DEVICE_FILE_RECOVERY_ROUTE
         result_text, payload = self._deps.locate_files(
             self._deps.s3_client_factory(),
             barcode,
             log_date,
-            # Slack 로컬과 같이 recordings 병원 범위 확장과
-            # 다중 장비 검색을 domain helper에 그대로 넘긴다.
+            # 바코드로 범위를 찾는 경우에만 녹화 이력의 다른 장비를 보탠다.
             recordings_context=recordings_context,
             device_contexts=device_contexts,
+            allow_hospital_expansion=not has_exact_scope,
             probe_remote_files=_should_probe_device_files(question),
             download_remote_files=download,
             recover_remote_files=recovery,

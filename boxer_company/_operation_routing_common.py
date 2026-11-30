@@ -96,6 +96,18 @@ _COMPACT_YYMMDD_PATTERN = re.compile(r"(?<!\d)(\d{2})(\d{2})(\d{2})(?!\d)")
 _COMPACT_MMDD_PATTERN = re.compile(r"(?<!\d)(\d{2})(\d{2})(?!\d)")
 
 
+_LOG_DATE_PATTERNS = (
+    ("korean_ymd", _KOREAN_YMD_PATTERN),
+    ("numeric_ymd", _NUMERIC_YMD_PATTERN),
+    ("korean_md", _KOREAN_MD_PATTERN),
+    ("numeric_md", _NUMERIC_MD_PATTERN),
+    ("numeric_md_dash", _NUMERIC_MD_DASH_PATTERN),
+    ("compact_yyyymmdd", _COMPACT_YYYYMMDD_PATTERN),
+    ("compact_yymmdd", _COMPACT_YYMMDD_PATTERN),
+    ("compact_mmdd", _COMPACT_MMDD_PATTERN),
+)
+
+
 _YEAR_ONLY_PATTERN = re.compile(r"(?<!\d)(20\d{2}|\d{2})\s*년(?:도)?(?!\d)")
 
 
@@ -238,16 +250,7 @@ def _parse_explicit_date_expression(
     reference_date: date | None = None,
 ) -> tuple[bool, str | None]:
     candidates: list[tuple[int, str, re.Match[str]]] = []
-    for kind, pattern in (
-        ("korean_ymd", _KOREAN_YMD_PATTERN),
-        ("numeric_ymd", _NUMERIC_YMD_PATTERN),
-        ("korean_md", _KOREAN_MD_PATTERN),
-        ("numeric_md", _NUMERIC_MD_PATTERN),
-        ("numeric_md_dash", _NUMERIC_MD_DASH_PATTERN),
-        ("compact_yyyymmdd", _COMPACT_YYYYMMDD_PATTERN),
-        ("compact_yymmdd", _COMPACT_YYMMDD_PATTERN),
-        ("compact_mmdd", _COMPACT_MMDD_PATTERN),
-    ):
+    for kind, pattern in _LOG_DATE_PATTERNS:
         for matched in pattern.finditer(text):
             if _is_embedded_numeric_date_match(text, matched, kind):
                 continue
@@ -313,6 +316,19 @@ def _extract_relative_day_offset(text: str, lowered: str) -> int | None:
     if any(token in text or token in lowered for token in _TODAY_HINTS):
         return 0
     return None
+
+
+def _is_log_date_field(text: str) -> bool:
+    """날짜만 들어 있는 필드를 확인하고 날짜의 유효성은 기존 파서에 맡긴다."""
+
+    return any(pattern.fullmatch(text) for _, pattern in _LOG_DATE_PATTERNS) or (
+        text.lower() in (
+            *_DAY_BEFORE_YESTERDAY_HINTS,
+            *cs.YESTERDAY_HINTS,
+            *_TOMORROW_HINTS,
+            *_TODAY_HINTS,
+        )
+    )
 
 
 def _extract_log_date_with_presence(
@@ -448,17 +464,7 @@ def _extract_hospital_room_scope(question: str) -> tuple[str | None, str | None]
 
     fallback_text = re.sub(r"<@[^>]+>", " ", text)
     fallback_text = re.sub(r"(?<!\S)@\S+", " ", fallback_text)
-    for pattern in (
-        ("korean_ymd", _KOREAN_YMD_PATTERN),
-        ("numeric_ymd", _NUMERIC_YMD_PATTERN),
-        ("korean_md", _KOREAN_MD_PATTERN),
-        ("numeric_md", _NUMERIC_MD_PATTERN),
-        ("numeric_md_dash", _NUMERIC_MD_DASH_PATTERN),
-        ("compact_yyyymmdd", _COMPACT_YYYYMMDD_PATTERN),
-        ("compact_yymmdd", _COMPACT_YYMMDD_PATTERN),
-        ("compact_mmdd", _COMPACT_MMDD_PATTERN),
-    ):
-        kind, date_pattern = pattern
+    for kind, date_pattern in _LOG_DATE_PATTERNS:
         fallback_text = _sub_non_embedded_date_matches(fallback_text, date_pattern, kind)
     fallback_text = _YEAR_ONLY_PATTERN.sub(" ", fallback_text)
     fallback_text = re.sub(r"(?<!\d)\d{11}(?!\d)", " ", fallback_text)
