@@ -161,8 +161,12 @@ def _load_latest_device_notification_id() -> int:
     return max(0, _coerce_int(row.get("latestId")))
 
 
+def _watched_barcode_alert_enabled() -> bool:
+    return cs.DEVICE_NOTIFICATION_WATCHED_BARCODE_ENABLED and get_deployment_profile().country == "kr"
+
+
 def _device_notification_query_codes() -> tuple[str, ...]:
-    if get_deployment_profile().country == "kr":
+    if _watched_barcode_alert_enabled():
         return (*_SUPPORTED_CODES, _WATCHED_BARCODE_SCANNED)
     return _SUPPORTED_CODES
 
@@ -913,7 +917,8 @@ class DeviceNotificationAlertCycleHandler:
         event: dict[str, Any],
     ) -> tuple[AutomationDelivery | None, dict[str, Any] | None]:
         if event["code"] == _WATCHED_BARCODE_SCANNED:
-            if get_deployment_profile().country != "kr" or not event["occurredAt"]:
+            # 이전 주기에 읽은 이벤트도 발송을 만들기 전에 현재 설정을 확인한다.
+            if not _watched_barcode_alert_enabled() or not event["occurredAt"]:
                 return None, None
             notification_id = event["notificationId"]
             try:

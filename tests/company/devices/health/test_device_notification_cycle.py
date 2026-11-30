@@ -305,13 +305,15 @@ def _watched_barcode_scan_event() -> dict:
     }
 
 
-@pytest.mark.parametrize("country", ["kr", "us"])
+@pytest.mark.parametrize(("country", "enabled"), [("kr", False), ("kr", True), ("us", True)])
 @pytest.mark.parametrize("batch", [True, False])
-def test_notification_queries_scope_watched_barcode_to_kr(
+def test_notification_queries_watched_barcode_only_when_enabled_in_kr(
     monkeypatch: pytest.MonkeyPatch,
     country: str,
+    enabled: bool,
     batch: bool,
 ) -> None:
+    monkeypatch.setattr(cycle.cs, "DEVICE_NOTIFICATION_WATCHED_BARCODE_ENABLED", enabled)
     monkeypatch.setenv("BOXER_COMPANY_COUNTRY", country)
     monkeypatch.delenv("AWS_REGION", raising=False)
     monkeypatch.delenv("BOXER_COMPANY_TIMEZONE", raising=False)
@@ -328,7 +330,8 @@ def test_notification_queries_scope_watched_barcode_to_kr(
     assert next_cursor == 12
     sql, params = cursor.execute.call_args_list[1].args
     assert sql.count("%s") == len(params)
-    assert ("watched_barcode_scanned" in params) == (country == "kr")
+    assert ("watched_barcode_scanned" in params) == (country == "kr" and enabled)
+    assert "captureboard_connection_error" in params
     assert params[:2] == (11, 12)
 
 
@@ -337,8 +340,9 @@ def test_watched_barcode_scan_reaches_history_channel_and_uses_exact_ack(
 ) -> None:
     from types import SimpleNamespace
 
-    from boxer_company_adapter_slack import device_notification_alert_reporter as reporter
+    from boxer_company_adapter_slack.automation import device_notifications as reporter
 
+    monkeypatch.setattr(cycle.cs, "DEVICE_NOTIFICATION_WATCHED_BARCODE_ENABLED", True)
     monkeypatch.setenv("BOXER_COMPANY_COUNTRY", "kr")
     monkeypatch.setenv("BOXER_COMPANY_TIMEZONE", "Asia/Seoul")
     monkeypatch.delenv("AWS_REGION", raising=False)
@@ -400,6 +404,8 @@ def test_watched_barcode_scan_reaches_history_channel_and_uses_exact_ack(
     assert receipt.external_message_id == "1710000000.012"
     assert receipt.permalink == ""
 
+    # 이미 전송한 알림은 설정을 끈 뒤에도 정확한 발송 영수증으로 확정한다.
+    monkeypatch.setattr(cycle.cs, "DEVICE_NOTIFICATION_WATCHED_BARCODE_ENABLED", False)
     acknowledged = handler.acknowledge(
         _request(cursor=dict(result.cursor)),
         (AutomationDeliveryReceipt(
@@ -425,6 +431,7 @@ def test_watched_barcode_consumes_out_of_scope_or_invalid_event(
     country: str,
     barcode: str,
 ) -> None:
+    monkeypatch.setattr(cycle.cs, "DEVICE_NOTIFICATION_WATCHED_BARCODE_ENABLED", True)
     monkeypatch.setenv("BOXER_COMPANY_COUNTRY", country)
     monkeypatch.delenv("AWS_REGION", raising=False)
     monkeypatch.delenv("BOXER_COMPANY_TIMEZONE", raising=False)
@@ -444,6 +451,50 @@ def test_watched_barcode_consumes_out_of_scope_or_invalid_event(
         mocks["notification_barcode"].assert_not_called()
     mocks["send_sms"].assert_not_called()
     mocks["append_sheet"].assert_not_called()
+
+
+def test_disabled_watched_barcode_skips_queued_scan_and_preserves_next_alert(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cycle.cs, "DEVICE_NOTIFICATION_WATCHED_BARCODE_ENABLED", False)
+    monkeypatch.setenv("BOXER_COMPANY_COUNTRY", "kr")
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.setenv("BOXER_COMPANY_TIMEZONE", "Asia/Seoul")
+    deps, mocks = _deps()
+    handler = DeviceNotificationAlertCycleHandler(deps)
+    # 이전 주기에 함께 읽어 둔 관찰 스캔과 캡처보드 알림으로 재시작한다.
+    cursor = {
+        **_initialized_cursor(13),
+        "pendingEvents": [_watched_barcode_scan_event(), _captureboard_event(13)],
+    }
+    skipped = handler.run(_request(cursor=cursor))
+
+    assert skipped.deliveries == ()
+    assert skipped.cursor["lastSeenId"] == 13
+    assert [item["notificationId"] for item in skipped.cursor["pendingEvents"]] == [13]
+    assert skipped.cursor["pendingDeliveryContexts"] == {}
+    for key in ("notification_barcode", "append_sheet", "send_sms", "claim_sms", "remember_sms"):
+        mocks[key].assert_not_called()
+
+    following = handler.run(_request(cursor=dict(skipped.cursor)))
+    delivery, = following.deliveries
+    assert delivery.kind == "device_notification_alert"
+    assert delivery.delivery_id == "device_notification:13"
+    mocks["next"].assert_not_called()
+
+
+def test_watched_barcode_is_disabled_when_setting_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DEVICE_NOTIFICATION_WATCHED_BARCODE_ENABLED", raising=False)
+    monkeypatch.setenv("BOXER_SKIP_DOTENV", "true")
+    subprocess.run(
+        [
+            sys.executable, "-c",
+            "from boxer_company.config import settings\n"
+            "assert settings.DEVICE_NOTIFICATION_WATCHED_BARCODE_ENABLED is False",
+        ],
+        cwd=str(cycle.core_settings.PROJECT_ROOT),
+        check=True,
+    )
 
 
 def _media_quality_event(

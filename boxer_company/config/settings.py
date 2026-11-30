@@ -324,6 +324,10 @@ DEVICE_NOTIFICATION_ALERT_CHANNEL_ID = (
     os.getenv("DEVICE_NOTIFICATION_ALERT_CHANNEL_ID", "").strip()
     or DEVICE_HEALTH_MONITOR_CHANNEL_ID
 )
+# 관찰 목록이 장비에 남아 있어도 박서에서는 명시적으로 켠 뒤부터 알린다.
+DEVICE_NOTIFICATION_WATCHED_BARCODE_ENABLED = _strict_bool_env(
+    "DEVICE_NOTIFICATION_WATCHED_BARCODE_ENABLED"
+)
 # 길이 mismatch는 단말 파일 duration을 읽은 직후, 중앙 업로드보다 먼저 온다.
 # 별도 rollout flag와 유예를 둬 중앙 객체가 정상화된 짧은 영상은 알리지 않는다.
 DEVICE_NOTIFICATION_VIDEO_DURATION_MISMATCH_ENABLED = _strict_bool_env(
