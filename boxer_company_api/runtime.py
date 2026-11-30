@@ -8,8 +8,8 @@ import uvicorn
 from uvicorn.config import LOGGING_CONFIG
 
 from boxer_company_api.app import create_company_api_app
-from boxer_company_api.security import validate_company_api_runtime_security
-from boxer_company_api.settings import load_company_api_settings
+from boxer_company_api.config.runtime_security import validate_company_api_runtime_security
+from boxer_company_api.config.settings import load_company_api_settings
 
 
 def _build_uvicorn_logging_config() -> dict[str, Any]:

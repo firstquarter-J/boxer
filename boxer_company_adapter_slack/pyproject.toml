@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "boxer-company-adapter-slack"
-version = "0.1.0"
+version = "0.1.1"
 description = "Company-specific Slack adapter assembly for Boxer."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-  "boxer-adapter-slack>=0.1.0",
-  "boxer-company>=0.1.0",
+  "boxer-adapter-slack>=0.1.1",
+  "boxer-company>=0.1.1",
   "requests==2.32.3",
 ]
 
@@ -18,10 +18,19 @@ dependencies = [
 Repository = "https://github.com/firstquarter-J/boxer"
 
 [project.scripts]
-boxer-company-slack-memory-history = "boxer_company_adapter_slack.memory_history_cli:main"
+boxer-company-slack-memory-history = "boxer_company_adapter_slack.memory.history_cli:main"
 
 [tool.setuptools]
-packages = ["boxer_company_adapter_slack"]
+packages = [
+    "boxer_company_adapter_slack",
+    "boxer_company_adapter_slack.api",
+    "boxer_company_adapter_slack.automation",
+    "boxer_company_adapter_slack.devices",
+    "boxer_company_adapter_slack.dispatch",
+    "boxer_company_adapter_slack.hpa",
+    "boxer_company_adapter_slack.memory",
+    "boxer_company_adapter_slack.runtime",
+]
 
 [tool.setuptools.package-dir]
 boxer_company_adapter_slack = "."

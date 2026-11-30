@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "boxer-company-api"
-version = "0.1.0"
+version = "0.1.1"
 description = "Private company assistant API for Boxer."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-  "boxer-company[runtime]>=0.1.0",
+  "boxer-company[runtime]>=0.1.1",
   "fastapi==0.116.1",
   "pydantic>=2.11,<3",
   "uvicorn==0.35.0",
@@ -20,14 +20,23 @@ Repository = "https://github.com/firstquarter-J/boxer"
 
 [project.scripts]
 boxer-company-api = "boxer_company_api.runtime:main"
-boxer-company-api-automation = "boxer_company_api.automation_scheduler:main"
-boxer-company-api-automation-resolve = "boxer_company_api.automation_recovery:main"
-boxer-company-api-hpa-coordinator = "boxer_company_api.hpa_change_coordinator_runner:main"
-boxer-company-api-memory = "boxer_company_api.memory_companion:main"
-boxer-company-api-memory-admin = "boxer_company_api.memory_cli:main"
+boxer-company-api-automation = "boxer_company_api.scheduling.scheduler:main"
+boxer-company-api-automation-resolve = "boxer_company_api.scheduling.recovery:main"
+boxer-company-api-hpa-coordinator = "boxer_company_api.hpa.companion:main"
+boxer-company-api-memory = "boxer_company_api.memory.companion:main"
+boxer-company-api-memory-admin = "boxer_company_api.memory.admin:main"
 
 [tool.setuptools]
-packages = ["boxer_company_api"]
+# 각 기능의 패키지를 등록하고 소스 경로는 회사 API 루트에서 해석한다.
+packages = [
+  "boxer_company_api",
+  "boxer_company_api.assistant",
+  "boxer_company_api.config",
+  "boxer_company_api.hpa",
+  "boxer_company_api.transport",
+  "boxer_company_api.memory",
+  "boxer_company_api.scheduling",
+]
 
 [tool.setuptools.package-dir]
 boxer_company_api = "."

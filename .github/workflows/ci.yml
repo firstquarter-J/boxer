@@ -47,8 +47,9 @@ jobs:
           public_root="/tmp/boxer-public-checkout"
           rm -rf "${public_root}"
           mkdir -p "${public_root}/tests"
-          cp pyproject.toml README.md LICENSE .env.example "${public_root}/"
+          cp pyproject.toml setup.py README.md LICENSE .env.example "${public_root}/"
           cp -R boxer boxer_adapter_slack boxer_adapter_web widget examples scripts "${public_root}/"
+          cp tests/__init__.py tests/packaging_contracts.py "${public_root}/tests/"
           cp -R tests/open_source "${public_root}/tests/open_source"
 
       - name: Install public packages only
@@ -132,6 +133,9 @@ jobs:
         run: |
           wheel_root="$(mktemp -d)"
           api_venv_root="$(mktemp -d)"
+          # 이전 소스 배치에서 빌드한 뒤 같은 checkout에서 wheel을 다시 만드는 경우를 재현한다.
+          mkdir -p boxer_company/build/lib/boxer_company
+          touch boxer_company/build/lib/boxer_company/automation.py
           python -m pip wheel --no-deps --wheel-dir "${wheel_root}" .
           python -m pip wheel --no-deps --wheel-dir "${wheel_root}" ./boxer_company
           python -m pip wheel --no-deps --wheel-dir "${wheel_root}" ./boxer_company_api
@@ -140,13 +144,39 @@ jobs:
             "${wheel_root}"/boxer-*.whl \
             "${wheel_root}"/boxer_company-*.whl \
             "${wheel_root}"/boxer_company_api-*.whl
+          # 패키지 폴더에서 CLI를 실행해도 하위 모듈이 Python 표준 라이브러리를 가리지 않아야 한다.
+          (cd boxer_company_api && "${api_venv_root}/venv/bin/python" -m boxer_company_api.scheduling.recovery --help >/dev/null)
           cd "${api_venv_root}"
+          # 설치된 CLI가 이동한 모듈을 찾는지 상태를 생성하지 않고 확인한다.
+          "${api_venv_root}/venv/bin/boxer-company-base-access-seed" --help >/dev/null
+          "${api_venv_root}/venv/bin/boxer-company-sms-recovery-state-init" --help >/dev/null
           "${api_venv_root}/venv/bin/python" - <<'PY'
           import importlib.metadata
           import importlib.util
 
           import boxer_company_api
           from boxer_company_api.runtime import main
+          # 노션 캐시의 모듈 동일성과 스캐너 자산의 해시를 배포본으로 확인한다.
+          from boxer_company import notion_playbooks, notion_workspace_search
+          from boxer_company.compat.paths import LEGACY_MODULES
+          from boxer_company.devices.scanner_patch import _load_patch_asset
+          from boxer_company.knowledge import playbooks, workspace_search
+
+          assert notion_playbooks is playbooks
+          assert notion_workspace_search is workspace_search
+          assert _load_patch_asset()
+
+          from boxer_company_api import automation_scheduler
+          from boxer_company_api.scheduling import scheduler
+          assert automation_scheduler is scheduler
+
+          # 이전 build/lib에서 복사된 구현이 새 설치본에 다시 들어오는지 검사한다.
+          legacy_files = {name.replace(".", "/") + ".py" for name in LEGACY_MODULES}
+          legacy_files.add("boxer_company/automation.py")
+          company_files = importlib.metadata.files("boxer-company") or ()
+          stale_files = legacy_files.intersection(str(path) for path in company_files)
+          if stale_files:
+              raise SystemExit(f"obsolete modules in company wheel: {sorted(stale_files)}")
 
           if not callable(main):
               raise SystemExit("boxer-company-api entrypoint must be callable")
@@ -188,6 +218,7 @@ jobs:
               "boto3",
               "cryptography",
               "google.auth",
+              "openpyxl",
               "paramiko",
               "pymysql",
               "redis",
@@ -219,10 +250,10 @@ jobs:
 
           import boxer_company_adapter_slack
 
-          if "boxer_company_adapter_slack.company" in sys.modules:
+          if "boxer_company_adapter_slack.runtime.app" in sys.modules:
               raise SystemExit("Slack package facade eagerly loaded production entry")
 
-          from boxer_company_adapter_slack.automation_api_client import (
+          from boxer_company_adapter_slack.automation.api_client import (
               AutomationRemoteDeliveryBatch,
           )
 
@@ -230,7 +261,10 @@ jobs:
               raise SystemExit("Slack automation transport contract is unavailable")
 
           # 실제 production 조립부도 provider extra 없이 import되어야 한다.
-          import boxer_company_adapter_slack.company
+          import boxer_company_adapter_slack.runtime.app
+          from boxer_company_adapter_slack import company
+
+          assert company is boxer_company_adapter_slack.runtime.app
 
           for provider_prefix in (
               "anthropic",
@@ -238,9 +272,14 @@ jobs:
               "botocore",
               "cryptography",
               "google.auth",
+              "openpyxl",
               "paramiko",
               "pymysql",
               "redis",
+              "boxer_company.automation.service",
+              "boxer_company.recordings.reports.trend_excel",
+              "boxer_company.knowledge.playbooks",
+              "boxer_company.knowledge.workspace_search",
           ):
               if any(
                   name == provider_prefix
@@ -261,6 +300,7 @@ jobs:
               "boto3",
               "cryptography",
               "google.auth",
+              "openpyxl",
               "paramiko",
               "pymysql",
               "redis",

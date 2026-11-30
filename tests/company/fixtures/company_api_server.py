@@ -12,7 +12,7 @@ from boxer_company.assistant.contracts import (
     SourceReference,
 )
 from boxer_company_api.app import create_company_api_app
-from boxer_company_api.settings import (
+from boxer_company_api.config.settings import (
     CompanyApiCallerSettings,
     CompanyApiSettings,
 )
