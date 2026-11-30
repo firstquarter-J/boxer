@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
-from boxer_company.team_chat_context import TEAM_MEMBER_PROFILES
+from boxer_company.team.context import TEAM_MEMBER_PROFILES
 
 from .contracts import MemoryError, canonical_digest, source_identity
 from .raw_policy import (

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 # 구조화 실행은 provider-free 정본이 확정한 파싱 결과만 소비한다.
-from boxer_company.read_routing import (
+from boxer_company.assistant.routing.read import (
     AssistantRequestScopeMismatch,
     _build_structured_query_match,
     _is_weekly_recordings_report_request,
@@ -12,8 +12,7 @@ from typing import Callable
 
 import pymysql
 from boxer_company.assistant.contracts import (
-    AssistantMessage,
-    AssistantOutcome,
+    build_message_result,
     CompanyAssistantRequest,
     CompanyAssistantResult,
 )
@@ -21,7 +20,7 @@ from boxer_company.assistant.commonmark import slack_mrkdwn_to_commonmark
 from boxer_company.assistant.scope_guard import (
     build_scope_mismatch_result,
 )
-from boxer_company.routers.box_db import (
+from boxer_company.integrations.box_db import (
     _query_devices_by_filters,
     _query_hospitals_by_filters,
     _query_hospital_rooms_by_filters,
@@ -68,16 +67,12 @@ class StructuredAssistantRoute:
         ):
             # 기존 장비 상세 보강은 MDA SSH open mutation과 실제 SSH 연결로
             # 이어질 수 있어 순수 DB 경로로 분리되기 전에는 API runtime이 막는다.
-            return CompanyAssistantResult(
+            return build_message_result(
                 route="unsupported_device_enrichment",
                 outcome="denied",
-                messages=(
-                    AssistantMessage(
-                        body=(
-                            "장비 상세 조회는 읽기 전용 API에서 "
-                            "지원하지 않아"
-                        )
-                    ),
+                body=(
+                    "장비 상세 조회는 읽기 전용 API에서 "
+                    "지원하지 않아"
                 ),
                 fallback_reason="read_only_boundary",
             )
@@ -197,13 +192,13 @@ class StructuredAssistantRoute:
         request_id: str,
     ) -> CompanyAssistantResult:
         try:
-            return _result(
+            return build_message_result(
                 route=route,
                 outcome="answered",
-                body=_to_commonmark(query()),
+                body=slack_mrkdwn_to_commonmark(query()),
             )
         except ValueError as exc:
-            return _result(
+            return build_message_result(
                 route=route,
                 outcome="needs_input",
                 body=f"{format_error_prefix}: {exc}",
@@ -216,7 +211,7 @@ class StructuredAssistantRoute:
                 request_id,
                 type(exc).__name__,
             )
-            return _result(
+            return build_message_result(
                 route=route,
                 outcome="failed",
                 body=dependency_error,
@@ -230,7 +225,7 @@ class StructuredAssistantRoute:
                 request_id,
                 type(exc).__name__,
             )
-            return _result(
+            return build_message_result(
                 route=route,
                 outcome="failed",
                 body=retry_error,
@@ -245,25 +240,6 @@ def _raise_or_call(
     if error is not None:
         raise error
     return query()
-
-
-def _to_commonmark(text: str) -> str:
-    return slack_mrkdwn_to_commonmark(text)
-
-
-def _result(
-    *,
-    route: str,
-    outcome: AssistantOutcome,
-    body: str,
-    fallback_reason: str | None = None,
-) -> CompanyAssistantResult:
-    return CompanyAssistantResult(
-        route=route,
-        outcome=outcome,
-        messages=(AssistantMessage(body=body),),
-        fallback_reason=fallback_reason,
-    )
 
 
 __all__ = [

@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from decimal import Decimal
 from typing import Any
 
-from boxer_company.team_chat_context import TEAM_MEMBER_PROFILES
+from boxer_company.team.context import TEAM_MEMBER_PROFILES
 
 from .contracts import MemoryError, source_identity, source_revision
 from .policy import _valid_permalink, normalize_source

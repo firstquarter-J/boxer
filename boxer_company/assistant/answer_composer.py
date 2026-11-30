@@ -7,7 +7,7 @@ from typing import Any, Callable
 from boxer.answering import AnswerEngine, AnswerRequest, EvidenceTransform
 from boxer_company.assistant.commonmark import slack_mrkdwn_to_commonmark
 from boxer_company.assistant.contracts import (
-    AssistantMessage,
+    build_message_result,
     AssistantOutcome,
     CompanyAssistantRequest,
     CompanyAssistantResult,
@@ -150,10 +150,10 @@ class CompanyEvidenceAnswerComposer:
                 fallback_reason="answer_validation_failed",
             )
 
-        return CompanyAssistantResult(
+        return build_message_result(
             route=policy.route,
             outcome="answered",
-            messages=(AssistantMessage(body=normalized_text),),
+            body=normalized_text,
             sources=sources,
             used_llm=True,
         )
@@ -215,10 +215,10 @@ class CompanyEvidenceAnswerComposer:
         sources: tuple[SourceReference, ...],
         fallback_reason: str,
     ) -> CompanyAssistantResult:
-        return CompanyAssistantResult(
+        return build_message_result(
             route=policy.route,
             outcome=policy.fallback_outcome,
-            messages=(AssistantMessage(body=policy.fallback_message),),
+            body=policy.fallback_message,
             sources=sources,
             used_llm=False,
             fallback_reason=fallback_reason,
@@ -240,10 +240,10 @@ class CompanyEvidenceAnswerComposer:
         timeout_message = (
             policy.timeout_message.strip() or policy.fallback_message
         )
-        return CompanyAssistantResult(
+        return build_message_result(
             route=policy.route,
             outcome=policy.fallback_outcome,
-            messages=(AssistantMessage(body=timeout_message),),
+            body=timeout_message,
             sources=sources,
             used_llm=False,
             fallback_reason="timeout",

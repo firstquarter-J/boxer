@@ -13,7 +13,7 @@ from boxer_company.memory.live_limits import (
     LIVE_RENDER_MAX_BYTES, LIVE_RENDER_MAX_CHARS, LIVE_SOURCE_MAX_CHARS, LIVE_TOTAL_MAX_CHARS,
 )
 from boxer_company.memory.policy import is_safe_memory_text, personal_style_text
-from boxer_company.team_chat_context import get_registered_team_member_name
+from boxer_company.team.context import get_registered_team_member_name
 
 
 MEMORY_GUIDANCE = (

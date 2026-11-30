@@ -18,16 +18,16 @@ from boxer_company.assistant.answer_composer import (
     CompanyEvidenceAnswerComposerDeps,
 )
 from boxer_company.assistant.contracts import (
-    AssistantMessage,
+    build_message_result,
     CompanyAssistantRequest,
     CompanyAssistantResult,
 )
-from boxer_company.assistant.device_db_detail_route import (
+from boxer_company.devices.routes.detail import (
     DeviceDetailAssistantRoute,
     DeviceDbDetailAssistantRoute,
 )
-from boxer_company.assistant.daily_auto_update_route import DailyAutoUpdateControl
-from boxer_company.assistant.device_health_alert_action_route import (
+from boxer_company.automation.update_route import DailyAutoUpdateControl
+from boxer_company.devices.routes.alert_action import (
     DeviceHealthAlertActionRouteDeps,
 )
 from boxer_company.assistant.freeform_prompt import (
@@ -42,10 +42,10 @@ from boxer_company.assistant.knowledge_routes import (
     build_company_read_only_knowledge_routes,
 )
 from boxer_company.assistant.natural_language_read import NATURAL_LANGUAGE_READ_TIMEOUT_SEC
-from boxer_company.assistant.notion_route import (
+from boxer_company.knowledge.workspace_route import (
     CompanyNotionAssistantRouteDeps,
 )
-from boxer_company.assistant.operational_read_routes import (
+from boxer_company.recordings.reports.weekly_route import (
     WeeklyRecordingsSummaryAssistantRoute,
 )
 from boxer_company.assistant.operations import (
@@ -55,29 +55,29 @@ from boxer_company.assistant.runtime import (
     CompanyAssistantRuntime,
     CompanyAssistantRuntimeDeps,
 )
-from boxer_company.assistant.team_fun_route import (
+from boxer_company.team.fun_route import (
     CompanyDailyFortuneAssistantRoute,
     CompanyLlmHealthAssistantRoute,
 )
-from boxer_company.assistant.usage_help_route import (
+from boxer_company.assistant.help_route import (
     UsageHelpAssistantRoute,
 )
-from boxer_company import settings as company_settings
-from boxer_company.notion_playbooks import _select_notion_references
-from boxer_company.operation_routing import (
+from boxer_company.config import settings as company_settings
+from boxer_company.knowledge.playbooks import _select_notion_references
+from boxer_company.assistant.routing.operations import (
     _extract_device_name_for_diagnostic_freeform,
     _has_device_diagnostic_start_hint,
     _is_device_diagnostic_freeform_request,
     _select_device_diagnostic_followup_command_keys,
 )
-from boxer_company.read_routing import (
+from boxer_company.assistant.routing.read import (
     match_barcode_evidence_freeform_route,
     match_barcode_log_route,
     match_barcode_query_route,
     match_device_read_route,
     match_recording_failure_route,
 )
-from boxer_company.routers.box_db import (
+from boxer_company.integrations.box_db import (
     _load_recordings_context_by_barcode,
 )
 
@@ -118,16 +118,12 @@ def _guard_read_only_request(
     ):
         # 두 route는 이름과 달리 MDA 조회를 포함한다. direct API나 잘못된
         # stage 선택에서도 외부 MDA에 접근하지 않도록 route 실행 전에 닫는다.
-        return CompanyAssistantResult(
+        return build_message_result(
             route="unsupported_mda_lookup",
             outcome="denied",
-            messages=(
-                AssistantMessage(
-                    body=(
-                        "MDA 기반 바코드 판정은 읽기 전용 API에서 "
-                        "지원하지 않아"
-                    )
-                ),
+            body=(
+                "MDA 기반 바코드 판정은 읽기 전용 API에서 "
+                "지원하지 않아"
             ),
             fallback_reason="read_only_boundary",
         )
@@ -162,16 +158,12 @@ def _guard_read_only_request(
 
     # 진단 시작·실시간 후속 진단은 SSH 연결이나 원격 명령으로 이어질 수
     # 있으므로 read-only 공통 API에서는 어떤 route보다 먼저 차단한다.
-    return CompanyAssistantResult(
+    return build_message_result(
         route="unsupported_live_diagnostic",
         outcome="denied",
-        messages=(
-            AssistantMessage(
-                body=(
-                    "실시간 장비 진단은 읽기 전용 API에서 "
-                    "지원하지 않아"
-                )
-            ),
+        body=(
+            "실시간 장비 진단은 읽기 전용 API에서 "
+            "지원하지 않아"
         ),
         fallback_reason="read_only_boundary",
     )

@@ -9,8 +9,8 @@ from datetime import date
 from typing import Literal
 
 from boxer.answering import AnswerEngine, AnswerRequest
-from boxer_company import settings as company_settings
-from boxer_company._operation_routing_common import (
+from boxer_company.config import settings as company_settings
+from boxer_company.assistant.routing.common import (
     _COMPACT_MMDD_PATTERN,
     _COMPACT_YYMMDD_PATTERN,
     _COMPACT_YYYYMMDD_PATTERN,
@@ -28,7 +28,7 @@ from boxer_company._operation_routing_common import (
 )
 from boxer_company.assistant.contracts import CompanyAssistantRequest
 from boxer_company.memory.raw_presentation import raw_display_text
-from boxer_company.prompt_security import looks_like_prompt_exfiltration_question
+from boxer_company.assistant.prompt_security import looks_like_prompt_exfiltration_question
 
 NaturalLanguageReadIntent = Literal[
     "video_count", "last_recorded_at", "recorded_on_date", "playbook", "clarify"

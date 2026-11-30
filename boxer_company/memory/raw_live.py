@@ -11,7 +11,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
-from boxer_company.team_chat_context import TEAM_MEMBER_PROFILES
+from boxer_company.team.context import TEAM_MEMBER_PROFILES
 
 from .contracts import MemoryError, canonical_digest, source_identity, source_revision
 from .policy import _valid_permalink

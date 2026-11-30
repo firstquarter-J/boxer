@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 # 마지막 freeform guard도 Slack/API와 같은 provider-free matcher를 쓴다.
-from boxer_company.read_routing import match_company_freeform_route
+from boxer_company.assistant.routing.read import match_company_freeform_route
 
 import re
 from collections.abc import Callable
@@ -11,7 +11,7 @@ import anthropic
 
 from boxer.context.windowing import _render_context_text
 from boxer_company.assistant.contracts import (
-    AssistantMessage,
+    build_message_result,
     CompanyAssistantRequest,
     CompanyAssistantResult,
 )
@@ -20,11 +20,11 @@ from boxer_company.assistant.freeform_prompt import (
     classify_company_freeform_response_mode,
 )
 from boxer_company.assistant.request_reference import build_request_reference_context
-from boxer_company.prompt_security import (
+from boxer_company.assistant.prompt_security import (
     build_prompt_security_refusal,
     is_prompt_exfiltration_attempt,
 )
-from boxer_company.team_chat_context import build_team_freeform_context, build_team_identity_context
+from boxer_company.team.context import build_team_freeform_context, build_team_identity_context
 from boxer_company.memory.presentation import MEMORY_GUIDANCE, extract_memory_citations, render_memory
 
 
@@ -85,16 +85,12 @@ class CompanyFreeformAssistantRoute:
         if match_company_freeform_route(request) is None:
             return None
         if not str(request.question or "").strip():
-            return CompanyAssistantResult(
+            return build_message_result(
                 route=self.name,
                 outcome="needs_input",
-                messages=(
-                    AssistantMessage(
-                        body=(
-                            "질문 내용을 같이 보내줘. 지원 기능이 궁금하면 "
-                            "`사용법`이라고 보내줘"
-                        )
-                    ),
+                body=(
+                    "질문 내용을 같이 보내줘. 지원 기능이 궁금하면 "
+                    "`사용법`이라고 보내줘"
                 ),
                 fallback_reason="missing_question",
             )
@@ -104,12 +100,10 @@ class CompanyFreeformAssistantRoute:
             max_chars=self._context_max_chars,
         )
         if is_prompt_exfiltration_attempt(request.question, context_text):
-            return CompanyAssistantResult(
+            return build_message_result(
                 route=self.name,
                 outcome="denied",
-                messages=(
-                    AssistantMessage(body=build_prompt_security_refusal()),
-                ),
+                body=build_prompt_security_refusal(),
                 fallback_reason="prompt_security",
             )
         provider_check_failed = False
@@ -139,16 +133,12 @@ class CompanyFreeformAssistantRoute:
                         request.request_id,
                         type(exc).__name__,
                     )
-            return CompanyAssistantResult(
+            return build_message_result(
                 route=self.name,
                 outcome="failed",
-                messages=(
-                    AssistantMessage(
-                        body=_provider_unavailable_message(
-                            self._provider,
-                            unavailable_summary,
-                        )
-                    ),
+                body=_provider_unavailable_message(
+                    self._provider,
+                    unavailable_summary,
                 ),
                 fallback_reason="provider_unavailable",
             )
@@ -192,10 +182,10 @@ class CompanyFreeformAssistantRoute:
                 "answer_token_limit",
             )
         except TimeoutError:
-            return CompanyAssistantResult(
+            return build_message_result(
                 route=self.name,
                 outcome="failed",
-                messages=(AssistantMessage(body=self._timeout_message),),
+                body=self._timeout_message,
                 fallback_reason="timeout",
             )
         except anthropic.AuthenticationError:
@@ -263,39 +253,33 @@ class CompanyFreeformAssistantRoute:
                 request.request_id,
                 type(exc).__name__,
             )
-            return CompanyAssistantResult(
+            return build_message_result(
                 route=self.name,
                 outcome="failed",
-                messages=(
-                    AssistantMessage(
-                        body=(
-                            "Ollama 응답 중 오류가 발생했어. "
-                            "서버 연결 상태를 확인해줘"
-                            if self._provider == "ollama"
-                            else (
-                                "AI 응답 중 오류가 발생했어. "
-                                "잠시 후 다시 시도해줘"
-                            )
-                        )
-                    ),
+                body=(
+                    "Ollama 응답 중 오류가 발생했어. "
+                    "서버 연결 상태를 확인해줘"
+                    if self._provider == "ollama"
+                    else (
+                        "AI 응답 중 오류가 발생했어. "
+                        "잠시 후 다시 시도해줘"
+                    )
                 ),
                 fallback_reason="provider_error",
             )
 
         answer, memory_sources = extract_memory_citations(answer, selected_memories) if selected_memories else (answer, ())
         if not answer:
-            return CompanyAssistantResult(
+            return build_message_result(
                 route=self.name,
                 outcome="failed",
-                messages=(
-                    AssistantMessage(body="답변을 생성하지 못했어. 다시 질문해줘"),
-                ),
+                body="답변을 생성하지 못했어. 다시 질문해줘",
                 fallback_reason="empty_response",
             )
-        return CompanyAssistantResult(
+        return build_message_result(
             route=self.name,
             outcome="answered",
-            messages=(AssistantMessage(body=answer),),
+            body=answer,
             sources=memory_sources,
             used_llm=True,
         )
@@ -395,10 +379,10 @@ def _provider_failure_result(
     body: str,
     fallback_reason: str,
 ) -> CompanyAssistantResult:
-    return CompanyAssistantResult(
+    return build_message_result(
         route=route,
         outcome="failed",
-        messages=(AssistantMessage(body=body),),
+        body=body,
         fallback_reason=fallback_reason,
     )
 

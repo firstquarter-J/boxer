@@ -4,19 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "boxer-company"
-version = "0.1.0"
+version = "0.1.1"
 description = "Company-specific domain package for Boxer."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-  "boxer>=0.1.0",
+  "boxer>=0.1.1",
 ]
 
 [project.optional-dependencies]
 # Slack transport는 provider-free 계약만 설치하고, 실제 회사 도메인 실행
 # 의존성은 공통 API install unit이 명시적으로 선택한다.
 runtime = [
-  "boxer[db,s3]>=0.1.0",
+  "boxer[db,s3]>=0.1.1",
   "cryptography>=43,<49",
   "google-auth>=2.38,<3",
   # 추이 엑셀 생성은 API runtime에만 설치하고 Slack은 완성된 파일을 전달한다.
@@ -27,27 +27,44 @@ runtime = [
 ]
 
 [project.scripts]
-boxer-company-base-access-seed = "boxer_company.base_access_seed:main"
-boxer-company-sms-recovery-state-init = "boxer_company.sms_recovery_state_initializer:main"
+boxer-company-base-access-seed = "boxer_company.access.seed:main"
+boxer-company-sms-recovery-state-init = "boxer_company.sms.initialize_recovery:main"
 
 [project.urls]
 Repository = "https://github.com/firstquarter-J/boxer"
 
 [tool.setuptools]
+# 설치할 기능 패키지를 명시하고, 하위 경로는 boxer_company의 루트에서 해석한다.
 packages = [
   "boxer_company",
+  "boxer_company.access",
+  "boxer_company.accounts",
+  "boxer_company.admin",
   "boxer_company.assets",
   "boxer_company.assistant",
+  "boxer_company.assistant.routing",
+  "boxer_company.automation",
+  "boxer_company.common",
+  "boxer_company.compat",
+  "boxer_company.config",
+  "boxer_company.devices",
+  "boxer_company.devices.diagnostics",
+  "boxer_company.devices.health",
+  "boxer_company.devices.routes",
+  "boxer_company.hpa",
+  "boxer_company.integrations",
+  "boxer_company.knowledge",
   "boxer_company.memory",
+  "boxer_company.recordings",
+  "boxer_company.recordings.media",
+  "boxer_company.recordings.reports",
   "boxer_company.routers",
+  "boxer_company.sms",
+  "boxer_company.team",
 ]
 
 [tool.setuptools.package-dir]
 boxer_company = "."
-"boxer_company.assets" = "assets"
-"boxer_company.assistant" = "assistant"
-"boxer_company.memory" = "memory"
-"boxer_company.routers" = "routers"
 
 [tool.setuptools.package-data]
 "boxer_company.assets" = ["*.sh"]

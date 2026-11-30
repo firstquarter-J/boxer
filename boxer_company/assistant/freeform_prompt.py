@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from boxer_company import settings as cs
+from boxer_company.config import settings as cs
 
 
 _FREEFORM_COMPARISON_HINTS = (

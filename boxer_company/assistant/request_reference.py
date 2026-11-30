@@ -7,7 +7,7 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from boxer_company.assistant.contracts import CompanyAssistantRequest
-from boxer_company.deployment import get_deployment_profile, get_local_zone
+from boxer_company.config.deployment import get_deployment_profile, get_local_zone
 from boxer_company.memory.live_query import (
     live_query_period_error,
     resolve_live_query_period,

@@ -116,7 +116,7 @@ def is_allowed_conversation_source(text: str) -> bool:
     # 명령 parser가 policy를 함께 import해도 모듈 초기화 순환을 만들지 않는다.
     from boxer_company.assistant.contracts import CompanyAssistantRequest
     from boxer_company.memory.commands import MEMORY_MANAGE_ROUTE, parse_memory_command
-    from boxer_company.operation_routing import match_company_operation_route
+    from boxer_company.assistant.routing.operations import match_company_operation_route
 
     question = re.sub(r"<@[A-Za-z0-9]+>", "", text).strip()
     request = CompanyAssistantRequest(

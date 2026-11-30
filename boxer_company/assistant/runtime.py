@@ -11,57 +11,57 @@ from boxer.context.windowing import (
     window_context_entries,
 )
 from boxer.core import settings as core_settings
-from boxer_company import settings as company_settings
+from boxer_company.config import settings as company_settings
 from boxer_company.assistant.answer_composer import (
     CompanyEvidenceAnswerComposer,
     CompanyEvidenceAnswerComposerDeps,
 )
-from boxer_company.assistant.barcode_log_route import (
+from boxer_company.recordings.barcode_log_route import (
     BarcodeLogAssistantRoute,
 )
-from boxer_company.assistant.barcode_query_route import (
+from boxer_company.recordings.barcode_query_route import (
     BarcodeQueryAssistantRoute,
 )
 from boxer_company.assistant.contracts import (
-    AssistantMessage,
+    build_message_result,
     CompanyAssistantRequest,
     CompanyAssistantResult,
 )
-from boxer_company.assistant.device_led_routes import (
+from boxer_company.devices.routes.led import (
     DeviceLedLogAssistantRoute,
     DeviceLedPatternGuideAssistantRoute,
     NotionReferenceLoader,
 )
-from boxer_company.assistant.knowledge_routes import NotionPlaybookQAAssistantRoute
+from boxer_company.knowledge.playbook_route import NotionPlaybookQAAssistantRoute
 from boxer_company.assistant.natural_language_read import (
     NaturalLanguageReadDecision,
     NaturalLanguageReadError,
     NaturalLanguageReadInterpreter,
 )
-from boxer_company.assistant.notion_route import (
+from boxer_company.knowledge.workspace_route import (
     CompanyNotionAssistantRoute,
     CompanyNotionAssistantRouteDeps,
 )
-from boxer_company.assistant.recording_failure_route import (
+from boxer_company.recordings.failure_route import (
     RecordingFailureAssistantRoute,
 )
 from boxer_company.assistant.service import (
     CompanyAssistantRoute,
     CompanyAssistantService,
-    RequestScopedRecordingsContext,
 )
+from boxer_company.recordings.context import RequestScopedRecordingsContext
 from boxer_company.assistant.scope_guard import (
     build_scope_mismatch_result,
 )
 from boxer_company.assistant.structured_route import (
     StructuredAssistantRoute,
 )
-from boxer_company.notion_playbooks import _select_notion_references
-from boxer_company.prompt_security import (
+from boxer_company.knowledge.playbooks import _select_notion_references
+from boxer_company.assistant.prompt_security import (
     build_prompt_security_refusal,
     is_prompt_exfiltration_attempt,
 )
-from boxer_company.read_routing import (
+from boxer_company.assistant.routing.read import (
     AssistantRequestScopeMismatch,
     _extract_barcode,
     _extract_hospital_room_scope,
@@ -69,7 +69,7 @@ from boxer_company.read_routing import (
     _has_recording_failure_analysis_hints,
     resolve_assistant_request_scope,
 )
-from boxer_company.routers.box_db import _load_recordings_context_by_barcode
+from boxer_company.integrations.box_db import _load_recordings_context_by_barcode
 
 
 CompanyAssistantStage = Literal[
@@ -710,10 +710,10 @@ def _natural_language_read_message(
     reason: str,
     outcome: Literal["denied", "failed", "needs_input"] = "failed",
 ) -> CompanyAssistantResult:
-    return CompanyAssistantResult(
+    return build_message_result(
         route="natural_language_read",
         outcome=outcome,
-        messages=(AssistantMessage(body=body),),
+        body=body,
         fallback_reason=reason,
     )
 
@@ -909,16 +909,12 @@ def _run_request_guard(
             request.request_id,
             type(exc).__name__,
         )
-        return CompanyAssistantResult(
+        return build_message_result(
             route="request_guard",
             outcome="denied",
-            messages=(
-                AssistantMessage(
-                    body=(
-                        "요청의 읽기 전용 정책을 확인하지 못했어. "
-                        "잠시 후 다시 시도해줘"
-                    )
-                ),
+            body=(
+                "요청의 읽기 전용 정책을 확인하지 못했어. "
+                "잠시 후 다시 시도해줘"
             ),
             fallback_reason="request_guard_error",
         )

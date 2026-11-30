@@ -3,20 +3,20 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from boxer_company._operation_routing_automation import DAILY_AUTO_UPDATE_ROUTE
-from boxer_company.assistant.daily_auto_update_route import (
+from boxer_company.assistant.routing.automation import DAILY_AUTO_UPDATE_ROUTE
+from boxer_company.automation.update_route import (
     DailyAutoUpdateAssistantRoute,
     DailyAutoUpdateControl,
 )
 from boxer_company.assistant.contracts import (
-    AssistantMessage,
+    build_message_result,
     CompanyAssistantRequest,
     CompanyAssistantResult,
 )
 from boxer_company.assistant.answer_composer import (
     CompanyEvidenceAnswerComposer,
 )
-from boxer_company.assistant.device_file_operations_route import (
+from boxer_company.devices.routes.files import (
     DEVICE_FILE_DOWNLOAD_BARCODE_REQUIRED_ROUTE,
     DEVICE_FILE_DOWNLOAD_ROUTE,
     DEVICE_FILE_LOOKUP_ROUTE,
@@ -24,7 +24,7 @@ from boxer_company.assistant.device_file_operations_route import (
     DEVICE_LOG_UPLOAD_ROUTE,
     DeviceFileOperationsAssistantRoute,
 )
-from boxer_company.assistant.device_health_alert_action_route import (
+from boxer_company.devices.routes.alert_action import (
     DEVICE_HEALTH_ALERT_MARK_DONE_ROUTE,
     DEVICE_HEALTH_ALERT_SMS_ROUTE,
     DEVICE_HEALTH_ALERT_SMS_PREPARE_ROUTE,
@@ -33,37 +33,37 @@ from boxer_company.assistant.device_health_alert_action_route import (
     DeviceHealthAlertActionAssistantRoute,
     DeviceHealthAlertActionRouteDeps,
 )
-from boxer_company.assistant.device_operations_route import (
+from boxer_company.devices.routes.operations import (
     DEVICE_OPERATION_DELIVERY_ACTION,
     DeviceOperationsAssistantRoute,
 )
-from boxer_company.assistant.knowledge_write_route import (
+from boxer_company.knowledge.write_route import (
     ThreadPlaybookLearningAssistantRoute,
 )
-from boxer_company.assistant.private_admin_routes import (
+from boxer_company.admin.routes import (
     build_private_operations_routes,
 )
-from boxer_company.assistant.recording_media_diagnosis_route import (
+from boxer_company.recordings.media.diagnosis_route import (
     RecordingMediaDiagnosisAssistantRoute,
 )
-from boxer_company.assistant.security_review_route import (
+from boxer_company.admin.bot_review import (
     SECURITY_REVIEW_ROUTE,
     SecurityReviewAssistantRoute,
 )
 # 실행 route 조립은 provider-free 정본이 확정한 우선순위만 소비한다.
-from boxer_company.operation_routing import (
+from boxer_company.assistant.routing.operations import (
     _LEGACY_EARLY_DEVICE_OPERATION_ROUTES,
     _LEGACY_PRE_DEVICE_PRIVATE_ROUTES,
     match_company_operation_route,
 )
-from boxer_company.routers.device_file_probe import (
+from boxer_company.devices.files import (
     _should_probe_device_files,
 )
-from boxer_company.recording_media_scope import RECORDING_MEDIA_DIAGNOSIS_ROUTE
-from boxer_company.routers.device_scanner_abi_patch import (
+from boxer_company.recordings.media.scope import RECORDING_MEDIA_DIAGNOSIS_ROUTE
+from boxer_company.devices.scanner_patch import (
     DEVICE_SCANNER_ABI_PATCH_ROUTE,
 )
-from boxer_company.transport_contracts import company_operation_route_names
+from boxer_company.assistant.transport_contracts import company_operation_route_names
 
 
 _MUTATING_OPERATION_ROUTES = frozenset(
@@ -246,14 +246,10 @@ class _ExactCompanyOperationRoute:
             return result
         # matcher와 executor가 다시 어긋나도 뒤 route나 mutation으로 계속
         # 내려가지 않고, 확정 route 이름만 담은 안전한 실패로 끝낸다.
-        return CompanyAssistantResult(
+        return build_message_result(
             route=matched,
             outcome="failed",
-            messages=(
-                AssistantMessage(
-                    body="요청 경로를 실행할 수 없어. 잠시 후 다시 시도해줘"
-                ),
-            ),
+            body="요청 경로를 실행할 수 없어. 잠시 후 다시 시도해줘",
             fallback_reason="operation_dispatch_mismatch",
         )
 

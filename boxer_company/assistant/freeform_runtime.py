@@ -15,7 +15,7 @@ from boxer_company.assistant.freeform_route import (
     FreeformAnswerer,
     AnswerTokenLimitError,
 )
-from boxer_company.assistant.team_fun_route import (
+from boxer_company.team.fun_route import (
     TEAM_FUN_LLM_MAX_TOKENS,
     TEAM_FUN_LLM_TIMEOUT_SEC,
     TEAM_FUN_OLLAMA_MODEL,

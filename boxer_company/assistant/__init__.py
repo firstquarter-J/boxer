@@ -1,5 +1,6 @@
-from importlib import import_module
 from typing import Any
+
+from boxer.core.module_aliases import resolve_lazy_export as _resolve_lazy_export
 
 from boxer_company.assistant.contracts import (
     AssistantFile,
@@ -13,151 +14,45 @@ from boxer_company.assistant.contracts import (
 # DTO만 필요한 HTTP schema import가 DB/S3 route 의존성까지 당기지 않도록
 # 구현 클래스는 기존 package-level import 호환성을 유지하며 지연 로드한다.
 _LAZY_EXPORTS = {
-    "BarcodeLogAssistantRoute": (
-        "boxer_company.assistant.barcode_log_route",
-        "BarcodeLogAssistantRoute",
-    ),
-    "BarcodeEvidenceFreeformAssistantRoute": (
-        "boxer_company.assistant.knowledge_routes",
-        "BarcodeEvidenceFreeformAssistantRoute",
-    ),
-    "BarcodeEvidenceFreeformRouteDeps": (
-        "boxer_company.assistant.knowledge_routes",
-        "BarcodeEvidenceFreeformRouteDeps",
-    ),
-    "BarcodeQueryAssistantRoute": (
-        "boxer_company.assistant.barcode_query_route",
-        "BarcodeQueryAssistantRoute",
-    ),
-    "CompanyAssistantRoute": (
-        "boxer_company.assistant.service",
-        "CompanyAssistantRoute",
-    ),
-    "CompanyAssistantService": (
-        "boxer_company.assistant.service",
-        "CompanyAssistantService",
-    ),
-    "CompanyEvidenceAnswerComposer": (
-        "boxer_company.assistant.answer_composer",
-        "CompanyEvidenceAnswerComposer",
-    ),
-    "CompanyEvidenceAnswerComposerDeps": (
-        "boxer_company.assistant.answer_composer",
-        "CompanyEvidenceAnswerComposerDeps",
-    ),
-    "CompanyEvidenceAnswerPolicy": (
-        "boxer_company.assistant.answer_composer",
-        "CompanyEvidenceAnswerPolicy",
-    ),
-    "CompanyNotionAssistantRoute": (
-        "boxer_company.assistant.notion_route",
-        "CompanyNotionAssistantRoute",
-    ),
-    "CompanyNotionAssistantRouteDeps": (
-        "boxer_company.assistant.notion_route",
-        "CompanyNotionAssistantRouteDeps",
-    ),
-    "CompanyLlmHealthAssistantRoute": (
-        "boxer_company.assistant.team_fun_route",
-        "CompanyLlmHealthAssistantRoute",
-    ),
-    "CompanyDailyFortuneAssistantRoute": (
-        "boxer_company.assistant.team_fun_route",
-        "CompanyDailyFortuneAssistantRoute",
-    ),
-    "CompanyTeamFunAssistantRoute": (
-        "boxer_company.assistant.team_fun_route",
-        "CompanyTeamFunAssistantRoute",
-    ),
-    "CompanyReadOnlyKnowledgeRouteDeps": (
-        "boxer_company.assistant.knowledge_routes",
-        "CompanyReadOnlyKnowledgeRouteDeps",
-    ),
-    "CompanyAssistantRuntime": (
-        "boxer_company.assistant.runtime",
-        "CompanyAssistantRuntime",
-    ),
-    "CompanyAssistantRuntimeDeps": (
-        "boxer_company.assistant.runtime",
-        "CompanyAssistantRuntimeDeps",
-    ),
-    "CompanyAssistantTurn": (
-        "boxer_company.assistant.runtime",
-        "CompanyAssistantTurn",
-    ),
-    "DeviceDiagnosticFollowupAssistantRoute": (
-        "boxer_company.assistant.knowledge_routes",
-        "DeviceDiagnosticFollowupAssistantRoute",
-    ),
-    "DeviceDiagnosticFollowupRouteDeps": (
-        "boxer_company.assistant.knowledge_routes",
-        "DeviceDiagnosticFollowupRouteDeps",
-    ),
-    "DeviceDbDetailAssistantRoute": (
-        "boxer_company.assistant.device_db_detail_route",
-        "DeviceDbDetailAssistantRoute",
-    ),
-    "DeviceDetailAssistantRoute": (
-        "boxer_company.assistant.device_db_detail_route",
-        "DeviceDetailAssistantRoute",
-    ),
-    "DeviceLedLogAssistantRoute": (
-        "boxer_company.assistant.device_led_routes",
-        "DeviceLedLogAssistantRoute",
-    ),
-    "DeviceLedPatternGuideAssistantRoute": (
-        "boxer_company.assistant.device_led_routes",
-        "DeviceLedPatternGuideAssistantRoute",
-    ),
-    "NotionPlaybookQAAssistantRoute": (
-        "boxer_company.assistant.knowledge_routes",
-        "NotionPlaybookQAAssistantRoute",
-    ),
-    "NotionPlaybookQARouteDeps": (
-        "boxer_company.assistant.knowledge_routes",
-        "NotionPlaybookQARouteDeps",
-    ),
-    "RecordingFailureAssistantRoute": (
-        "boxer_company.assistant.recording_failure_route",
-        "RecordingFailureAssistantRoute",
-    ),
-    "RequestScopedRecordingsContext": (
-        "boxer_company.assistant.service",
-        "RequestScopedRecordingsContext",
-    ),
-    "StructuredAssistantRoute": (
-        "boxer_company.assistant.structured_route",
-        "StructuredAssistantRoute",
-    ),
-    "WeeklyRecordingsSummaryAssistantRoute": (
-        "boxer_company.assistant.operational_read_routes",
-        "WeeklyRecordingsSummaryAssistantRoute",
-    ),
-    "build_company_read_only_knowledge_routes": (
-        "boxer_company.assistant.knowledge_routes",
-        "build_company_read_only_knowledge_routes",
-    ),
-    "build_company_freeform_system_prompt": (
-        "boxer_company.assistant.freeform_prompt",
-        "build_company_freeform_system_prompt",
-    ),
-    "create_company_assistant_runtime": (
-        "boxer_company.assistant.factory",
-        "create_company_assistant_runtime",
-    ),
+    "BarcodeLogAssistantRoute": "boxer_company.recordings.barcode_log_route",
+    "BarcodeEvidenceFreeformAssistantRoute": "boxer_company.recordings.barcode_evidence_route",
+    "BarcodeEvidenceFreeformRouteDeps": "boxer_company.recordings.barcode_evidence_route",
+    "BarcodeQueryAssistantRoute": "boxer_company.recordings.barcode_query_route",
+    "CompanyAssistantRoute": "boxer_company.assistant.service",
+    "CompanyAssistantService": "boxer_company.assistant.service",
+    "CompanyEvidenceAnswerComposer": "boxer_company.assistant.answer_composer",
+    "CompanyEvidenceAnswerComposerDeps": "boxer_company.assistant.answer_composer",
+    "CompanyEvidenceAnswerPolicy": "boxer_company.assistant.answer_composer",
+    "CompanyNotionAssistantRoute": "boxer_company.knowledge.workspace_route",
+    "CompanyNotionAssistantRouteDeps": "boxer_company.knowledge.workspace_route",
+    "CompanyLlmHealthAssistantRoute": "boxer_company.team.fun_route",
+    "CompanyDailyFortuneAssistantRoute": "boxer_company.team.fun_route",
+    "CompanyTeamFunAssistantRoute": "boxer_company.team.fun_route",
+    "CompanyReadOnlyKnowledgeRouteDeps": "boxer_company.assistant.knowledge_routes",
+    "CompanyAssistantRuntime": "boxer_company.assistant.runtime",
+    "CompanyAssistantRuntimeDeps": "boxer_company.assistant.runtime",
+    "CompanyAssistantTurn": "boxer_company.assistant.runtime",
+    "DeviceDiagnosticFollowupAssistantRoute": "boxer_company.devices.diagnostics.followup_route",
+    "DeviceDiagnosticFollowupRouteDeps": "boxer_company.devices.diagnostics.followup_route",
+    "DeviceDbDetailAssistantRoute": "boxer_company.devices.routes.detail",
+    "DeviceDetailAssistantRoute": "boxer_company.devices.routes.detail",
+    "DeviceLedLogAssistantRoute": "boxer_company.devices.routes.led",
+    "DeviceLedPatternGuideAssistantRoute": "boxer_company.devices.routes.led",
+    "NotionPlaybookQAAssistantRoute": "boxer_company.knowledge.playbook_route",
+    "NotionPlaybookQARouteDeps": "boxer_company.knowledge.playbook_route",
+    "RecordingFailureAssistantRoute": "boxer_company.recordings.failure_route",
+    "RequestScopedRecordingsContext": "boxer_company.recordings.context",
+    "StructuredAssistantRoute": "boxer_company.assistant.structured_route",
+    "WeeklyRecordingsSummaryAssistantRoute": "boxer_company.recordings.reports.weekly_route",
+    "build_company_read_only_knowledge_routes": "boxer_company.assistant.knowledge_routes",
+    "build_company_freeform_system_prompt": "boxer_company.assistant.freeform_prompt",
+    "create_company_assistant_runtime": "boxer_company.assistant.factory",
 }
 
 
 def __getattr__(name: str) -> Any:
-    target = _LAZY_EXPORTS.get(name)
-    if target is None:
-        raise AttributeError(
-            f"module {__name__!r} has no attribute {name!r}"
-        )
-    module_name, attribute_name = target
-    value = getattr(import_module(module_name), attribute_name)
-    globals()[name] = value
-    return value
+    return _resolve_lazy_export(name, _LAZY_EXPORTS, globals())
+
 
 __all__ = [
     "AssistantFile",

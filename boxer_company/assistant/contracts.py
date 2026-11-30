@@ -33,6 +33,11 @@ class CompanyAssistantRequest:
     memory_entries: tuple[Mapping[str, Any], ...] = field(default_factory=tuple)
 
 
+def resolve_request_channel_id(request: CompanyAssistantRequest) -> str:
+    """진단 대화와 장비 작업 기록에서 사용할 원본 채널 식별자를 돌려준다."""
+    return str(request.metadata.get("channel_id") or request.channel).strip()
+
+
 @dataclass(frozen=True, slots=True)
 class SourceReference:
     source_id: str
@@ -84,6 +89,26 @@ class CompanyAssistantResult:
     memory_capture: Mapping[str, Any] | None = None
 
 
+def build_message_result(
+    *,
+    route: str,
+    outcome: AssistantOutcome,
+    body: str,
+    sources: tuple[SourceReference, ...] = (),
+    used_llm: bool = False,
+    fallback_reason: str | None = None,
+) -> CompanyAssistantResult:
+    """한 메시지로 끝나는 라우트의 답변, 출처와 대체 응답 사유를 함께 보낸다."""
+    return CompanyAssistantResult(
+        route=route,
+        outcome=outcome,
+        messages=(AssistantMessage(body=body),),
+        sources=sources,
+        used_llm=used_llm,
+        fallback_reason=fallback_reason,
+    )
+
+
 __all__ = [
     "AssistantChannel",
     "AssistantFile",
@@ -94,4 +119,6 @@ __all__ = [
     "CompanyAssistantResult",
     "DeliveryScope",
     "SourceReference",
+    "build_message_result",
+    "resolve_request_channel_id",
 ]
