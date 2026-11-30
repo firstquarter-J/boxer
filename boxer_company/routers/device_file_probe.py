@@ -1226,6 +1226,7 @@ def _locate_barcode_file_candidates(
     *,
     recordings_context: dict[str, Any] | None = None,
     device_contexts: list[dict[str, Any]] | None = None,
+    allow_hospital_expansion: bool = True,
     probe_remote_files: bool = False,
     download_remote_files: bool = False,
     compact_file_list: bool = False,
@@ -1257,10 +1258,12 @@ def _locate_barcode_file_candidates(
         }
 
     mapped_device_count = len(mapped_device_contexts)
-    all_device_contexts, used_expanded_scope = _merge_device_contexts_with_recordings_hospital_scope(
-        recordings_context,
-        mapped_device_contexts,
-    )
+    all_device_contexts, used_expanded_scope = mapped_device_contexts, False
+    if allow_hospital_expansion:
+        all_device_contexts, used_expanded_scope = _merge_device_contexts_with_recordings_hospital_scope(
+            recordings_context,
+            mapped_device_contexts,
+        )
     max_devices = _device_analysis_limit(include_hospital_scope=used_expanded_scope)
     target_device_contexts = all_device_contexts[:max_devices]
     logs_found_any = 0

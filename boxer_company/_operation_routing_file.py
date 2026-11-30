@@ -9,6 +9,7 @@ from typing import Any
 from boxer_company._operation_routing_common import (
     CompanyOperationRequestContract as CompanyAssistantRequest,
     _extract_hospital_room_scope,
+    _is_log_date_field,
     company_settings as cs,
 )
 from boxer_company.transport_contracts import (
@@ -293,6 +294,12 @@ _OPERATIONS_ROUTE_GROUP = "operations"
 _BARCODE_PATTERN = re.compile(r"(?<!\d)(\d{11})(?!\d)")
 
 
+_FILE_ROOM_LABEL_PATTERN = re.compile(
+    r"(?:^|(?<=[\s)]))(?:병실(?:명)?|진료실명)(?:[ \t]*[:=][ \t]*|[ \t]+|$)",
+    re.MULTILINE,
+)
+
+
 _DEVICE_NAME_LABEL_PATTERN = re.compile(
     r"(?:장비명|devicename)\s*[:=]?\s*([A-Za-z0-9._-]+)",
     re.IGNORECASE,
@@ -423,6 +430,35 @@ def _single_request_barcode(
         if matched is not None:
             return matched.group(1)
     return None
+
+
+def _extract_multiline_file_location(question: str) -> tuple[str, str, str] | None:
+    """바코드, 병원, 병실, 날짜, 작업이 각각 한 줄씩 입력된 경우의 범위다."""
+
+    fields = [line.strip().strip("`'\"“”‘’").strip() for line in question.splitlines()]
+    lines = [field for field in fields if field]
+    if len(lines) != 5:
+        return None
+    barcode, hospital, room, date_field, action = lines
+    date_field = re.sub(r"^(?:날짜|일자)\s*(?:[:=]\s*)?", "", date_field)
+    if not (
+        _BARCODE_PATTERN.fullmatch(barcode)
+        and _is_log_date_field(date_field)
+        and _is_barcode_device_file_probe_request(action, barcode)
+    ):
+        return None
+
+    # 병실 이름에는 '진료실' 같은 접미사가 없어도 되고, A-2처럼
+    # 장비명으로 오인될 수 있는 토큰도 위치 입력에 그대로 보존한다.
+    hospital = re.sub(r"^병원(?:명)?(?:\s*[:=]\s*|\s+|$)", "", hospital)
+    room_label = _FILE_ROOM_LABEL_PATTERN.match(room)
+    if room_label is not None:
+        room = room[room_label.end():]
+    return hospital, room, date_field
+
+
+def _has_explicit_file_room_label(question: str) -> bool:
+    return _FILE_ROOM_LABEL_PATTERN.search(question) is not None
 
 
 def _request_file_hospital_room(
