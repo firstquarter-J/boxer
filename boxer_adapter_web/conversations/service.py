@@ -12,10 +12,10 @@ from boxer import (
 from boxer.context.entries import ContextEntry
 from boxer.core import settings as core_settings
 
-from boxer_adapter_web.policies import HandoffPolicy
-from boxer_adapter_web.schemas import ConversationSnapshotDto, MessageDto, SourceReferenceDto
-from boxer_adapter_web.storage import WebChatStore
-from boxer_adapter_web.workflows import WorkflowCatalog, WorkflowDefinition, WorkflowStep, resolve_localized_text
+from boxer_adapter_web.conversations.handoff import HandoffPolicy
+from boxer_adapter_web.transport.schemas import ConversationSnapshotDto, MessageDto, SourceReferenceDto
+from boxer_adapter_web.data.store import WebChatStore
+from boxer_adapter_web.conversations.workflows import WorkflowCatalog, WorkflowDefinition, WorkflowStep, resolve_localized_text
 
 _HANGUL_PATTERN = re.compile(r"[가-힣ㄱ-ㅎㅏ-ㅣ]")
 _SMALL_TALK_NORMALIZE_PATTERN = re.compile(r"[^0-9a-zA-Z가-힣ㄱ-ㅎㅏ-ㅣ\s]")

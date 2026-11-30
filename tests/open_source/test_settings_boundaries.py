@@ -1,10 +1,47 @@
 import importlib
 import os
+from pathlib import Path
+from runpy import run_path
 import unittest
 from unittest.mock import patch
 
 
 class OpenCoreSettingsBoundaryTests(unittest.TestCase):
+    def test_example_env_supplies_defaults_for_empty_knowledge_settings(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        # 배포용 예제에 실제 값만 채워 쓰는 경로를 검증하고 개인 .env와 분리한다.
+        with patch.dict(os.environ, {"BOXER_DOTENV_PATH": str(root / ".env.example")}, clear=True):
+            settings = run_path(str(root / "boxer/core/settings.py"))
+        self.assertEqual(settings["OLLAMA_BASE_URL"], "http://127.0.0.1:11434")
+        self.assertTrue(settings["OLLAMA_MODEL"])
+        self.assertTrue(settings["ANTHROPIC_MODEL"])
+        self.assertEqual(settings["NOTION_API_BASE_URL"], "https://api.notion.com/v1")
+        self.assertTrue(settings["NOTION_API_VERSION"])
+        self.assertEqual(settings["NOTION_API_TIMEOUT_SEC"], 10)
+        self.assertEqual(settings["REQUEST_LOG_SQLITE_TIMEOUT_SEC"], 5)
+        self.assertTrue(settings["RETRIEVAL_SYNTHESIS_SYSTEM_PROMPT"])
+        self.assertTrue(settings["LLM_SYNTHESIS_MASKING_ENABLED"])
+        self.assertFalse(settings["DB_QUERY_ENABLED"])
+        self.assertFalse(settings["S3_QUERY_ENABLED"])
+        self.assertFalse(settings["LLM_SYNTHESIS_ENABLED"])
+
+    def test_nonempty_settings_override_defaults_and_invalid_numbers_still_fail(self) -> None:
+        script = str(Path(__file__).resolve().parents[2] / "boxer/core/settings.py")
+        env = {
+            "BOXER_SKIP_DOTENV": "true", "OLLAMA_MODEL": "my-model",
+            "NOTION_API_TIMEOUT_SEC": "17", "REQUEST_AUDIT_SQLITE_TIMEOUT_SEC": "9",
+            "LLM_SYNTHESIS_MASKING_ENABLED": "false",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            settings = run_path(script)
+            self.assertEqual(settings["OLLAMA_MODEL"], "my-model")
+            self.assertEqual(settings["NOTION_API_TIMEOUT_SEC"], 17)
+            self.assertEqual(settings["REQUEST_LOG_SQLITE_TIMEOUT_SEC"], 9)
+            self.assertFalse(settings["LLM_SYNTHESIS_MASKING_ENABLED"])
+            os.environ["NOTION_API_TIMEOUT_SEC"] = "invalid"
+            with self.assertRaises(ValueError):
+                run_path(script)
+
     def test_notion_personal_token_keeps_legacy_env_compatibility(self) -> None:
         settings = importlib.import_module("boxer.core.settings")
         original_personal = os.environ.get("NOTION_TOKEN_PERSONAL")

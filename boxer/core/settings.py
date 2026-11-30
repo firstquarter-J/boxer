@@ -35,29 +35,36 @@ def _getenv_any(*names: str, default: str = "") -> str:
             return value
     return default
 
+
+def _env_default(name: str, default: str, *aliases: str) -> str:
+    # 설정 예시의 빈 항목은 기본값을 쓴다. 명시된 값은 기존 변환과 검증에 넘긴다.
+    value = _getenv_any(name, *aliases)
+    return value if value.strip() else default
+
+
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "").lower()
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
 ANTHROPIC_AUTH_TOKEN = os.getenv("ANTHROPIC_AUTH_TOKEN", "")
 ANTHROPIC_AUTH_TOKEN_COMMAND = os.getenv("ANTHROPIC_AUTH_TOKEN_COMMAND", "")
 ANTHROPIC_AUTH_TOKEN_COMMAND_TIMEOUT_SEC = int(
-    os.getenv("ANTHROPIC_AUTH_TOKEN_COMMAND_TIMEOUT_SEC") or "5"
+    _env_default("ANTHROPIC_AUTH_TOKEN_COMMAND_TIMEOUT_SEC", "5")
 )
-ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-6")
-ANTHROPIC_TIMEOUT_SEC = int(os.getenv("ANTHROPIC_TIMEOUT_SEC", "60"))
-ANTHROPIC_MAX_TOKENS = int(os.getenv("ANTHROPIC_MAX_TOKENS", "700"))
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:1.5b")
-OLLAMA_TIMEOUT_SEC = int(os.getenv("OLLAMA_TIMEOUT_SEC", "300"))
-OLLAMA_HEALTH_TIMEOUT_SEC = int(os.getenv("OLLAMA_HEALTH_TIMEOUT_SEC", "2"))
-OLLAMA_TEMPERATURE = float(os.getenv("OLLAMA_TEMPERATURE", "0.0"))
+ANTHROPIC_MODEL = _env_default("ANTHROPIC_MODEL", "claude-sonnet-4-6")
+ANTHROPIC_TIMEOUT_SEC = int(_env_default("ANTHROPIC_TIMEOUT_SEC", "60"))
+ANTHROPIC_MAX_TOKENS = int(_env_default("ANTHROPIC_MAX_TOKENS", "700"))
+OLLAMA_BASE_URL = _env_default("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+OLLAMA_MODEL = _env_default("OLLAMA_MODEL", "qwen2.5:1.5b")
+OLLAMA_TIMEOUT_SEC = int(_env_default("OLLAMA_TIMEOUT_SEC", "300"))
+OLLAMA_HEALTH_TIMEOUT_SEC = int(_env_default("OLLAMA_HEALTH_TIMEOUT_SEC", "2"))
+OLLAMA_TEMPERATURE = float(_env_default("OLLAMA_TEMPERATURE", "0.0"))
 LLM_SYNTHESIS_ENABLED = os.getenv("LLM_SYNTHESIS_ENABLED", "true").lower() in {
     "1",
     "true",
     "yes",
     "on",
 }
-LLM_SYNTHESIS_MAX_EVIDENCE_CHARS = int(os.getenv("LLM_SYNTHESIS_MAX_EVIDENCE_CHARS", "7000"))
-LLM_SYNTHESIS_MASKING_ENABLED = os.getenv("LLM_SYNTHESIS_MASKING_ENABLED", "true").lower() in {
+LLM_SYNTHESIS_MAX_EVIDENCE_CHARS = int(_env_default("LLM_SYNTHESIS_MAX_EVIDENCE_CHARS", "7000"))
+LLM_SYNTHESIS_MASKING_ENABLED = _env_default("LLM_SYNTHESIS_MASKING_ENABLED", "true").lower() in {
     "1",
     "true",
     "yes",
@@ -67,7 +74,7 @@ LLM_SYNTHESIS_INCLUDE_THREAD_CONTEXT = os.getenv(
     "LLM_SYNTHESIS_INCLUDE_THREAD_CONTEXT",
     "false",
 ).lower() in {"1", "true", "yes", "on"}
-RETRIEVAL_SYNTHESIS_SYSTEM_PROMPT = os.getenv(
+RETRIEVAL_SYNTHESIS_SYSTEM_PROMPT = _env_default(
     "RETRIEVAL_SYNTHESIS_SYSTEM_PROMPT",
     "You are a retrieval-grounded assistant. Answer briefly using only provided evidence. "
     "Match the user's language when it is clear from the question; otherwise answer in English. "
@@ -75,36 +82,36 @@ RETRIEVAL_SYNTHESIS_SYSTEM_PROMPT = os.getenv(
     "If evidence is insufficient, clearly say what is missing.",
 )
 
-THREAD_CONTEXT_FETCH_LIMIT = int(os.getenv("THREAD_CONTEXT_FETCH_LIMIT", "100"))
-THREAD_CONTEXT_MAX_MESSAGES = int(os.getenv("THREAD_CONTEXT_MAX_MESSAGES", "12"))
-THREAD_CONTEXT_MAX_CHARS = int(os.getenv("THREAD_CONTEXT_MAX_CHARS", "5000"))
+THREAD_CONTEXT_FETCH_LIMIT = int(_env_default("THREAD_CONTEXT_FETCH_LIMIT", "100"))
+THREAD_CONTEXT_MAX_MESSAGES = int(_env_default("THREAD_CONTEXT_MAX_MESSAGES", "12"))
+THREAD_CONTEXT_MAX_CHARS = int(_env_default("THREAD_CONTEXT_MAX_CHARS", "5000"))
 
-NOTION_API_BASE_URL = os.getenv("NOTION_API_BASE_URL", "https://api.notion.com/v1").rstrip("/")
-NOTION_API_VERSION = os.getenv("NOTION_API_VERSION", "2022-06-28").strip()
+NOTION_API_BASE_URL = _env_default("NOTION_API_BASE_URL", "https://api.notion.com/v1").rstrip("/")
+NOTION_API_VERSION = _env_default("NOTION_API_VERSION", "2022-06-28").strip()
 # 개인/회사 integration을 분리하되 기존 설치의 NOTION_TOKEN도 읽어 마이그레이션 중 장애를 막는다.
 NOTION_TOKEN_PERSONAL = (
     os.getenv("NOTION_TOKEN_PERSONAL", "").strip()
     or os.getenv("NOTION_TOKEN", "").strip()
 )
 NOTION_TOKEN = NOTION_TOKEN_PERSONAL
-NOTION_API_TIMEOUT_SEC = int(os.getenv("NOTION_API_TIMEOUT_SEC", "10"))
-NOTION_MAX_BLOCKS = int(os.getenv("NOTION_MAX_BLOCKS", "200"))
+NOTION_API_TIMEOUT_SEC = int(_env_default("NOTION_API_TIMEOUT_SEC", "10"))
+NOTION_MAX_BLOCKS = int(_env_default("NOTION_MAX_BLOCKS", "200"))
 
 DB_QUERY_ENABLED = os.getenv("DB_QUERY_ENABLED", "").lower() in {"1", "true", "yes", "on"}
 
 DB_HOST = os.getenv("DB_HOST", "")
-DB_PORT = int(os.getenv("DB_PORT", "3306"))
+DB_PORT = int(_env_default("DB_PORT", "3306"))
 DB_USERNAME = os.getenv("DB_USERNAME", "")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "")
 DB_DATABASE = os.getenv("DB_DATABASE", "")
 
-DB_QUERY_TIMEOUT_SEC = int(os.getenv("DB_QUERY_TIMEOUT_SEC", "8"))
-DB_QUERY_MAX_ROWS = int(os.getenv("DB_QUERY_MAX_ROWS", "20"))
-DB_QUERY_MAX_SQL_CHARS = int(os.getenv("DB_QUERY_MAX_SQL_CHARS", "600"))
+DB_QUERY_TIMEOUT_SEC = int(_env_default("DB_QUERY_TIMEOUT_SEC", "8"))
+DB_QUERY_MAX_ROWS = int(_env_default("DB_QUERY_MAX_ROWS", "20"))
+DB_QUERY_MAX_SQL_CHARS = int(_env_default("DB_QUERY_MAX_SQL_CHARS", "600"))
 
 S3_QUERY_ENABLED = os.getenv("S3_QUERY_ENABLED", "").lower() in {"1", "true", "yes", "on"}
 AWS_REGION = os.getenv("AWS_REGION", "").strip()
-S3_QUERY_TIMEOUT_SEC = int(os.getenv("S3_QUERY_TIMEOUT_SEC", "8"))
+S3_QUERY_TIMEOUT_SEC = int(_env_default("S3_QUERY_TIMEOUT_SEC", "8"))
 
 # REQUEST_AUDIT_*는 기존 공개 설치의 입력 호환으로만 읽는다. 새 설정값과
 # module API는 REQUEST_LOG_* 이름 하나만 노출한다.
@@ -119,18 +126,10 @@ REQUEST_LOG_SQLITE_PATH = _getenv_any(
     default=str(PROJECT_ROOT / "data" / "request_log.db"),
 ).strip()
 REQUEST_LOG_SQLITE_TIMEOUT_SEC = int(
-    _getenv_any(
-        "REQUEST_LOG_SQLITE_TIMEOUT_SEC",
-        "REQUEST_AUDIT_SQLITE_TIMEOUT_SEC",
-        default="5",
-    )
+    _env_default("REQUEST_LOG_SQLITE_TIMEOUT_SEC", "5", "REQUEST_AUDIT_SQLITE_TIMEOUT_SEC")
 )
 REQUEST_LOG_SQLITE_BUSY_TIMEOUT_MS = int(
-    _getenv_any(
-        "REQUEST_LOG_SQLITE_BUSY_TIMEOUT_MS",
-        "REQUEST_AUDIT_SQLITE_BUSY_TIMEOUT_MS",
-        default="5000",
-    )
+    _env_default("REQUEST_LOG_SQLITE_BUSY_TIMEOUT_MS", "5000", "REQUEST_AUDIT_SQLITE_BUSY_TIMEOUT_MS")
 )
 REQUEST_LOG_SQLITE_INIT_ON_STARTUP = _getenv_any(
     "REQUEST_LOG_SQLITE_INIT_ON_STARTUP",

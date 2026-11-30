@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import argparse
 
-from boxer_adapter_web.auth import hash_password
+from boxer_adapter_web.admin.auth import hash_password
 from boxer_adapter_web.settings import get_web_settings
-from boxer_adapter_web.storage import WebChatStore
+from boxer_adapter_web.data.store import WebChatStore
 
 
 def main() -> None:

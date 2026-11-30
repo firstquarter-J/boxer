@@ -8,7 +8,7 @@ from boxer.context.windowing import (
     window_context_entries,
 )
 import boxer_adapter_slack
-from boxer_adapter_slack.context import (
+from boxer_adapter_slack.events.threads import (
     _load_slack_thread_context,
     _normalize_slack_context_entries,
     load_slack_thread_context_entries,

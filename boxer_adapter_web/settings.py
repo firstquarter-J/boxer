@@ -5,9 +5,9 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from boxer_adapter_web.policies import HandoffPolicy
-from boxer_adapter_web.security import parse_bool
-from boxer_adapter_web.workflows import WorkflowCatalog, load_workflow_config
+from boxer_adapter_web.conversations.handoff import HandoffPolicy
+from boxer_adapter_web.transport.security import parse_bool
+from boxer_adapter_web.conversations.workflows import WorkflowCatalog, load_workflow_config
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -47,8 +47,8 @@ def get_web_settings() -> WebSettings:
     )
     web_config_path = _resolve_optional_path(os.getenv("BOXER_WEB_CONFIG_PATH", ""))
     web_config = load_workflow_config(web_config_path)
-    starter_options = _parse_starter_options(
-        _env_or_config("BOXER_WEB_STARTER_OPTIONS", web_config.get("starterOptions"), "")
+    starter_options = _parse_list_setting(
+        _env_or_config("BOXER_WEB_STARTER_OPTIONS", web_config.get("starterOptions"), ""), separator="||",
     )
     workflow_config_path = _resolve_optional_path(os.getenv("BOXER_WEB_WORKFLOW_CONFIG_PATH", ""))
     workflow_config = load_workflow_config(workflow_config_path) if workflow_config_path else web_config
@@ -62,16 +62,17 @@ def get_web_settings() -> WebSettings:
 
     return WebSettings(
         host=os.getenv("BOXER_WEB_HOST", "127.0.0.1").strip() or "127.0.0.1",
-        port=int(os.getenv("BOXER_WEB_PORT", "8000")),
+        port=int(os.getenv("BOXER_WEB_PORT", "").strip() or "8000"),
         secret_key=os.getenv("BOXER_WEB_SECRET_KEY", "boxer-web-dev-secret").strip()
         or "boxer-web-dev-secret",
-        data_path=_resolve_path(os.getenv("BOXER_WEB_DATA_PATH", "data/web_chat.db")),
+        # 예제 환경 파일의 빈 경로는 저장소 전체를 데이터나 문서 경로로 선택하지 않는다.
+        data_path=_resolve_path(os.getenv("BOXER_WEB_DATA_PATH", "").strip() or "data/web_chat.db"),
         knowledge_source=os.getenv("BOXER_WEB_KNOWLEDGE_SOURCE", "markdown").strip().lower() or "markdown",
         markdown_root=_resolve_path(
-            os.getenv("BOXER_WEB_MARKDOWN_ROOT", "examples/web_knowledge/markdown")
+            os.getenv("BOXER_WEB_MARKDOWN_ROOT", "").strip() or "examples/web_knowledge/markdown"
         ),
         admin_dist_path=_resolve_path(
-            os.getenv("BOXER_WEB_ADMIN_DIST_PATH", "widget/dist/admin")
+            os.getenv("BOXER_WEB_ADMIN_DIST_PATH", "").strip() or "widget/dist/admin"
         ),
         admin_cookie_name="boxer_web_admin_session",
         admin_csrf_cookie_name="boxer_web_admin_csrf",
@@ -82,14 +83,14 @@ def get_web_settings() -> WebSettings:
             default=False,
         ),
         admin_session_max_age_sec=60 * 60 * 24 * 7,
-        widget_allowed_origins=_parse_csv_or_json_list(
+        widget_allowed_origins=_parse_list_setting(
             _env_or_config(
                 "BOXER_WEB_WIDGET_ALLOWED_ORIGINS",
                 web_config.get("widgetAllowedOrigins", web_config.get("allowedOrigins")),
                 legacy_allowed_origins,
             )
         ),
-        admin_allowed_origins=_parse_csv_or_json_list(
+        admin_allowed_origins=_parse_list_setting(
             _env_or_config(
                 "BOXER_WEB_ADMIN_ALLOWED_ORIGINS",
                 web_config.get("adminAllowedOrigins"),
@@ -140,7 +141,8 @@ def _split_csv(raw_value: str) -> list[str]:
     return [item.strip() for item in raw_value.split(",") if item.strip()]
 
 
-def _parse_csv_or_json_list(raw_value: str) -> list[str]:
+def _parse_list_setting(raw_value: str, *, separator: str = ",") -> list[str]:
+    # 환경 설정은 JSON 배열이나 해당 항목의 구분자로 나열한 문자열을 받는다.
     normalized = (raw_value or "").strip()
     if not normalized:
         return []
@@ -151,24 +153,7 @@ def _parse_csv_or_json_list(raw_value: str) -> list[str]:
             parsed = None
         if isinstance(parsed, list):
             return [str(item).strip() for item in parsed if str(item).strip()]
-    return _split_csv(normalized)
-
-
-def _parse_starter_options(raw_value: str) -> list[str]:
-    normalized = (raw_value or "").strip()
-    if not normalized:
-        return []
-
-    # env 한 줄로도 쓰기 쉽고, 필요하면 JSON 배열도 받을 수 있게 둘 다 허용한다.
-    if normalized.startswith("["):
-        try:
-            parsed = json.loads(normalized)
-        except json.JSONDecodeError:
-            parsed = None
-        if isinstance(parsed, list):
-            return [str(item).strip() for item in parsed if str(item).strip()]
-
-    return [item.strip() for item in normalized.split("||") if item.strip()]
+    return [item.strip() for item in normalized.split(separator) if item.strip()]
 
 
 def _env_or_config(env_key: str, config_value: object, default: str) -> str:

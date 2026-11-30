@@ -3,7 +3,7 @@ import unittest
 from typing import Any
 from unittest.mock import patch
 
-from boxer_adapter_slack import common
+from boxer_adapter_slack.events import handlers as common
 
 
 class _FakeApp:

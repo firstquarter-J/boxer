@@ -6,11 +6,11 @@ from boxer_adapter_slack import settings as ss
 
 
 LEGACY_ENTRYPOINT_ALIASES = {
-    "boxer.adapters.common.slack": "boxer_adapter_slack.common",
-    "boxer.adapters.factory": "boxer_adapter_slack.factory",
-    "boxer.adapters.sample.slack": "boxer_adapter_slack.sample",
+    "boxer.adapters.common.slack": "boxer_adapter_slack.events.handlers",
+    "boxer.adapters.factory": "boxer_adapter_slack.apps.loader",
+    "boxer.adapters.sample.slack": "boxer_adapter_slack.apps.sample",
     # Old alias wrapper defaulted to the sample adapter when self-pointing.
-    "boxer.adapters.slack": "boxer_adapter_slack.sample",
+    "boxer.adapters.slack": "boxer_adapter_slack.apps.sample",
 }
 
 

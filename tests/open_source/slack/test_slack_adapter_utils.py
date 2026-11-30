@@ -1,6 +1,6 @@
 import unittest
 
-from boxer_adapter_slack.utils import (
+from boxer_adapter_slack.events.text import (
     _extract_question,
     _format_reply_text,
     _safe_float,

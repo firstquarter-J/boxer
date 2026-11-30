@@ -40,15 +40,20 @@ class MarkdownKnowledgeSource:
 
     def load_documents(self) -> list[KnowledgeDocument]:
         documents: list[KnowledgeDocument] = []
-        if not self._root.exists():
-            return documents
-
-        for path in sorted(self._root.rglob("*.md")):
-            text = path.read_text(encoding="utf-8").strip()
+        root = self._root.resolve()
+        for path in sorted(root.rglob("*.md")):
+            # 설정한 디렉터리 밖으로 연결되는 심볼릭 링크는 문서 공개 범위에서 제외한다.
+            try:
+                target = path.resolve(strict=True)
+            except (FileNotFoundError, RuntimeError):
+                continue
+            if not target.is_relative_to(root) or not target.is_file():
+                continue
+            text = target.read_text(encoding="utf-8").strip()
             if not text:
                 continue
             title, content = _parse_markdown_document(path, text)
-            relative_path = path.relative_to(self._root).as_posix()
+            relative_path = path.relative_to(root).as_posix()
             documents.append(
                 KnowledgeDocument(
                     id=f"markdown:{relative_path}",

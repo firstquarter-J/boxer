@@ -18,10 +18,10 @@ from boxer.retrieval import (
     score_knowledge_document,
 )
 from boxer_adapter_web.app import create_web_app
-from boxer_adapter_web.auth import hash_password
+from boxer_adapter_web.admin.auth import hash_password
 from boxer_adapter_web.settings import get_web_settings
-from boxer_adapter_web.storage import WebChatStore
-from boxer_adapter_web.workflows import WorkflowCatalog
+from boxer_adapter_web.data.store import WebChatStore
+from boxer_adapter_web.conversations.workflows import WorkflowCatalog
 
 
 # Node BFF 전환 때도 그대로 유지해야 하는 외부 transport 필드 집합을 명시한다.
@@ -63,6 +63,20 @@ _ADMIN_USER_CONTRACT_FIELDS = {"id", "email", "name"}
 
 
 class BoxerWebAdapterTests(unittest.TestCase):
+    def test_blank_template_values_select_default_web_paths(self) -> None:
+        # 공통 환경 템플릿에서 Slack 값만 설정해도 Web은 지정된 문서 폴더를 유지한다.
+        blank_keys = dict.fromkeys((
+            "BOXER_WEB_PORT", "BOXER_WEB_DATA_PATH",
+            "BOXER_WEB_MARKDOWN_ROOT", "BOXER_WEB_ADMIN_DIST_PATH",
+        ), "")
+        with patch.dict(os.environ, {}, clear=True):
+            expected = get_web_settings()
+        with patch.dict(os.environ, blank_keys, clear=True):
+            actual = get_web_settings()
+        for key in ("port", "data_path", "markdown_root", "admin_dist_path"):
+            with self.subTest(key=key):
+                self.assertEqual(getattr(actual, key), getattr(expected, key))
+
     def test_public_package_exports_create_web_app(self) -> None:
         self.assertIs(boxer_adapter_web.create_web_app, create_web_app)
 
@@ -348,7 +362,7 @@ class BoxerWebAdapterTests(unittest.TestCase):
             },
         )
 
-    @patch("boxer_adapter_web.chat.create_answer_engine_from_settings")
+    @patch("boxer_adapter_web.conversations.service.create_answer_engine_from_settings")
     def test_widget_websocket_roundtrip(self, mocked_engine_factory) -> None:
         mocked_engine_factory.return_value.answer.return_value = AnswerResult(
             text="Refunds are reviewed within 3 business days.",

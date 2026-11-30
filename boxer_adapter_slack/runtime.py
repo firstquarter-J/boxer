@@ -2,7 +2,7 @@ import logging
 
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
-from boxer_adapter_slack.factory import create_app
+from boxer_adapter_slack.apps.loader import create_app
 from boxer_adapter_slack import settings as ss
 
 

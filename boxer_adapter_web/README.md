@@ -5,6 +5,14 @@ Public FastAPI web adapter package for Boxer.
 이 패키지는 widget API/WebSocket, admin UI/API, SQLite 대화 저장소, knowledge sync를 제공한다.
 widget UI 자체는 실제 서비스가 호스팅하고 이 서버와 교차 origin으로 통신한다.
 
+## 코드 구조
+
+- `app.py`에서 저장소와 서비스를 조립하고 `runtime.py`에서 서버를 실행한다. `settings.py`는 환경 설정과 관리자 정적 파일 경로를 읽는다.
+- `admin/`은 관리자 인증, 초기 계정 생성, 관리자 API와 WebSocket을 담당한다.
+- `conversations/`는 채팅 응답, 워크플로와 상담원 연결 정책을 담는다.
+- `data/`는 SQLite 저장소와 지식 문서 동기화를 담당한다.
+- `transport/`는 위젯 API와 WebSocket, 요청 보호, 메시지 스키마와 실시간 전달을 담당한다.
+
 ## Install
 
 ```bash

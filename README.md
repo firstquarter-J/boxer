@@ -17,7 +17,7 @@ Boxer는 오픈소스로 재사용 가능한 `Retrieval-Grounded Assistant (RGA)
 ## 이 저장소가 담고 있는 것
 
 - `boxer/`: 채널 중립 RAG core
-- `boxer_adapter_slack/`: 공개 Slack reference adapter
+- `boxer_adapter_slack/`: Slack 문서 질의응답과 사용자 정의 앱용 이벤트 처리
 - `boxer_adapter_web/`: 공개 FastAPI 기반 웹 adapter
 - `widget/`: 공개 iframe SDK + 서비스 호스팅용 widget SPA + 분리된 admin 빌드
 
@@ -35,50 +35,18 @@ Boxer는 오픈소스로 재사용 가능한 `Retrieval-Grounded Assistant (RGA)
 - `boxer_adapter_web`: 지금 설치해서 쓸 수 있는 공개 웹 adapter alpha
 - `widget`: 지금 빌드해서 쓸 수 있는 공개 웹 widget alpha
 
-## Monorepo Layout
+## 공개 패키지와 소스 구조
 
-```text
-boxer/
-  pyproject.toml
-  boxer/
-    answering.py
-    core/
-    context/
-    observability/
-    retrieval/
-      connectors/
-      knowledge.py
-  boxer_adapter_slack/
-    pyproject.toml
-  boxer_adapter_web/
-    pyproject.toml
-    runtime.py
-    app.py
-  widget/
-    package.json
-    src/
-  examples/
-  tests/
-```
+| 패키지 | 기능별 소스 |
+| --- | --- |
+| `boxer/` | `answering.py`는 답변 엔진의 공개 진입점이다. `core/`는 설정과 모델 호출, `context/`는 대화 문맥, `retrieval/`은 지식 검색과 근거 합성, `observability/`는 요청 기록을 맡는다. |
+| `boxer_adapter_slack/` | `apps/`에는 앱 선택, 샘플 앱과 문서 질의응답 앱이 있다. `events/`는 슬랙 이벤트, 스레드와 메시지 처리를 맡는다. |
+| `boxer_adapter_web/` | `app.py`가 웹 서버를 조립한다. `admin/`은 관리자 인증과 API, `conversations/`는 대화와 상담원 연결, `data/`는 저장과 문서 동기화, `transport/`는 위젯 요청과 실시간 전송을 맡는다. |
+| `widget/` | `src/sdk/`는 서비스에 설치하는 SDK, `src/widget/`은 고객용 채팅 화면, `src/admin/`은 관리자 화면이다. 공통 대화 타입과 스타일은 `src/shared/`에 있다. |
 
-경계 원칙:
+코어는 어떤 채널에서도 재사용할 수 있는 답변 엔진과 검색 기능을 제공한다. 어댑터는 이를 가져와 채널이나 조직에 필요한 질문 라우팅, 정책과 권한 검사를 적용한다.
 
-- open core에는 조직 고유 규칙을 넣지 않는다
-- 질문 라우팅, 정책 가드, 권한 규칙은 adapter/domain 패키지에 둔다
-- 공개 패키지는 다른 adapter가 `import`해서 확장할 수 있어야 한다
-
-open core 내부 구조:
-
-- `boxer/answering.py`: 공개 `AnswerEngine`, `AnswerRequest`, `AnswerResult` facade
-- `boxer/core`: 설정, LLM, 공통 utils
-- `boxer/context`: entries / builder / windowing
-- `boxer/observability`: request log / sqlite snapshot helper
-- `boxer/retrieval/connectors`: DB/S3/Notion connector
-- `boxer/retrieval/knowledge.py`: Markdown / Notion knowledge source contract
-- `boxer/retrieval/synthesis.py`: retrieval evidence masking / serialization / synthesis
-- `boxer_adapter_slack/context.py`: Slack thread/history loader
-- `boxer_adapter_web`: FastAPI runtime / SQLite store / admin auth / knowledge sync / widget chat
-- `widget`: 서비스에 설치하는 iframe SDK / widget SPA와 Boxer Web용 admin 빌드
+`examples/`에는 어댑터 구현과 위젯 설치 예제가 있다. `tests/open_source/`의 `core/`, `slack/`, `web/`에서 각 영역의 테스트를 찾을 수 있다. 공개 패키지만 사용하는지 검사하는 스크립트는 `scripts/verify_open_core_boundary.sh`다.
 
 ## 환경 파일
 
@@ -107,10 +75,10 @@ Notion source를 쓸 때는 `BOXER_WEB_NOTION_PAGE_IDS`에 page ID를 쉼표로 
 
 ## 빠른 시작
 
-### Sample Slack Adapter
+### Slack 문서 질의응답
 
-`sample adapter`는 open core 동작 확인용 최소 구현이다.
-도메인 전용 규칙 없이 Slack 이벤트 정규화, reply wrapper, request log 흐름만 확인할 수 있다.
+Slack에서 봇을 멘션하면 지정한 문서를 조회하고 답변과 출처를 스레드에 표시한다.
+문서를 읽을 수 있는 채널은 Slack 채널 ID로 지정한다. 해당 채널의 구성원은 봇이 읽는 문서 내용을 답변으로 볼 수 있다.
 
 ```bash
 python3.11 -m venv .venv
@@ -120,33 +88,27 @@ pip install -e ./boxer_adapter_slack
 cp .env.example .env
 ```
 
-최소 환경 변수:
+Slack 앱에서 Socket Mode와 `app_mention` 이벤트를 활성화하고, `app_mentions:read`와 `chat:write` 권한으로 워크스페이스에 설치한다. 앱 토큰에는 `connections:write` 권한이 필요하다. 봇을 문서 답변용 채널에 초대하고 `.env`에 `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `SLACK_SIGNING_SECRET`을 설정한다. [Slack의 Socket Mode 설정](https://docs.slack.dev/apis/events-api/using-socket-mode/)
 
-- `SLACK_BOT_TOKEN`
-- `SLACK_APP_TOKEN`
-- `SLACK_SIGNING_SECRET`
+저장소의 예제 문서로 시작하려면 아래 값을 `.env`에 추가한다. `C0123456789`는 실제 채널 ID로 교체한다. 여러 채널은 쉼표로 구분한다.
 
-선택:
+```dotenv
+BOXER_SLACK_KNOWLEDGE_SOURCE=markdown
+BOXER_SLACK_MARKDOWN_ROOT=examples/web_knowledge/markdown
+BOXER_SLACK_ALLOWED_CHANNEL_IDS=C0123456789
+```
 
-- `ADAPTER_ENTRYPOINT=boxer_adapter_slack.sample:create_app`
-- LLM 기능을 실험할 때만 `LLM_PROVIDER`와 provider별 env(`ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`, `OLLAMA_*`) 추가
-
-참고:
-
-- 실제 Slack 런타임 진입점은 `boxer_adapter_slack.runtime:main`
-
-실행:
+노션을 쓰려면 `BOXER_SLACK_KNOWLEDGE_SOURCE=notion`과 `BOXER_SLACK_NOTION_PAGE_IDS`를 설정한다. 페이지 ID는 쉼표로 구분하고, 해당 페이지를 읽을 수 있는 노션 통합의 토큰을 `NOTION_TOKEN_PERSONAL`에 설정한다. 문서 소스와 허용 채널을 지정한 뒤 다음 명령으로 실행한다.
 
 ```bash
-scripts/smoke_sample_adapter.sh
 boxer-slack
 ```
 
-`smoke_sample_adapter.sh`는 `BOXER_SKIP_DOTENV=true`로 실행돼서, 로컬 `.env`에 다른 설정이 있어도 샘플 팩토리 확인만 안정적으로 수행한다.
+예제 문서에서는 `@Bot How long does a refund review take?`로 환불 정책과 출처를 확인할 수 있다. 모델을 설정하지 않으면 질문의 단어와 일치하는 문서 발췌를 제공한다.
 
-예시:
+`LLM_SYNTHESIS_ENABLED=true`와 `LLM_PROVIDER`, 해당 제공자의 인증 또는 접속 설정을 지정하면 질문에 다른 표현이 쓰여도 검색어를 바꿔 한 번 더 찾을 수 있다. 모델이 고른 인용문을 원문과 대조한 뒤 해당 문서의 출처를 표시한다. 패키지를 wheel로 설치한 환경에서는 `BOXER_DOTENV_PATH`에 설정 파일의 절대 경로를 지정할 수 있다.
 
-- `@Bot ping`
+`ADAPTER_ENTRYPOINT`를 명시하면 해당 앱을 실행한다. 문서 설정과 엔트리포인트가 모두 비어 있으면 기본 샘플 앱이 `ping`에 답한다. `scripts/smoke_sample_adapter.sh`는 Slack에 연결하지 않고 샘플 앱의 조립을 확인한다.
 
 ### Web Chat Alpha
 
@@ -200,7 +162,7 @@ widget은 별도 터미널에서 `pnpm --prefix widget dev`로 띄운 뒤
 
 새 Slack 도메인을 붙일 때는 open core를 수정하기보다 Slack adapter를 추가하는 쪽을 권장한다.
 
-1. `boxer_adapter_slack.sample`를 시작점으로 삼는다
+1. `boxer_adapter_slack.apps.sample`를 시작점으로 삼는다
 2. 질문 파싱, 정책 가드, retrieval 라우터를 도메인 모듈에 둔다
 3. `ADAPTER_ENTRYPOINT=<your_module>:create_app` 으로 연결한다
 4. 공통으로 재사용 가능한 코드는 `boxer/core`, `boxer/context`, `boxer/observability`, `boxer/retrieval`에만 올린다
@@ -373,11 +335,15 @@ pnpm --prefix widget build
 
 - 공개 widget 빌드 검증
 
-```bash
-./.venv/bin/python -m unittest discover -s tests
-```
+전체 개발 의존성과 pytest를 설치한 체크아웃에서는 다음 명령으로 함수형 테스트까지 실행한다. 상태 파일 검증에 쓰는 임시 디렉터리는 현재 사용자만 접근할 수 있는 홈 디렉터리 아래에 만든다.
 
-- 저장소 전체 테스트
+```bash
+(
+  test_tmp="$(mktemp -d "${HOME}/boxer-tests.XXXXXX")" || exit 1
+  trap 'rm -rf -- "$test_tmp"' EXIT
+  TMPDIR="$test_tmp" ./.venv/bin/python -m pytest -q --basetemp="$test_tmp/pytest" tests
+)
+```
 
 ## Contributing
 

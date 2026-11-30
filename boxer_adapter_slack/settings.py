@@ -1,4 +1,5 @@
 import os
+from collections.abc import Mapping
 
 from boxer.core import settings as _core_settings
 
@@ -8,7 +9,23 @@ _ = _core_settings.PROJECT_ROOT
 SLACK_BOT_TOKEN = os.getenv("SLACK_BOT_TOKEN", "")
 SLACK_APP_TOKEN = os.getenv("SLACK_APP_TOKEN", "")
 SLACK_SIGNING_SECRET = os.getenv("SLACK_SIGNING_SECRET", "")
-ADAPTER_ENTRYPOINT = os.getenv("ADAPTER_ENTRYPOINT", "boxer_adapter_slack.sample:create_app")
+
+
+def _resolve_entrypoint(env: Mapping[str, str]) -> str:
+    # 도메인별 명시 진입점은 우선하며 지식 설정이 일부만 들어온 경우도 지식 앱에서 검증한다.
+    explicit = env.get("ADAPTER_ENTRYPOINT", "").strip()
+    if explicit:
+        return explicit
+    knowledge_keys = (
+        "BOXER_SLACK_KNOWLEDGE_SOURCE", "BOXER_SLACK_MARKDOWN_ROOT",
+        "BOXER_SLACK_NOTION_PAGE_IDS", "BOXER_SLACK_ALLOWED_CHANNEL_IDS",
+    )
+    if any(env.get(key, "").strip() for key in knowledge_keys):
+        return "boxer_adapter_slack.apps.knowledge:create_app"
+    return "boxer_adapter_slack.apps.sample:create_app"
+
+
+ADAPTER_ENTRYPOINT = _resolve_entrypoint(os.environ)
 
 
 def validate_slack_tokens() -> None:

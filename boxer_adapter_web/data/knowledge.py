@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 from typing import Any
 
 from boxer.retrieval import MarkdownKnowledgeSource, NotionKnowledgeSource
 
-from boxer_adapter_web.schemas import KnowledgeDocumentDetailDto, KnowledgeDocumentSummaryDto, KnowledgeStatusDto, KnowledgeSyncRunDto
+from boxer_adapter_web.transport.schemas import KnowledgeDocumentDetailDto, KnowledgeDocumentSummaryDto, KnowledgeStatusDto, KnowledgeSyncRunDto
 from boxer_adapter_web.settings import WebSettings
-from boxer_adapter_web.storage import WebChatStore
+from boxer_adapter_web.data.store import WebChatStore, _utc_now
 
 
 class KnowledgeManager:
@@ -53,34 +52,18 @@ class KnowledgeManager:
         )
 
     def list_documents(self) -> list[KnowledgeDocumentSummaryDto]:
-        documents = []
-        for row in self._store.list_knowledge_documents():
-            excerpt = str(row.get("content") or "").strip().replace("\n", " ")[:160]
-            documents.append(
-                KnowledgeDocumentSummaryDto(
-                    id=row["id"],
-                    title=row["title"],
-                    sourceType=row["source_type"],
-                    sourceUri=row["source_uri"],
-                    excerpt=excerpt,
-                    syncedAt=row["synced_at"],
-                )
-            )
-        return documents
+        return [
+            KnowledgeDocumentSummaryDto(**_summary_fields(row))
+            for row in self._store.list_knowledge_documents()
+        ]
 
     def get_document(self, document_id: str) -> KnowledgeDocumentDetailDto | None:
         row = self._store.get_knowledge_document(document_id)
         if not row:
             return None
-        excerpt = str(row.get("content") or "").strip().replace("\n", " ")[:160]
         metadata = row.get("metadata_json")
         return KnowledgeDocumentDetailDto(
-            id=row["id"],
-            title=row["title"],
-            sourceType=row["source_type"],
-            sourceUri=row["source_uri"],
-            excerpt=excerpt,
-            syncedAt=row["synced_at"],
+            **_summary_fields(row),
             content=row["content"],
             metadata={} if metadata is None else json.loads(str(metadata)),
         )
@@ -107,5 +90,13 @@ def _to_sync_run_dto(record: dict[str, Any]) -> KnowledgeSyncRunDto:
     )
 
 
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+def _summary_fields(row: dict[str, Any]) -> dict[str, Any]:
+    # 목록과 상세 응답은 같은 문서 식별자와 160자 미리보기를 제공한다.
+    return {
+        "id": row["id"],
+        "title": row["title"],
+        "sourceType": row["source_type"],
+        "sourceUri": row["source_uri"],
+        "excerpt": str(row.get("content") or "").strip().replace("\n", " ")[:160],
+        "syncedAt": row["synced_at"],
+    }

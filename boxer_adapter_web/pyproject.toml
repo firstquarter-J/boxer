@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "boxer-adapter-web"
-version = "0.1.0"
+version = "0.1.1"
 description = "Public web adapter package for Boxer."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-  "boxer>=0.1.0",
+  "boxer>=0.1.1",
   "fastapi==0.116.1",
   "pydantic>=2.11,<3",
   "uvicorn==0.35.0",
@@ -18,18 +18,24 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# FastAPI TestClient가 쓰는 HTTP client는 Web 서버 runtime과 분리한다.
-test = ["httpx==0.28.1"]
+# 웹 요청 검증과 공개 패키지의 설치 계약 검사에 사용하는 테스트 의존성이다.
+test = ["httpx==0.28.1", "packaging"]
 
 [project.urls]
 Repository = "https://github.com/firstquarter-J/boxer"
 
 [project.scripts]
 boxer-web = "boxer_adapter_web.runtime:main"
-boxer-web-bootstrap-admin = "boxer_adapter_web.bootstrap_admin:main"
+boxer-web-bootstrap-admin = "boxer_adapter_web.admin.bootstrap:main"
 
 [tool.setuptools]
-packages = ["boxer_adapter_web"]
+packages = [
+    "boxer_adapter_web",
+    "boxer_adapter_web.admin",
+    "boxer_adapter_web.conversations",
+    "boxer_adapter_web.data",
+    "boxer_adapter_web.transport",
+]
 
 [tool.setuptools.package-dir]
 boxer_adapter_web = "."

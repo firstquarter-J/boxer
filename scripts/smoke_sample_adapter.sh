@@ -12,7 +12,7 @@ fi
 export SLACK_BOT_TOKEN="${SLACK_BOT_TOKEN:-xoxb-sample-token}"
 export SLACK_APP_TOKEN="${SLACK_APP_TOKEN:-xapp-sample-token}"
 export SLACK_SIGNING_SECRET="${SLACK_SIGNING_SECRET:-sample-signing-secret}"
-export ADAPTER_ENTRYPOINT="${ADAPTER_ENTRYPOINT:-boxer_adapter_slack.sample:create_app}"
+export ADAPTER_ENTRYPOINT="${ADAPTER_ENTRYPOINT:-boxer_adapter_slack.apps.sample:create_app}"
 # smoke는 운영자 shell의 dotenv/provider/audit/S3 설정을 상속하지 않고 로컬·무상태로 실행한다.
 export BOXER_SKIP_DOTENV=true
 export LLM_SYNTHESIS_ENABLED=false
@@ -35,7 +35,7 @@ WebClient.auth_test = lambda self, **kwargs: {  # type: ignore[method-assign]
     "bot_id": "B_SAMPLE",
 }
 
-from boxer_adapter_slack.factory import create_app
+from boxer_adapter_slack.apps.loader import create_app
 
 app = create_app()
 print(type(app).__name__)

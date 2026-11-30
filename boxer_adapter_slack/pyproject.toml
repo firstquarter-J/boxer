@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "boxer-adapter-slack"
-version = "0.1.0"
+version = "0.1.1"
 description = "Public Slack adapter package for Boxer."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-  "boxer>=0.1.0",
+  "boxer>=0.1.1",
   "slack-bolt==1.26.0",
 ]
 
@@ -20,7 +20,11 @@ Repository = "https://github.com/firstquarter-J/boxer"
 boxer-slack = "boxer_adapter_slack.runtime:main"
 
 [tool.setuptools]
-packages = ["boxer_adapter_slack"]
+packages = [
+    "boxer_adapter_slack",
+    "boxer_adapter_slack.apps",
+    "boxer_adapter_slack.events",
+]
 
 [tool.setuptools.package-dir]
 boxer_adapter_slack = "."

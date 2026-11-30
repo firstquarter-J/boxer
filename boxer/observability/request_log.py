@@ -555,35 +555,13 @@ def _list_request_log_recent(
     }
 
 
-def _summarize_request_log_by_user(
-    *,
-    target_date: str | None = None,
-    limit: int | None = None,
-    db_path: str | Path | None = None,
-) -> dict[str, Any]:
-    actual_limit = _normalize_request_log_query_limit(limit, default=10, max_limit=20)
-    where_clause, parameters = _build_request_log_filter_clause(target_date=target_date)
-    total_count = int(
-        _query_request_log_value(
-            f"SELECT COUNT(*) AS value FROM {_REQUEST_LOG_TABLE_NAME} {where_clause}",
-            parameters,
-            db_path=db_path,
-        )
-        or 0
-    )
-    unique_user_count = int(
-        _query_request_log_value(
-            f"""
-            SELECT COUNT(DISTINCT userId) AS value
-            FROM {_REQUEST_LOG_TABLE_NAME}
-            {where_clause}
-            """,
-            parameters,
-            db_path=db_path,
-        )
-        or 0
-    )
-    rows = _query_request_log_rows(
+def _top_request_log_users(
+    where_clause: str,
+    parameters: list[Any],
+    limit: int,
+    db_path: str | Path | None,
+) -> list[dict[str, Any]]:
+    return _query_request_log_rows(
         f"""
         SELECT
             userId,
@@ -597,20 +575,12 @@ def _summarize_request_log_by_user(
         ORDER BY requestCount DESC, lastRequestedAtLocal DESC, userId ASC
         LIMIT ?
         """,
-        [*parameters, actual_limit],
+        [*parameters, limit],
         db_path=db_path,
     )
-    return {
-        "dbPath": str(_request_log_db_path(db_path)),
-        "targetDate": target_date,
-        "limit": actual_limit,
-        "totalCount": total_count,
-        "uniqueUserCount": unique_user_count,
-        "rows": rows,
-    }
 
 
-def _summarize_request_log_by_route(
+def _summarize_request_log_by_user(
     *,
     target_date: str | None = None,
     limit: int | None = None,
@@ -618,31 +588,31 @@ def _summarize_request_log_by_route(
 ) -> dict[str, Any]:
     actual_limit = _normalize_request_log_query_limit(limit, default=10, max_limit=20)
     where_clause, parameters = _build_request_log_filter_clause(target_date=target_date)
-    total_count = int(
-        _query_request_log_value(
-            f"SELECT COUNT(*) AS value FROM {_REQUEST_LOG_TABLE_NAME} {where_clause}",
-            parameters,
-            db_path=db_path,
-        )
-        or 0
-    )
-    unique_route_count = int(
-        _query_request_log_value(
-            f"""
-            SELECT COUNT(*) AS value
-            FROM (
-                SELECT routeName, COALESCE(NULLIF(TRIM(routeMode), ''), '') AS routeMode
-                FROM {_REQUEST_LOG_TABLE_NAME}
-                {where_clause}
-                GROUP BY routeName, COALESCE(NULLIF(TRIM(routeMode), ''), '')
-            )
-            """,
-            parameters,
-            db_path=db_path,
-        )
-        or 0
-    )
-    rows = _query_request_log_rows(
+    # 전체 요청 수와 사용자 수는 같은 날짜 범위를 한 번만 조회한다.
+    counts = _query_request_log_rows(
+        f"SELECT COUNT(*) AS totalCount, COUNT(DISTINCT userId) AS uniqueUserCount "
+        f"FROM {_REQUEST_LOG_TABLE_NAME} {where_clause}",
+        parameters,
+        db_path=db_path,
+    )[0]
+    rows = _top_request_log_users(where_clause, parameters, actual_limit, db_path)
+    return {
+        "dbPath": str(_request_log_db_path(db_path)),
+        "targetDate": target_date,
+        "limit": actual_limit,
+        "totalCount": counts["totalCount"],
+        "uniqueUserCount": counts["uniqueUserCount"],
+        "rows": rows,
+    }
+
+
+def _top_request_log_routes(
+    where_clause: str,
+    parameters: list[Any],
+    limit: int,
+    db_path: str | Path | None,
+) -> list[dict[str, Any]]:
+    return _query_request_log_rows(
         f"""
         SELECT
             routeName,
@@ -656,15 +626,40 @@ def _summarize_request_log_by_route(
         ORDER BY requestCount DESC, lastRequestedAtLocal DESC, routeName ASC
         LIMIT ?
         """,
-        [*parameters, actual_limit],
+        [*parameters, limit],
         db_path=db_path,
     )
+
+
+def _summarize_request_log_by_route(
+    *,
+    target_date: str | None = None,
+    limit: int | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    actual_limit = _normalize_request_log_query_limit(limit, default=10, max_limit=20)
+    where_clause, parameters = _build_request_log_filter_clause(target_date=target_date)
+    # 라우트 이름과 정규화된 실행 모드의 조합별 건수로 두 합계를 구한다.
+    counts = _query_request_log_rows(
+        f"""
+        SELECT COALESCE(SUM(requestCount), 0) AS totalCount, COUNT(*) AS uniqueRouteCount
+        FROM (
+            SELECT COUNT(*) AS requestCount
+            FROM {_REQUEST_LOG_TABLE_NAME}
+            {where_clause}
+            GROUP BY routeName, COALESCE(NULLIF(TRIM(routeMode), ''), '')
+        )
+        """,
+        parameters,
+        db_path=db_path,
+    )[0]
+    rows = _top_request_log_routes(where_clause, parameters, actual_limit, db_path)
     return {
         "dbPath": str(_request_log_db_path(db_path)),
         "targetDate": target_date,
         "limit": actual_limit,
-        "totalCount": total_count,
-        "uniqueRouteCount": unique_route_count,
+        "totalCount": counts["totalCount"],
+        "uniqueRouteCount": counts["uniqueRouteCount"],
         "rows": rows,
     }
 
@@ -692,6 +687,7 @@ def _summarize_request_log_overview(
         db_path=db_path,
     )
     summary = summary_rows[0] if summary_rows else {}
+    # 개요는 이미 합계를 계산했으므로 사용자와 라우트의 순위 행만 가져온다.
     return {
         "dbPath": str(_request_log_db_path(db_path)),
         "targetDate": target_date,
@@ -701,16 +697,8 @@ def _summarize_request_log_overview(
         "uniqueUserCount": int(summary.get("uniqueUserCount") or 0),
         "firstRequestedAtLocal": summary.get("firstRequestedAtLocal"),
         "lastRequestedAtLocal": summary.get("lastRequestedAtLocal"),
-        "topUsers": _summarize_request_log_by_user(
-            target_date=target_date,
-            limit=actual_top_limit,
-            db_path=db_path,
-        ).get("rows", []),
-        "topRoutes": _summarize_request_log_by_route(
-            target_date=target_date,
-            limit=actual_top_limit,
-            db_path=db_path,
-        ).get("rows", []),
+        "topUsers": _top_request_log_users(where_clause, parameters, actual_top_limit, db_path),
+        "topRoutes": _top_request_log_routes(where_clause, parameters, actual_top_limit, db_path),
     }
 
 
