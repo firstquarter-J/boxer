@@ -83,10 +83,9 @@ class DeviceUpdateExecutionTests(unittest.TestCase):
             "deviceUpdatedAt": (now - timedelta(seconds=180)).isoformat(),
         }
         current = {**previous, "deviceUpdatedAt": now.isoformat()}
-        get_latest.return_value = {"versionName": "2.11.320"}
         read_box.return_value = {
             "ssh": {"ready": True},
-            "process": {"name": "mommybox-v2", "status": "online", "version": "2.11.316"},
+            "process": {"name": "mommybox-v2", "status": "online"},
         }
         read_agent.return_value = {
             "ssh": {"ready": True},
@@ -96,35 +95,36 @@ class DeviceUpdateExecutionTests(unittest.TestCase):
         dispatch.return_value = {"status": True}
         wait.return_value = {"ok": True, "status": "completed"}
 
-        # ping 전에는 유휴였더라도 응답 시점의 활동 상태를 확인한다.
-        for changes in (
-            {"isRecording": True},
-            {"isUploading": None},
-            {"deviceStatus": "SESSION"},
-            {"deviceIsConnected": False},
-        ):
-            with self.subTest(changes=changes):
-                get_device.side_effect = [previous, previous, {**current, **changes}]
-                _, payload = _request_device_box_update(f"{device_name} 박스 업데이트", safe_automatic=True)
-                self.assertEqual(payload["wait"]["status"], "idle_deferred")
-                dispatch.assert_not_called()
-
         connected = {**previous, "deviceStatus": "CONNECTED"}
         refreshed_connection = {**connected, "deviceUpdatedAt": (now - timedelta(seconds=1)).isoformat()}
-        for initial_state, observations in (
-            (previous, [current]),
-            (connected, [connected, refreshed_connection, current]),
+        # 한국은 기존 버전 선택으로 V3도 처리하고 미국은 공개된 상위 V2만 선택한다.
+        for current_version, target_version, update_options, version_filters in (
+            ("3.2.0", "3.2.10", {"require_fresh_idle": True}, {}),
+            ("2.11.316", "2.11.320", {"safe_automatic": True}, {"visible_major": 2}),
         ):
-            with self.subTest(initial_status=initial_state["deviceStatus"]):
-                get_device.side_effect = [initial_state, initial_state, *observations]
-                send_ping.reset_mock()
-                dispatch.reset_mock()
-                with patch("boxer_company.devices.update.time.sleep"):
-                    _, payload = _request_device_box_update(f"{device_name} 박스 업데이트", safe_automatic=True)
-                get_latest.assert_called_with(visible_major=2)
-                send_ping.assert_called_once_with(device_name)
-                dispatch.assert_called_once_with(device_name, version="2.11.320", silent=False)
-                self.assertEqual(payload["wait"]["status"], "completed")
+            read_box.return_value["process"]["version"] = current_version
+            get_latest.return_value = {"versionName": target_version}
+            for initial_state, observations, expected_status in (
+                (previous, [{**current, "isRecording": True}], "idle_deferred"),
+                (previous, [{**current, "isUploading": None}], "idle_deferred"),
+                (previous, [{**current, "deviceStatus": "SESSION"}], "idle_deferred"),
+                (previous, [{**current, "deviceIsConnected": False}], "idle_deferred"),
+                (previous, [current], "completed"),
+                (connected, [connected, refreshed_connection, current], "completed"),
+            ):
+                with self.subTest(target=target_version, initial=initial_state["deviceStatus"], last=observations[-1]):
+                    get_device.side_effect = [initial_state, initial_state, *observations]
+                    send_ping.reset_mock()
+                    dispatch.reset_mock()
+                    with patch("boxer_company.devices.update.time.sleep"):
+                        _, payload = _request_device_box_update(f"{device_name} 박스 업데이트", **update_options)
+                    self.assertEqual(payload["wait"]["status"], expected_status)
+                    get_latest.assert_called_with(**version_filters)
+                    send_ping.assert_called_once_with(device_name)
+                    if expected_status == "completed":
+                        dispatch.assert_called_once_with(device_name, version=target_version, silent=False)
+                    else:
+                        dispatch.assert_not_called()
 
     @patch("boxer_company.devices.update.time.monotonic")
     @patch("boxer_company.devices.update._send_mda_device_ping", return_value={"status": True})

@@ -1319,7 +1319,7 @@ def _run_daily_device_round_for_device(
     auto_power_off: bool = False,
 ) -> dict[str, Any]:
     device_info = _get_mda_device_detail(device_name) or {}
-    # 기존 한국 실행과 장비 단건 요청은 기존 인자를 그대로 쓴다.
+    # 미국 전용 버전 선택 조건을 계획과 업데이트 요청에 동일하게 적용한다.
     box_options = {"safe_automatic": True} if safe_automatic_box else {}
     agent_only = auto_update_agent and not (auto_update_box or auto_cleanup_trashcan or auto_power_off)
     if agent_only or not device_info.get("isConnected"):
@@ -1377,6 +1377,7 @@ def _run_daily_device_round_for_device(
         box_text, box_payload = _request_device_box_update(
             f"{device_name} 장비 업데이트",
             device_name=device_name,
+            require_fresh_idle=True,
             **box_options,
         )
         box_action = _build_daily_device_round_action_result(
