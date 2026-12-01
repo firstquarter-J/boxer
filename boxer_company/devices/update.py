@@ -22,6 +22,7 @@ from boxer_company.devices.ssh_security import (
 )
 from boxer_company.devices.diagnostics.status import _connect_runtime_probe, _parse_pm2_processes
 from boxer_company.integrations.mda import (
+    _IdleAssessment,
     _assess_mda_device_idle,
     _get_mda_device_agent_ssh,
     _get_mda_device_detail,
@@ -1190,6 +1191,15 @@ def _is_forward_v2_box_update(process: Mapping[str, Any], latest_version: str) -
     )
 
 
+def _can_refresh_connected_box_state(state: _IdleAssessment) -> bool:
+    return (
+        state.reason == "device_not_standby"
+        and state.status == "CONNECTED"
+        and state.is_recording is False
+        and state.is_uploading is False
+    )
+
+
 def _confirm_fresh_box_update_idle(device_name: str) -> str:
     """직전 ping 이후 새로 확인한 MDA 상태에서만 업데이트를 허용한다."""
 
@@ -1199,9 +1209,12 @@ def _confirm_fresh_box_update_idle(device_name: str) -> str:
             expected_device=device_name,
             max_age_sec=None,
         )
-        if not previous.ok:
+        # 재접속 직후 CONNECTED는 대기 보고가 오기 전 상태다. 이 경우 ping만 먼저 허용한다.
+        awaiting_standby = _can_refresh_connected_box_state(previous)
+        if not previous.ok and not awaiting_standby:
             return previous.reason
-        if previous.updated_epoch is None:
+        last_updated_epoch = previous.updated_epoch
+        if last_updated_epoch is None:
             return "device_state_timestamp_invalid"
         if _send_mda_device_ping(device_name).get("status") is not True:
             return "device_ping_failed"
@@ -1213,11 +1226,16 @@ def _confirm_fresh_box_update_idle(device_name: str) -> str:
                 expected_device=device_name,
                 max_age_sec=_BOX_UPDATE_IDLE_REFRESH_TIMEOUT_SEC,
             )
-            if current.updated_epoch is not None and current.updated_epoch > previous.updated_epoch:
+            if awaiting_standby and _can_refresh_connected_box_state(current):
+                # 상태 조회가 앱 응답보다 먼저 끝날 수 있다. CONNECTED인 동안은 전송 없이 기다린다.
+                if current.updated_epoch is None:
+                    return "device_state_timestamp_invalid"
+                last_updated_epoch = max(last_updated_epoch, current.updated_epoch)
+            elif current.updated_epoch is not None and current.updated_epoch > last_updated_epoch:
                 if time.monotonic() >= deadline:
                     break
                 return "" if current.ok else current.reason
-            if not current.ok and current.reason != "device_state_stale":
+            elif not current.ok and current.reason != "device_state_stale":
                 return current.reason
             remaining = deadline - time.monotonic()
             if remaining > 0:

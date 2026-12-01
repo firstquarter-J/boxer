@@ -109,18 +109,29 @@ class DeviceUpdateExecutionTests(unittest.TestCase):
                 self.assertEqual(payload["wait"]["status"], "idle_deferred")
                 dispatch.assert_not_called()
 
-        get_device.side_effect = [previous, previous, current]
-        _, payload = _request_device_box_update(f"{device_name} 박스 업데이트", safe_automatic=True)
-        get_latest.assert_called_with(visible_major=2)
-        dispatch.assert_called_once_with(device_name, version="2.11.320", silent=False)
-        self.assertEqual(payload["wait"]["status"], "completed")
+        connected = {**previous, "deviceStatus": "CONNECTED"}
+        refreshed_connection = {**connected, "deviceUpdatedAt": (now - timedelta(seconds=1)).isoformat()}
+        for initial_state, observations in (
+            (previous, [current]),
+            (connected, [connected, refreshed_connection, current]),
+        ):
+            with self.subTest(initial_status=initial_state["deviceStatus"]):
+                get_device.side_effect = [initial_state, initial_state, *observations]
+                send_ping.reset_mock()
+                dispatch.reset_mock()
+                with patch("boxer_company.devices.update.time.sleep"):
+                    _, payload = _request_device_box_update(f"{device_name} 박스 업데이트", safe_automatic=True)
+                get_latest.assert_called_with(visible_major=2)
+                send_ping.assert_called_once_with(device_name)
+                dispatch.assert_called_once_with(device_name, version="2.11.320", silent=False)
+                self.assertEqual(payload["wait"]["status"], "completed")
 
-    @patch("boxer_company.devices.update.time.monotonic", side_effect=[0, 0, 11, 11])
+    @patch("boxer_company.devices.update.time.monotonic")
     @patch("boxer_company.devices.update._send_mda_device_ping", return_value={"status": True})
     @patch("boxer_company.devices.update._get_mda_device_detail")
     def test_automatic_idle_confirmation_rejects_unchanged_timestamp(self, get_device, send_ping, monotonic) -> None:
         device_name = "MB2-C00419"
-        get_device.return_value = {
+        state = {
             "deviceName": device_name,
             "isConnected": True,
             "deviceIsConnected": True,
@@ -129,11 +140,46 @@ class DeviceUpdateExecutionTests(unittest.TestCase):
             "isUploading": False,
             "deviceUpdatedAt": datetime.now(UTC).isoformat(),
         }
-        self.assertEqual(
-            _confirm_fresh_box_update_idle(device_name),
-            "device_ping_state_not_refreshed",
-        )
-        send_ping.assert_called_once_with(device_name)
+        for before, after in (("NOSESS", "NOSESS"), ("CONNECTED", "CONNECTED"), ("CONNECTED", "NOSESS")):
+            with self.subTest(before=before, after=after):
+                get_device.side_effect = [
+                    {**state, "deviceStatus": before},
+                    {**state, "deviceStatus": after},
+                ]
+                monotonic.side_effect = [0, 0, 11, 11]
+                send_ping.reset_mock()
+                self.assertEqual(
+                    _confirm_fresh_box_update_idle(device_name),
+                    "device_ping_state_not_refreshed",
+                )
+                send_ping.assert_called_once_with(device_name)
+
+    @patch("boxer_company.devices.update._send_mda_device_ping")
+    @patch("boxer_company.devices.update._get_mda_device_detail")
+    def test_automatic_idle_confirmation_rejects_unsafe_state_before_ping(self, get_device, send_ping) -> None:
+        device_name = "MB2-U00126"
+        connected = {
+            "deviceName": device_name,
+            "isConnected": True,
+            "deviceIsConnected": True,
+            "deviceStatus": "CONNECTED",
+            "isRecording": False,
+            "isUploading": False,
+            "deviceUpdatedAt": datetime.now(UTC).isoformat(),
+        }
+        for changes, reason in (
+            ({"deviceName": "MB2-U00125"}, "device_identity_mismatch"),
+            ({"isConnected": False}, "agent_disconnected"),
+            ({"deviceIsConnected": False}, "device_disconnected"),
+            ({"deviceStatus": "SESSION"}, "device_not_standby"),
+            ({"isRecording": True}, "device_not_standby"),
+            ({"isUploading": None}, "device_not_standby"),
+            ({"deviceUpdatedAt": ""}, "device_state_timestamp_invalid"),
+        ):
+            with self.subTest(changes=changes):
+                get_device.return_value = {**connected, **changes}
+                self.assertEqual(_confirm_fresh_box_update_idle(device_name), reason)
+                send_ping.assert_not_called()
 
     def test_automatic_update_requires_online_v2_and_strictly_newer_target(self) -> None:
         self.assertTrue(_is_forward_v2_box_update(
