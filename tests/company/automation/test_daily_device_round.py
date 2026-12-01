@@ -861,6 +861,7 @@ class DailyDeviceRoundExecutionTests(unittest.TestCase):
         mock_request_device_box_update.assert_called_once_with(
             "MB2-C00419 장비 업데이트",
             device_name="MB2-C00419",
+            require_fresh_idle=True,
         )
         self.assertEqual(result["overallLabel"], "정상")
         self.assertTrue(result["initialPlan"]["agent"]["shouldUpdate"])

@@ -1252,6 +1252,7 @@ def _request_device_box_update(
     *,
     resend_ssh_open: bool = True,
     safe_automatic: bool = False,
+    require_fresh_idle: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     normalized_device_name = _resolve_update_device_name(question, device_name)
     if _extract_requested_update_version(question):
@@ -1345,13 +1346,14 @@ def _request_device_box_update(
         lines.append(f"• 조치: 먼저 `{normalized_device_name} 에이전트 업데이트`를 실행해")
         return "\n".join(lines), payload
 
-    if safe_automatic:
-        # 확인된 V2 앱에 한해 앞으로만 갱신하고, 전송 직전 장비 상태를 읽는다.
-        if not _is_forward_v2_box_update(pre_process, latest_version):
-            payload["wait"] = {"ok": False, "status": "runtime_deferred"}
-            lines.append("• 결과: *업데이트 보류*")
-            lines.append("• 안내: 현재 앱이 정상 실행 중인 이전 V2 버전인지 확인해줘")
-            return "\n".join(lines), payload
+    if safe_automatic and not _is_forward_v2_box_update(pre_process, latest_version):
+        payload["wait"] = {"ok": False, "status": "runtime_deferred"}
+        lines.append("• 결과: *업데이트 보류*")
+        lines.append("• 안내: 현재 앱이 정상 실행 중인 이전 V2 버전인지 확인해줘")
+        return "\n".join(lines), payload
+
+    # 국가별 릴리즈 조건과 별개로 자동 순회는 명령을 보내기 직전에 앱의 유휴 상태를 확인한다.
+    if require_fresh_idle or safe_automatic:
         idle_reason = _confirm_fresh_box_update_idle(normalized_device_name)
         if idle_reason:
             payload["wait"] = {"ok": False, "status": "idle_deferred", "reason": idle_reason}
