@@ -40,6 +40,10 @@ from boxer_company.assistant.transport_contracts import (
 _GITHUB_EVENT_TYPE = "boxer-hpa-change"
 _GITHUB_RUN_NAME_PREFIX = "Boxer HPA Review"
 _GITHUB_IMPLEMENTATION_RUN_NAME_PREFIX = "Boxer HPA Implementation"
+# 기존 요청을 마치는 동안에는 구 작업 레포를, 전환 이후에는 모노레포를 연결한다.
+_GITHUB_COORDINATOR_REPOSITORIES = frozenset(
+    {"mmtalk-app/mmb-hospital-admin-server", "mmtalk-app/mmb-x"}
+)
 _ACTIVE_STATUSES = frozenset(
     {
         HpaChangeStatus.RECEIVED,
@@ -901,10 +905,11 @@ def _normalized_ids(value: Any) -> frozenset[str]:
 
 
 def _parse_repository(value: Any) -> tuple[str, str]:
-    parts = str(value or "").strip().split("/")
-    if len(parts) != 2 or not all(parts):
-        raise ValueError("HPA coordinator repository는 owner/repository 형식이어야 해")
-    return parts[0], parts[1]
+    slug = str(value or "").strip()
+    if slug not in _GITHUB_COORDINATOR_REPOSITORIES:
+        raise ValueError("HPA coordinator repository가 허용된 레포와 일치하지 않아")
+    owner, _, repository = slug.partition("/")
+    return owner, repository
 
 
 def _validate_api_url(value: Any) -> str:

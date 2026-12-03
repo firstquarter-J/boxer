@@ -23,6 +23,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from boxer_company.assistant.transport_contracts import (
     HpaChangePollResult,
     HpaChangePollState,
+    is_hpa_change_pr_url,
 )
 
 
@@ -56,10 +57,6 @@ _SENSITIVE_KEY_PATTERN = re.compile(
     r"slack[_-]?(?:bot[_-]?)?token|password|passwd|secret|private[_-]?key|"
     r"aws[_-]?(?:secret[_-]?access[_-]?key|session[_-]?token))",
     re.IGNORECASE,
-)
-_RESULT_PR_URL_PATTERN = re.compile(
-    r"^https://github\.com/mmtalk-app/"
-    r"(?:mmb-hospital-admin-server|mmb-hospital-admin-client)/pull/[0-9]+/?$"
 )
 _RESULT_REQUEST_ITEM_ID_PATTERN = re.compile(r"^REQ-[0-9]{2}$")
 _NO_CHANGE_RESULT_COMBINATIONS = {
@@ -1052,7 +1049,7 @@ class HpaChangeJobStore:
         normalized_pr_urls = tuple(str(item or "").strip() for item in pr_urls)
         if not normalized_pr_urls:
             raise ValueError("PR 생성 완료 상태에는 PR URL이 하나 이상 필요해")
-        if any(not _RESULT_PR_URL_PATTERN.fullmatch(url) for url in normalized_pr_urls):
+        if any(not is_hpa_change_pr_url(url) for url in normalized_pr_urls):
             raise ValueError("PR 생성 완료 상태에는 허용된 HPA 저장소 PR URL만 사용할 수 있어")
         return self.transition(
             task_id,
@@ -2206,7 +2203,7 @@ class HpaChangeWorkflowService:
         unique_urls: list[str] = []
         for candidate in candidates:
             url = str(candidate or "").strip()
-            if not _RESULT_PR_URL_PATTERN.fullmatch(url):
+            if not is_hpa_change_pr_url(url):
                 raise GitHubArtifactError("결과 artifact에 허용되지 않은 PR URL이 있어")
             if url in unique_urls:
                 continue

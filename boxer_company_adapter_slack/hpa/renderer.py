@@ -7,13 +7,10 @@ from typing import Any
 from boxer_company.assistant.transport_contracts import (
     HpaChangePollResult,
     HpaChangePollState,
+    is_hpa_change_pr_url,
 )
 
 
-_SAFE_PR_URL_RE = re.compile(
-    r"^https://github\.com/mmtalk-app/"
-    r"(?:mmb-hospital-admin-server|mmb-hospital-admin-client)/pull/[0-9]+/?$"
-)
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _MENTION_RE = re.compile(r"<@[A-Z0-9]+(?:\|[^>]+)?>")
 _SECRET_RE = re.compile(
@@ -166,7 +163,7 @@ def _implementation_message(
             )
     elif not no_change:
         lines.append("• 공개 가능한 항목별 요약이 없어 PR에서 확인이 필요해.")
-    safe_urls = [url for url in pr_urls if _SAFE_PR_URL_RE.fullmatch(str(url or ""))]
+    safe_urls = [url for url in pr_urls if is_hpa_change_pr_url(str(url or ""))]
     if safe_urls:
         lines.append("\n*PR*")
         lines.extend(f"• {url}" for url in safe_urls[:4])

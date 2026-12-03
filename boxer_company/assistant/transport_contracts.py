@@ -45,6 +45,17 @@ HPA_CHANGE_POLICY_ALLOWED_CHANNEL_IDS = frozenset(
     {"C02C08K7YEN", "C068FVD5V7Y"}
 )
 
+# 진행 중이거나 저장된 구 작업도 결과를 전달할 수 있도록 이전 PR 주소를 함께 허용한다.
+_HPA_CHANGE_PR_URL_PATTERN = re.compile(
+    r"https://github\.com/mmtalk-app/"
+    r"(?:mmb-x|mmb-hospital-admin-server|mmb-hospital-admin-client)/pull/[0-9]+/?"
+)
+
+
+def is_hpa_change_pr_url(url: str) -> bool:
+    return _HPA_CHANGE_PR_URL_PATTERN.fullmatch(url) is not None
+
+
 _BARCODE_PATTERN = re.compile(r"(?<!\d)(\d{11})(?!\d)")
 _DEVICE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,}$")
 _EXPLICIT_DEVICE_PATTERN = re.compile(
@@ -385,6 +396,7 @@ __all__ = [
     "_looks_like_company_notion_search",
     "build_trusted_mda_recovery_scope_metadata",
     "company_operation_route_names",
+    "is_hpa_change_pr_url",
     "needs_device_file_operation_context",
     "resolve_device_file_operation_scope",
 ]

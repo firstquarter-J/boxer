@@ -1130,6 +1130,26 @@ class HpaChangeWorkflowServiceTests(unittest.TestCase):
             HpaChangeStatus.FAILED,
         )
 
+    def test_poll_accepts_and_stores_the_monorepo_hpa_pr(self) -> None:
+        job, _ = self.service.submit(self.request)
+        self.store.mark_running(job.task_id, _workflow_run())
+        self.store.mark_workflow_succeeded(
+            job.task_id,
+            _workflow_run(status="completed", conclusion="success"),
+        )
+        url = "https://github.com/mmtalk-app/mmb-x/pull/18"
+        self.coordinator.result = {
+            "task_id": job.task_id,
+            "status": "pr_opened",
+            "prs": [{"repository": "hpa", "url": url}],
+        }
+
+        completed = self.service.poll_job(job.task_id)
+
+        self.assertEqual(completed.state, HpaChangePollState.PR_OPENED)
+        self.assertEqual(completed.pr_urls, (url,))
+        self.assertEqual(self.store.get_job(job.task_id).pr_urls, (url,))
+
     def test_poll_maps_clarification_result(self) -> None:
         job, _ = self.service.submit(self.request)
         self.store.mark_running(job.task_id, _workflow_run())
