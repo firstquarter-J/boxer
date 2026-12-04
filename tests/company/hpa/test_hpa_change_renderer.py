@@ -70,18 +70,29 @@ def test_pr_renderer_only_exposes_allowlisted_pr_urls() -> None:
             ]
         }
     }
-    safe = "https://github.com/mmtalk-app/mmb-hospital-admin-server/pull/123"
+    safe_urls = (
+        "https://github.com/mmtalk-app/mmb-hospital-admin-server/pull/123",
+        "https://github.com/mmtalk-app/mmb-hospital-admin-client/pull/456",
+        "https://github.com/mmtalk-app/mmb-x/pull/18",
+    )
+    rejected_urls = (
+        "https://evil.example/mmtalk-app/mmb-x/pull/18",
+        "https://github.com/mmtalk-app/mmb-box-api/pull/18",
+        "https://github.com/mmtalk-app/mmb-x/pull/18/files",
+        "https://github.com/mmtalk-app/mmb-x/pull/18?reference=other",
+    )
 
     message = _format_hpa_change_poll_messages(
         _poll(
             HpaChangePollState.PR_OPENED,
             result=result,
-            pr_urls=(safe, "https://evil.example/pull/1"),
+            pr_urls=safe_urls + rejected_urls,
         )
     )[0]
 
-    assert safe in message
-    assert "evil.example" not in message
+    lines = message.splitlines()
+    assert all(f"• {url}" in lines for url in safe_urls)
+    assert all(url not in message for url in rejected_urls)
     assert "미머지 · 미배포" in message
 
 

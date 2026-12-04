@@ -295,7 +295,11 @@ def test_disabled_api_coordinator_needs_no_github_or_sqlite_credentials() -> Non
     assert coordinator.auth_mode == "disabled"
 
 
-def test_factory_places_job_database_at_api_configured_path() -> None:
+@pytest.mark.parametrize(
+    "repository",
+    ["mmb-hospital-admin-server", "mmb-x"],
+)
+def test_factory_routes_to_the_configured_worker(repository: str) -> None:
     with tempfile.TemporaryDirectory() as temp_dir:
         db_path = Path(temp_dir) / "api-hpa.sqlite3"
         settings = SimpleNamespace(
@@ -309,9 +313,7 @@ def test_factory_places_job_database_at_api_configured_path() -> None:
             HPA_CHANGE_MAX_FILES=5,
             HPA_CHANGE_MAX_FILE_BYTES=131_072,
             HPA_CHANGE_MAX_TOTAL_ATTACHMENT_BYTES=524_288,
-            HPA_CHANGE_GITHUB_COORDINATOR_REPOSITORY=(
-                "mmtalk-app/mmb-hospital-admin-server"
-            ),
+            HPA_CHANGE_GITHUB_COORDINATOR_REPOSITORY=f"mmtalk-app/{repository}",
             HPA_CHANGE_GITHUB_WORKFLOW_FILE="boxer-hpa-change.yml",
             HPA_CHANGE_GITHUB_API_URL="https://api.github.com",
             HPA_CHANGE_GITHUB_TOKEN="test-token",
@@ -325,10 +327,24 @@ def test_factory_places_job_database_at_api_configured_path() -> None:
         try:
             assert coordinator.enabled is True
             assert coordinator.store is not None
+            assert coordinator.workflow is not None
+            assert coordinator.workflow.github.config.repository == repository
+            assert coordinator.workflow.github.config.workflow_id == "boxer-hpa-change.yml"
             assert db_path.exists()
             assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
         finally:
             coordinator.close()
+
+
+def test_factory_rejects_a_coordinator_outside_the_hpa_repositories() -> None:
+    settings = SimpleNamespace(
+        HPA_CHANGE_REQUEST_ENABLED=True,
+        HPA_CHANGE_REQUEST_ALLOWED_CHANNEL_IDS=HPA_CHANGE_POLICY_ALLOWED_CHANNEL_IDS,
+        HPA_CHANGE_GITHUB_COORDINATOR_REPOSITORY="mmtalk-app/mmb-box-api",
+    )
+
+    with pytest.raises(ValueError, match="허용된 레포"):
+        create_hpa_change_coordinator(settings=settings)
 
 
 def test_factory_rejects_relative_or_unprotected_existing_job_database() -> None:
