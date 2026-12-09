@@ -31,6 +31,7 @@ from boxer_company.automation.device_round import (
     _build_daily_device_round_blocks,
     _build_daily_device_round_summary,
     _daily_device_round_agent_outcome,
+    _describe_daily_device_round_agent_retry,
     _format_daily_device_round_report,
 )
 from boxer_company.config.deployment import validate_daily_device_round_options
@@ -900,6 +901,9 @@ def _project_daily_update_presentation(
         elif outcome == "failed":
             label = "업데이트 실패"
             summary = "업데이트 요청 실패" if status == "dispatch_failed" else "설치기에서 업데이트 실패 확인"
+        elif status == "retry_deferred":
+            label = "업데이트 보류"
+            summary = _describe_daily_device_round_agent_retry(action)
         elif outcome == "pending":
             label = "업데이트 필요"
             summary = _build_daily_version_summary(current_version, latest_version)
