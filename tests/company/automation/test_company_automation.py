@@ -391,8 +391,14 @@ def test_daily_cycle_reuses_sync_domain_once_and_redacts_raw_error(
             "latest",
             "업데이트 불필요",
         ),
+        (
+            False,
+            {"status": "retry_deferred", "ok": False, "retryAt": "2026-11-17T12:00:00.000Z"},
+            "pending",
+            "업데이트 보류",
+        ),
     ),
-    ids=("latest", "healthy-but-outdated", "installer-confirmed-no-change"),
+    ids=("latest", "healthy-but-outdated", "installer-confirmed-no-change", "installer-retry-deferred"),
 )
 def test_daily_agent_only_presentation_reports_agent_without_skipped_warnings(
     monkeypatch: pytest.MonkeyPatch,
@@ -468,7 +474,10 @@ def test_daily_agent_only_presentation_reports_agent_without_skipped_warnings(
         assert "MB2-TEST" in rendered
         assert "에이전트 업데이트" in rendered
         assert expected_label in rendered
-        assert "2.0.4" in rendered
+        if agent_action and agent_action["status"] == "retry_deferred":
+            assert "2026-11-17 04:00:00 America/Los_Angeles" in rendered
+        else:
+            assert "2.0.4" in rendered
         assert "업데이트 완료" not in rendered
         assert "점검 생략" not in rendered
         assert "디스크 정리" not in rendered
