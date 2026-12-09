@@ -751,7 +751,8 @@ class DeviceUpdateExecutionTests(unittest.TestCase):
                 "packageVersion": "1.2.0",
                 "latest": True,
             },
-            "installer": {"request": "a" * 32, "phase": "rolled_back", "error": "ssh_verification_failed"},
+            "installer": {"request": "a" * 32, "phase": "rolled_back", "error": "trial_deadline_expired",
+                          "lastConfirmError": "ssh_probe_connect_timeout"},
             "installerStatus": {"available": True, "reason": "ready"},
         }
 
@@ -766,7 +767,8 @@ class DeviceUpdateExecutionTests(unittest.TestCase):
         self.assertIn("박스 업데이트 선행조건", result_text)
         self.assertIn("자동 업데이트 요청: `" + "a" * 32 + "`", result_text)
         self.assertIn("자동 업데이트 상태: `rolled_back`", result_text)
-        self.assertIn("설치기 오류: `ssh_verification_failed`", result_text)
+        self.assertIn("설치기 오류: `trial_deadline_expired`", result_text)
+        self.assertIn("마지막 확정 검증 오류: `ssh_probe_connect_timeout`", result_text)
         self.assertEqual(payload["route"], "device_update_status")
         self.assertEqual(payload["latestVersion"], "2.11.302")
         self.assertFalse(payload["agentGate"]["ok"])
@@ -833,6 +835,59 @@ class AgentInstallerContractTests(unittest.TestCase):
     @staticmethod
     def ready() -> dict:
         return {"ok": True, "exitStatus": 0, "output": json.dumps({"phase": "idle", "setupReady": True})}
+
+    @patch.dict("os.environ", {"BOXER_COMPANY_COUNTRY": "kr", "AWS_REGION": "ap-northeast-2", "BOXER_COMPANY_TIMEZONE": "Asia/Seoul"})
+    @patch("boxer_company.devices.update._wait_for_agent_update_completion")
+    @patch("boxer_company.devices.update._read_agent_runtime_state")
+    @patch("boxer_company.devices.update._get_mda_device_detail")
+    @patch("boxer_company.devices.update._run_remote_ssh_command")
+    @patch("boxer_company.devices.update._open_device_ssh_for_update")
+    def test_retry_deferred_preserves_no_update_and_shows_local_retry_time(
+        self, mock_open, mock_run, mock_device, mock_runtime, mock_wait,
+    ) -> None:
+        device = {"deviceName": "MB2-C00419", "isConnected": True}
+        mock_device.return_value = device
+        mock_runtime.return_value = {"ssh": {"ready": True}}
+        mock_open.return_value = (device, {"ready": True}, MagicMock())
+        notice = MagicMock()
+        receipt = {"accepted": False, "phase": "retry_deferred", "needsUpdate": True,
+                   "version": None, "revision": self.REVISION, "retryAt": "2026-12-10T02:03:04.000Z"}
+
+        for version in (None, "2.0.5"):
+            with self.subTest(version=version):
+                mock_run.reset_mock()
+                receipt["version"] = version
+                mock_run.side_effect = [self.ready(), {"ok": True, "exitStatus": 0, "stdout": json.dumps(receipt)}]
+                with self.assertNoLogs("boxer_company", level="WARNING"):
+                    text, payload = _request_device_agent_update("MB2-C00419 에이전트 업데이트", on_dispatched=notice)
+                self.assertIn("업데이트 보류", text)
+                self.assertIn("2026-12-10 11:03:04 KST", text)
+                self.assertFalse(payload["dispatch"]["status"])
+                self.assertEqual(payload["dispatch"]["affected"], 0)
+                self.assertNotIn("requestId", payload["dispatch"])
+                self.assertEqual(payload["wait"], {"status": "retry_deferred", "ok": False, "installer": receipt})
+                self.assertEqual(mock_run.call_count, 2)
+        notice.assert_not_called()
+        mock_wait.assert_not_called()
+
+    @patch("boxer_company.devices.update._run_remote_ssh_command")
+    @patch("boxer_company.devices.update._open_device_ssh_for_update")
+    def test_rejects_retry_receipt_with_inconsistent_or_invalid_fields(self, mock_open, mock_run) -> None:
+        mock_open.return_value = ({}, {"ready": True}, MagicMock())
+        receipt = {"accepted": False, "phase": "retry_deferred", "needsUpdate": True,
+                   "version": None, "revision": self.REVISION, "retryAt": "2026-12-10T02:03:04.000Z"}
+        for malformed in ({**receipt, "accepted": True}, {**receipt, "needsUpdate": False},
+                          {**receipt, "revision": "invalid"}, {**receipt, "version": "latest"},
+                          {**receipt, "retryAt": "2026-02-30T02:03:04.000Z"},
+                          {**receipt, "retryAt": "2026-12-10T02:03:04.000+09:00"},
+                          {key: value for key, value in receipt.items() if key != "version"}):
+            with self.subTest(receipt=malformed):
+                mock_run.side_effect = [self.ready(), {"ok": True, "exitStatus": 0, "stdout": json.dumps(malformed)}]
+                with self.assertLogs("boxer_company", level="WARNING"):
+                    dispatch = _dispatch_device_agent_install_script("MB2-C00419")
+                self.assertFalse(dispatch["status"])
+                self.assertNotIn("phase", dispatch)
+                self.assertIn("invalid_installer_receipt", dispatch["message"])
 
     def test_installer_stdout_is_strict_and_only_legacy_results_fall_back(self) -> None:
         receipt = {"phase": "ready", "setupReady": True, "cli": _AGENT_INSTALLER_CLI}

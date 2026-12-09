@@ -19,6 +19,7 @@ from boxer_company.devices.update import (
     _agent_installer_release_valid,
     _merge_device_snapshot,
     _describe_agent_box_update_gate,
+    _format_agent_installer_retry_at,
     _is_forward_v2_box_update,
     _query_device_update_status,
     _request_device_agent_update,
@@ -722,7 +723,7 @@ def _build_daily_device_round_action_result(
     # 설치 완료 폴링도 이미 최신인 요청을 completed로 반환할 수 있다.
     if route == "device_agent_update" and confirmed_version and receipt.get("phase") == "already_latest":
         status = "already_latest"
-    return {
+    action = {
         "route": route,
         "text": result_text,
         "payload": result_payload,
@@ -731,6 +732,10 @@ def _build_daily_device_round_action_result(
         "ok": ok,
         "confirmedVersion": confirmed_version,
     }
+    if status == "retry_deferred":
+        # 보고서가 각 배포의 현지 시각으로 표시하도록 설치기에서 받은 UTC 값을 전달한다.
+        action["retryAt"] = receipt.get("retryAt")
+    return action
 
 
 def _daily_device_round_agent_outcome(
@@ -746,12 +751,19 @@ def _daily_device_round_agent_outcome(
             return "success"
         if status in _AGENT_UPDATE_FAILURE_STATUSES:
             return "failed"
+        if status == "retry_deferred":
+            return "pending"
         return "check"
     if plan.get("shouldUpdate"):
         return "pending"
     if plan.get("isLatest"):
         return "latest"
     return "check"
+
+
+def _describe_daily_device_round_agent_retry(action: Mapping[str, Any]) -> str:
+    retry_at = _format_agent_installer_retry_at(action.get("retryAt"))
+    return f"재시도 가능 시각 `{retry_at}`" if retry_at else "설치기 재시도 제한 적용"
 
 
 def _describe_daily_device_round_action(
@@ -768,6 +780,8 @@ def _describe_daily_device_round_action(
             return "에이전트 업데이트 완료"
         if outcome == "failed":
             return "에이전트 업데이트 실패"
+        if action and action.get("status") == "retry_deferred":
+            return "에이전트 업데이트 보류"
         if outcome == "pending":
             return "에이전트 업데이트 후보"
         if action:
@@ -902,6 +916,8 @@ def _describe_daily_device_round_route_summary(
         if outcome == "failed":
             detail = "업데이트 요청 실패" if action and action.get("status") == "dispatch_failed" else "설치기에서 업데이트 실패 확인"
             return outcome, "업데이트 실패", f"{version} | {detail}"
+        if action and action.get("status") == "retry_deferred":
+            return outcome, "업데이트 보류", _describe_daily_device_round_agent_retry(action)
         if outcome == "pending":
             return outcome, "업데이트 필요", reason
         if action:
@@ -970,13 +986,14 @@ def _build_daily_device_round_summary_lines(
     agent_results = [item for item in device_results if isinstance(item, dict) and item.get("agentOnly") is True]
     if agent_results:
         # 전용 순회에서는 장비 상태 대신 에이전트 결과를 같은 판정으로 집계한다.
+        # 재시도 보류 장비도 상세 행과 같은 보류 항목으로 합계에 포함한다.
         counts = Counter(
             _describe_daily_device_round_route_summary(item, route_kind="agent")[1]
             for item in agent_results
         )
         return [
             f"• 에이전트 {label} `{counts[label]}대`"
-            for label in ("업데이트 불필요", "업데이트 완료", "업데이트 실패", "업데이트 필요", "확인 필요", "점검 불가")
+            for label in ("업데이트 불필요", "업데이트 완료", "업데이트 실패", "업데이트 보류", "업데이트 필요", "확인 필요", "점검 불가")
             if counts[label]
         ]
 
@@ -1688,6 +1705,7 @@ def _build_daily_device_round_summary(
         initial_agent_plan = initial_plan.get("agent") if isinstance(initial_plan.get("agent"), dict) else {}
         agent_action = item.get("agentAction") if isinstance(item.get("agentAction"), dict) else {}
         agent_outcome = _daily_device_round_agent_outcome(initial_agent_plan, agent_action)
+        # 재시도 보류는 기존 업데이트 대상에 남는다. 성공과 실패 건수는 이번 회차의 시도 결과로 집계한다.
         if initial_agent_plan.get("shouldUpdate") and agent_outcome != "latest":
             update_counts["agentCandidates"] += 1
         if bool(((initial_plan.get("box") or {}) if isinstance(initial_plan.get("box"), dict) else {}).get("shouldUpdate")) or bool(

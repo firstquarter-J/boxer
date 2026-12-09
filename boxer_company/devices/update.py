@@ -10,10 +10,12 @@ import shlex
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from boxer_company.common.formatting import _display_value
 from boxer_company.config import settings as cs
+from boxer_company.config.deployment import get_deployment_profile
 from boxer_company.hpa.workflow import redact_sensitive_text
 from boxer_company.assistant.routing.read import _extract_device_name_scope
 from boxer_company.devices.files import _connect_device_ssh_client
@@ -85,6 +87,7 @@ _AGENT_INSTALLER_ACTIVE_STATUS_COMMAND = (
 )
 _AGENT_UPDATE_REQUEST_PATTERN = re.compile(r"^[a-f0-9]{32}$")
 _AGENT_UPDATE_REVISION_PATTERN = re.compile(r"^[a-f0-9]{40}$")
+_AGENT_INSTALLER_FAILURE_PHASES = {"rolled_back", "failed", "rollback_failed", "prepare_failed"}
 _BOX_UPDATE_WAIT_TIMEOUT_SEC = 300
 _BOX_UPDATE_IDLE_REFRESH_TIMEOUT_SEC = 10
 _AGENT_UPDATE_WAIT_TIMEOUT_SEC = max(300, int(cs.DEVICE_AGENT_UPDATE_WAIT_TIMEOUT_SEC or 600))
@@ -441,13 +444,42 @@ def _parse_agent_installer_result(result: dict[str, Any]) -> dict[str, Any] | No
     return _parse_agent_installer_response(output)
 
 
-def _agent_installer_release_valid(value: dict[str, Any]) -> bool:
+def _agent_installer_release_valid(value: dict[str, Any], *, allow_unknown_version: bool = False) -> bool:
+    version = value.get("version")
     return bool(
-        isinstance(value.get("version"), str)
-        and re.fullmatch(r"\d+\.\d+\.\d+", value["version"])
+        (isinstance(version, str) and re.fullmatch(r"\d+\.\d+\.\d+", version)
+         or allow_unknown_version and "version" in value and version is None)
         and isinstance(value.get("revision"), str)
         and _AGENT_UPDATE_REVISION_PATTERN.fullmatch(value["revision"])
     )
+
+
+def _format_agent_installer_retry_at(value: Any) -> str:
+    # 설치기는 밀리초 단위 UTC로 재접수 가능 시각을 보낸다.
+    # 배포 시간대로 변환해 국가별 운영자가 각자 현지 시각으로 같은 재시도 시점을 확인하게 한다.
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z", value,
+    ):
+        return ""
+    profile = get_deployment_profile()
+    try:
+        retry_at = datetime.fromisoformat(value).astimezone(profile.timezone)
+    except (ValueError, OverflowError):
+        return ""
+    return f"{retry_at:%Y-%m-%d %H:%M:%S} {profile.timezone_label}"
+
+
+def _format_agent_installer_errors(installer: dict[str, Any]) -> list[str]:
+    lines = []
+    if installer.get("error"):
+        lines.append(f"• 설치기 오류: `{_display_value(installer['error'], default='미확인')}`")
+    # 성공 전에 발생한 일시 오류를 실패처럼 표시하지 않고 진단 코드만 출력한다.
+    phase = installer.get("phase")
+    confirm_error = installer.get("lastConfirmError")
+    if (isinstance(phase, str) and phase in _AGENT_INSTALLER_FAILURE_PHASES
+        and isinstance(confirm_error, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", confirm_error)):
+        lines.append(f"• 마지막 확정 검증 오류: `{confirm_error}`")
+    return lines
 
 
 def _agent_installer_preflight_state(result: dict[str, Any]) -> str:
@@ -562,7 +594,7 @@ def _read_agent_runtime_state(
             matching = isinstance(installer, dict) and installer.get("request") == update_request_id
             phase = installer.get("phase") if matching and isinstance(installer.get("phase"), str) else ""
             terminal = matching and (
-                phase in {"rolled_back", "failed", "rollback_failed", "prepare_failed"}
+                phase in _AGENT_INSTALLER_FAILURE_PHASES
                 or phase in {"committed", "already_latest"} and _agent_installer_release_valid(installer)
             )
             if not terminal:
@@ -805,7 +837,7 @@ def _wait_for_agent_update_completion(
                 "installer": installer,
                 "runtime": last_state,
             }
-        if matching_request and phase in {"rolled_back", "failed", "rollback_failed", "prepare_failed"}:
+        if matching_request and phase in _AGENT_INSTALLER_FAILURE_PHASES:
             return {
                 "ok": False,
                 "status": phase,
@@ -1052,6 +1084,11 @@ def _dispatch_device_agent_install_script(
         receipt and receipt.get("accepted") is False and receipt.get("needsUpdate") is False
         and receipt.get("phase") == "already_latest" and _agent_installer_release_valid(receipt)
     )
+    retry_at = ""
+    if (receipt and receipt.get("accepted") is False and receipt.get("needsUpdate") is True
+        and receipt.get("phase") == "retry_deferred"
+        and _agent_installer_release_valid(receipt, allow_unknown_version=True)):
+        retry_at = _format_agent_installer_retry_at(receipt.get("retryAt"))
     dispatch_payload["status"] = queued or already_latest
     dispatch_payload["affected"] = 1 if queued else 0
     if queued or already_latest:
@@ -1059,6 +1096,12 @@ def _dispatch_device_agent_install_script(
         dispatch_payload["phase"] = receipt["phase"]
         dispatch_payload["requestId"] = receipt.get("request")
         dispatch_payload["message"] = "공통 설치기 업데이트 요청 접수, 확정 대기 중" if queued else "공통 설치기에서 이미 최신 버전임을 확인했어"
+    elif retry_at:
+        # 설치기가 현재 리비전의 재시도를 제한한 정상 응답이다.
+        # 새 설치 요청 ID가 없으므로 접수 상태와 작업 건수는 초기값을 유지한다.
+        dispatch_payload["receipt"] = receipt
+        dispatch_payload["phase"] = "retry_deferred"
+        dispatch_payload["message"] = f"재시도 가능 시각 `{retry_at}`"
     else:
         reason = _display_value(install_result.get("reason"), default="unknown") if not install_result.get("ok") else "invalid_installer_receipt"
         _log_agent_installer_failure(device_name, "update", install_result, reason=reason)
@@ -1114,8 +1157,7 @@ def _render_device_update_status_result(
     if isinstance(request_id, str) and _AGENT_UPDATE_REQUEST_PATTERN.fullmatch(request_id):
         lines.append(f"• 자동 업데이트 요청: `{request_id}`")
         lines.append(f"• 자동 업데이트 상태: `{_display_value(installer.get('phase'), default='미확인')}`")
-        if installer.get("error"):
-            lines.append(f"• 설치기 오류: `{_display_value(installer['error'], default='미확인')}`")
+        lines.extend(_format_agent_installer_errors(installer))
     elif installer_status.get("available") is False:
         lines.append("• 자동 업데이트 요청: 없음 (안전 설치기 미설치)")
     elif installer_status.get("available") is True and isinstance(installer.get("phase"), str):
@@ -1476,6 +1518,15 @@ def _request_device_agent_update(
         **ssh_options,
     )
     payload["dispatch"] = dispatch_result
+    if dispatch_result.get("phase") == "retry_deferred":
+        # 야간 순회가 wait에서 결과를 읽는다. 여기서 보류를 확정해 진행 알림과 폴링을 건너뛴다.
+        payload["wait"] = {
+            "status": "retry_deferred", "ok": False, "installer": dispatch_result["receipt"],
+        }
+        lines.append("• 결과: *업데이트 보류*")
+        lines.append(f"• 안내: {dispatch_result['message']}")
+        return "\n".join(lines), payload
+
     if not dispatch_result.get("status"):
         lines.append("• 결과: *요청 실패*")
         lines.append(f"• SSH 스크립트 결과: {_display_value(dispatch_result.get('message'), default='미확인')}")
@@ -1510,11 +1561,10 @@ def _request_device_agent_update(
     if wait_result.get("ok"):
         lines.append("• 결과: *완료*")
         lines.append(f"• 안내: 공통 설치기가 같은 요청의 버전 `{installer.get('version', '')}` 설치를 확정했어")
-    elif wait_result.get("status") in {"rolled_back", "failed", "rollback_failed", "prepare_failed"}:
+    elif wait_result.get("status") in _AGENT_INSTALLER_FAILURE_PHASES:
         lines.append("• 결과: *업데이트 실패*")
         lines.append(f"• 안내: 공통 설치기가 `{wait_result['status']}` 상태를 보고했어")
-        if installer.get("error"):
-            lines.append(f"• 설치기 오류: `{_display_value(installer['error'], default='미확인')}`")
+        lines.extend(_format_agent_installer_errors(installer))
     else:
         lines.append("• 결과: *확인 필요*")
         lines.append(

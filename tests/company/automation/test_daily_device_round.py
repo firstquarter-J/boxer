@@ -378,6 +378,33 @@ class DailyDeviceRoundExecutionTests(unittest.TestCase):
         })
         self.assertIn("*업데이트 불필요* | 설치기 확인 버전 `2.0.4`", report_line)
 
+    @patch.dict("os.environ", {"BOXER_COMPANY_COUNTRY": "kr", "AWS_REGION": "ap-northeast-2", "BOXER_COMPANY_TIMEZONE": "Asia/Seoul"})
+    def test_agent_retry_deferred_stays_an_update_candidate(self) -> None:
+        action = rounder._build_daily_device_round_action_result(
+            result_text="보류",
+            result_payload={
+                "route": "device_agent_update",
+                "dispatch": {"status": False},
+                "wait": {"ok": False, "status": "retry_deferred", "installer": {
+                    "phase": "retry_deferred", "version": "2.0.5", "retryAt": "2026-12-10T02:03:04.000Z",
+                }},
+            },
+        )
+        plan = {"currentVersion": "2.0.3", "shouldUpdate": True}
+        self.assertFalse(action["ok"])
+        self.assertFalse(action["dispatchStatus"])
+        self.assertEqual(action["confirmedVersion"], "")
+        self.assertEqual(rounder._daily_device_round_agent_outcome(plan, action), "pending")
+        device_result = {
+            "agentOnly": True, "finalPlan": {"agent": plan}, "agentAction": action,
+        }
+        report_line = rounder._build_daily_device_round_device_line(device_result)
+        self.assertIn("*업데이트 보류* | 재시도 가능 시각 `2026-12-10 11:03:04 KST`", report_line)
+        self.assertEqual(
+            rounder._build_daily_device_round_summary_lines({"deviceResults": [device_result]}),
+            ["• 에이전트 업데이트 보류 `1대`"],
+        )
+
     def test_receipt_does_not_relabel_old_process_or_unknown_final_repo(self) -> None:
         old = {"device": {"deviceName": "MB2-C00419", "isConnected": True},
                "ssh": {"ready": True}, "process": {"pid": 123, "status": "online", "version": "1.2.0"}}
