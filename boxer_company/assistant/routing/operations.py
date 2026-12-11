@@ -87,6 +87,10 @@ from boxer_company.assistant.routing.private import (
     _should_lookup_barcode,
     match_private_operations_route,
 )
+from boxer_company.assistant.routing.request_failure import (
+    REQUEST_FAILURE_DIAGNOSIS_ROUTE,
+    match_request_failure_question,
+)
 from boxer_company.assistant.transport_contracts import (
     DEVICE_HEALTH_ALERT_MARK_DONE_ACTION,
     DEVICE_HEALTH_ALERT_MARK_DONE_ROUTE,
@@ -193,6 +197,11 @@ def match_company_operation_route(
     # 기억 관리도 API operations 권한을 통과하며 현재 질문만으로 분류한다.
     if scoped.metadata.get("operation_action") is None and parse_memory_command(scoped.question) is not None:
         return MEMORY_MANAGE_ROUTE
+    if (
+        scoped.metadata.get("operation_action") is None
+        and match_request_failure_question(scoped.question)
+    ):
+        return REQUEST_FAILURE_DIAGNOSIS_ROUTE
     # Slack 보안검토 transport가 만든 typed action은 자연어 mutation
     # matcher보다 먼저 확정해 probe 본문을 명령으로 오인하지 않게 한다.
     security_review = match_security_review_route(scoped)
@@ -268,8 +277,7 @@ def match_company_operation_route(
         "device_diagnostic_followup",
         "device_diagnostic_analysis",
     }:
-        # app-user·barcode 판정·streaming restore는 모두 knowledge 진단보다
-        # 앞이었다. 이 요청은 API barcode stage가 먼저 소유한다.
+        # 앱 사용자 조회, 바코드 판정과 영상 복원을 후속 장비 진단보다 먼저 선택한다.
         if private_route is not None:
             return private_route
         if _is_explicit_barcode_log_analysis_request(scoped.question):
@@ -299,7 +307,7 @@ CompanyOperationLegacyStage = Literal[
 def company_operation_legacy_stage(
     request: CompanyOperationRequestContract,
 ) -> CompanyOperationLegacyStage | None:
-    """기존 Slack handler 순서에서 operation이 실행되던 위치를 반환한다."""
+    """공통 판정이 선택한 작업을 슬랙 멘션의 어느 단계에서 실행할지 정한다."""
 
     scoped = as_operations_request(request)
     matched = match_company_operation_route(scoped)
@@ -308,8 +316,12 @@ def company_operation_legacy_stage(
     if matched in (
         {
             SECURITY_REVIEW_ROUTE,
+            REQUEST_FAILURE_DIAGNOSIS_ROUTE,
             DAILY_AUTO_UPDATE_ROUTE,
             RECORDING_MEDIA_DIAGNOSIS_ROUTE,
+            # 병실명의 '초음파'가 일반 녹화 조회로도 분류되므로 확정된 바코드 판정을 먼저 보낸다.
+            BARCODE_VALIDATION_STATUS_ROUTE,
+            BARCODE_PINK_CLASSIFICATION_ROUTE,
             "thread_playbook_learning",
         }
         | set(_LEGACY_PRE_DEVICE_PRIVATE_ROUTES)
@@ -321,7 +333,6 @@ def company_operation_legacy_stage(
             DEVICE_HEALTH_ALERT_UI_RECEIPT_ROUTE,
         }
     ):
-        # 학습·보안·admin은 기존 Notion matcher보다 앞이었다.
         return "pre_notion"
     if matched in {
         "device_diagnostic_followup",
@@ -336,7 +347,7 @@ def company_operation_legacy_stage(
     ):
         # 장비와 일자 파일 작업은 Notion 다음, 분석 route들보다 앞이었다.
         return "device"
-    # app-user·streaming restore·barcode 판정은 기존 barcode handler 위치다.
+    # 앱 사용자 조회와 영상 복원은 기존 바코드 처리 위치를 유지한다.
     return "barcode"
 
 
