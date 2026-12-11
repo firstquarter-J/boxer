@@ -60,6 +60,11 @@ def test_count_preserves_explicit_date_and_does_not_send_barcode_or_thread():
     )
     model_request = engine.answer.call_args.args[0]
     assert model_request.timeout_sec == NATURAL_LANGUAGE_READ_TIMEOUT_SEC
+    assert model_request.output_schema["additionalProperties"] is False
+    assert model_request.output_schema["required"] == ["intent"]
+    assert set(model_request.output_schema["properties"]["intent"]["enum"]) == {
+        "video_count", "last_recorded_at", "recorded_on_date", "playbook", "clarify", "unhandled",
+    }
     assert not model_request.context_entries
     assert model_request.evidence == {
         "current_message": "[바코드]로 2026-11-20에 영상 몇 건 남았어?",
@@ -185,22 +190,24 @@ def test_multiple_barcodes_do_not_select_the_first_identifier():
 
 
 @pytest.mark.parametrize(
-    "output",
+    ("output", "detail"),
     [
-        '{"intent":"video_count","barcode":"23456789012"}',
-        '{"intent":"recorded_on_date","target_date":"2026-11-20"}',
-        '{"intent":"playbook","clarification":"free text"}',
-        '{"intent":"video_count","intent":"playbook"}',
-        '{"intent":"operations"}',
-        '{"intent":true}',
-        '[{"intent":"playbook"}]',
-        '```json\n{"intent":"playbook"}\n```',
+        ('{"intent":"video_count","barcode":"23456789012"}', "unexpected_fields"),
+        ('{"intent":"recorded_on_date","target_date":"2026-11-20"}', "unexpected_fields"),
+        ('{"intent":"playbook","clarification":"free text"}', "unexpected_fields"),
+        ('{"intent":"video_count","intent":"playbook"}', "duplicate_fields"),
+        ('{"intent":"operations"}', "invalid_intent"),
+        ('{"intent":true}', "invalid_intent"),
+        ('[{"intent":"playbook"}]', "unexpected_fields"),
+        ('```json\n{"intent":"playbook"}\n```', "invalid_json"),
+        ("x" * 257, "output_too_long"),
     ],
 )
-def test_model_must_return_only_one_allowlisted_intent(output):
+def test_model_must_return_only_one_allowlisted_intent(output, detail):
     interpreter, _ = _interpreter(output)
-    with pytest.raises(NaturalLanguageReadError, match="^invalid_output$"):
+    with pytest.raises(NaturalLanguageReadError, match="^invalid_output$") as error:
         interpreter.interpret(_request("영상이 몇 개 찍혔는지 알아봐줘"))
+    assert error.value.detail == detail
 
 
 def test_provider_timeout_uses_safe_code_and_unhandled_is_no_match():

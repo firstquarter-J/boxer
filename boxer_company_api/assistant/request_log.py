@@ -7,17 +7,104 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 from typing import Any, Callable
 
 from boxer.observability.request_log import _normalize_request_log_record
 from boxer.observability.sqlite_store import _connect_sqlite
+from boxer_company.assistant.contracts import AssistantMessage, CompanyAssistantResult
 from boxer_company.assistant.request_log_contract import legacy_company_request_log_route_name
+from boxer_company.assistant.routing.request_failure import (
+    REQUEST_FAILURE_DIAGNOSIS_ROUTE,
+    request_failure_message_link,
+)
 from boxer_company.devices.health.acknowledgement import ensure_device_health_alert_ack_schema
 from boxer_company_api.assistant.schemas import AssistantTurnInput, RequestLogDeliveryActionInput
 
 
 _BOT_ONLY_MENTION_REQUEST_TEXT = "[Boxer만 멘션한 요청]"
+
+STRUCTURED_BARCODE_ROUTE_CONFLICT = "structured_barcode_route_conflict"
+_FAILURE_EXPLANATIONS = {
+    STRUCTURED_BARCODE_ROUTE_CONFLICT: (
+        "슬랙에서 녹화 내역 조회를 선택했는데, API는 같은 질문을 바코드 유효성 확인으로 분류했어. "
+        "두 분류가 달라 실제 조회 전에 요청이 중단됐어."
+    ),
+    "invalid_output": "모델의 조회 유형 분류 결과가 형식 검사를 통과하지 못해 답변이 중단됐어.",
+    "timeout": "조회 유형을 분류하는 모델 호출이 시간 제한을 넘겨 답변이 중단됐어.",
+    "provider_error": "조회 유형을 분류하는 모델 호출에 문제가 생겨 답변이 중단됐어.",
+}
+
+
+def diagnose_request_failure(
+    turn: AssistantTurnInput, request_id: str, *, enabled: bool, db_path: str,
+) -> CompanyAssistantResult:
+    audit = turn.auditContext
+    body = "이 스레드에서 확인할 수 있는 이전 실패 기록이 없어."
+    outcome = "no_evidence"
+    if (
+        audit is not None
+        and request_id == f"slack:{turn.tenantId}:{audit.channelId}:{audit.messageId}"
+        and enabled
+        and _secure_request_log_leaf(Path(db_path))
+    ):
+        target = request_failure_message_link(turn.question)
+        if target is not None and target[0] != audit.channelId:
+            body = "이 스레드의 질문 링크로 확인할 수 있어."
+        else:
+            try:
+                failures = _read_thread_failures(turn, db_path, target[1] if target else None)
+            except sqlite3.Error:
+                outcome = "failed"
+                body = "요청 실패 기록 조회 중 오류가 발생했어."
+            else:
+                if len(failures) > 1:
+                    body = "이 스레드에 실패한 요청이 여러 건 있어. 확인할 질문의 슬랙 메시지 링크를 붙여줘."
+                elif failures:
+                    outcome = "answered"
+                    body = _FAILURE_EXPLANATIONS.get(
+                        failures[0] or "", "실패 기록은 확인했어. 기록에 남은 세부 원인은 없어.",
+                    )
+    return CompanyAssistantResult(
+        route=REQUEST_FAILURE_DIAGNOSIS_ROUTE,
+        outcome=outcome,
+        messages=(AssistantMessage(body=body),),
+    )
+
+
+def _read_thread_failures(turn: AssistantTurnInput, db_path: str, target_ts: str | None) -> list[str | None]:
+    audit = turn.auditContext
+    assert audit is not None
+    request_prefix = f"slack:{turn.tenantId}:{audit.channelId}:"
+    # Slack 타임스탬프의 고정 소수점 자릿수를 사용해 현재 질문과 이후 요청을 제외한다.
+    # requestKey는 audit 없이 저장된 읽기 요청과 audit가 있는 operations 모두에 존재한다.
+    target_key = request_prefix + target_ts if target_ts else None
+    connection = sqlite3.connect(f"{Path(db_path).as_uri()}?mode=ro", uri=True)
+    try:
+        rows = connection.execute(
+            """
+            SELECT requestKey, MAX(CASE WHEN json_valid(metadataJson)
+                              THEN json_extract(metadataJson, '$.failureReason') END)
+            FROM request_log
+            WHERE sourcePlatform = 'slack' AND workspaceId = ? AND channelId = ?
+              AND threadId = ? AND status IN ('failed', 'error', 'denied')
+              AND routeName != ?
+              AND requestKey >= ? AND requestKey < ?
+              AND (? IS NULL OR requestKey = ?)
+            GROUP BY requestKey
+            ORDER BY requestKey DESC LIMIT 2
+            """,
+            (
+                turn.tenantId, audit.channelId, audit.threadId,
+                legacy_company_request_log_route_name(REQUEST_FAILURE_DIAGNOSIS_ROUTE),
+                request_prefix + audit.threadId, request_prefix + audit.messageId,
+                target_key, target_key,
+            ),
+        ).fetchall()
+    finally:
+        connection.close()
+    return [reason for _, reason in rows]
 
 
 def _safe_operation_request_log_metadata(
@@ -62,6 +149,7 @@ def persist_turn_request_log(
     db_path: str,
     status_override: str | None = None,
     error_type: str | None = None,
+    fallback_reason: str | None = None,
     operation_result: Any = None,
     secure_leaf: Callable[[Path], bool],
     save_record: Callable[..., None],
@@ -89,6 +177,9 @@ def persist_turn_request_log(
     if turn.routeGroup == "operations":
         request_text = "[민감 operations 요청]"
         normalized_question: str | None = request_text
+    elif fallback_reason == STRUCTURED_BARCODE_ROUTE_CONFLICT:
+        request_text = "[요청 분류 불일치]"
+        normalized_question = request_text
     elif turn.routeGroup == "natural_language_read":
         # 분류로 처음 들어온 발화가 별도 원문 감사 기록을 늘리지 않게 한다.
         request_text = "[자연어 읽기 요청]"
@@ -112,6 +203,11 @@ def persist_turn_request_log(
         "routeGroup": turn.routeGroup or "all",
         "domainOutcome": outcome,
     }
+    if (
+        (turn.routeGroup == "natural_language_read" and fallback_reason in {"invalid_output", "timeout", "provider_error"})
+        or fallback_reason == STRUCTURED_BARCODE_ROUTE_CONFLICT
+    ):
+        request_log_metadata["failureReason"] = fallback_reason
     request_log_metadata.update(
         _safe_operation_request_log_metadata(operation_result)
     )

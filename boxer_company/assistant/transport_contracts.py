@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from boxer_company.assistant.routing.request_failure import REQUEST_FAILURE_DIAGNOSIS_ROUTE
 from boxer_company.config.deployment import get_local_zone
 
 from dataclasses import dataclass
@@ -236,6 +237,7 @@ def company_operation_route_names() -> frozenset[str]:
             "admin_s3_ultrasound",
             "admin_s3_device_log",
             "admin_request_log",
+            REQUEST_FAILURE_DIAGNOSIS_ROUTE,
             "admin_readonly_sql",
             DEVICE_LOG_UPLOAD_ROUTE,
             DEVICE_FILE_DOWNLOAD_BARCODE_REQUIRED_ROUTE,

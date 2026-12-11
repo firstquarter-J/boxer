@@ -23,6 +23,9 @@ from boxer_adapter_slack.events.request_log import (
     _set_request_log_status,
 )
 from boxer_company.assistant.contracts import CompanyAssistantRequest
+from boxer_company.assistant.routing.request_failure import (
+    REQUEST_FAILURE_DIAGNOSIS_ROUTE,
+)
 from boxer_company.assistant.transport_contracts import (
     DEVICE_DIAGNOSTIC_FOLLOWUP_PROBE_ACTION,
     DEVICE_FILE_DOWNLOAD_ROUTE,
@@ -374,7 +377,11 @@ def build_mention_handler(
             metadata: dict[str, Any] = {
                 "audit_context": get_operation_audit_context()
             }
-            execution_context = get_context_entries()
+            # 실패 설명은 현재 스레드의 중앙 감사 기록만 조회한다.
+            execution_context = (
+                () if operation_route == REQUEST_FAILURE_DIAGNOSIS_ROUTE
+                else get_context_entries()
+            )
             if operation_route == "thread_playbook_learning":
                 execution_context = tuple(
                     _load_thread_context_entries_for_learning(
