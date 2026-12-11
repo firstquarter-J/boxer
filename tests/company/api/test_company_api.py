@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -2595,6 +2596,111 @@ class CompanyApiContractTests(unittest.TestCase):
         self.assertEqual(response.status_code, 422)
         self.assertEqual(response.json()["code"], "validation_failed")
         self.assertEqual(runtime.requests, [])
+
+    def test_request_failure_diagnosis_uses_only_earlier_failures_in_the_same_thread(
+        self,
+    ) -> None:
+        class ClassifierFailureRuntime(_FakeRuntime):
+            def answer_natural_language_read(self, request):
+                self.requests.append(request)
+                return CompanyAssistantResult(
+                    route="natural_language_read",
+                    outcome="failed",
+                    fallback_reason="invalid_output",
+                    messages=(AssistantMessage(body="분류 오류"),),
+                )
+
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            patch("boxer_company_api.app._initialize_request_log_storage", return_value=None),
+        ):
+            db_path = str(Path(temp_dir).resolve() / "request-log.db")
+            runtime = ClassifierFailureRuntime()
+            app = create_company_api_app(
+                settings=replace(
+                    _settings(
+                        tenant_ids=("TENANT-1", "TENANT-2"),
+                        capabilities=("assistant.turn.read", "assistant.operation.execute"),
+                        request_log_enabled=True,
+                        request_log_path=db_path,
+                    ),
+                    natural_language_read_enabled=True,
+                ),
+                assistant_runtime=runtime,
+                readiness_probe=lambda: True,
+            )
+            thread = "1784800000.000001"
+
+            def post(client, ts, **overrides):
+                body = _payload(
+                    **{
+                        "conversationId": thread,
+                        "contextEntries": [],
+                        "scope": {"channelContextId": "C01"},
+                        **overrides,
+                    },
+                )
+                key = f"slack:{body['tenantId']}:{body['scope']['channelContextId']}:{ts}"
+                return client.post(
+                    "/internal/v1/assistant/turns",
+                    headers=_headers(request_id=key),
+                    json=body,
+                )
+
+            def diagnose(client, ts, question="다나 질문에 왜 대답 못했어", **overrides):
+                audit = _audit_context(message_id=ts)
+                response = post(
+                    client, ts, question=question, routeGroup="operations", auditContext=audit,
+                    **overrides,
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["route"], "request_failure_diagnosis")
+                return response.json()["messages"][0]["body"]
+
+            with TestClient(app) as client:
+                rejection = post(
+                    client, thread, routeGroup="structured",
+                    question="테스트여성병원(부산) 입체초음파실 MB2-A09999 에서 12345678910 바코드가 차단되는 이유가 뭔가요?",
+                )
+                self.assertEqual(rejection.status_code, 422)
+                self.assertEqual(runtime.requests, [])
+                self.assertIn("두 분류가 달라", diagnose(client, "1784800000.000002"))
+
+                # 같은 채널의 다른 스레드와 다른 테넌트의 실패를 후보에서 제외한다.
+                for scope in (
+                    {"conversationId": "1784800000.000003"},
+                    {"tenantId": "TENANT-2"},
+                ):
+                    out_of_scope = post(
+                        client, "1784800000.000003", routeGroup="natural_language_read",
+                        question="합성 실패 질문", **scope,
+                    )
+                    self.assertEqual(out_of_scope.status_code, 200)
+                self.assertIn("두 분류가 달라", diagnose(client, "1784800000.000004"))
+                self.assertIn("이전 실패 기록이 없어", diagnose(
+                    client, "1784800000.000005",
+                    question="왜 답을 못했어 https://workspace.slack.com/archives/C01/p1784800000000002",
+                ))
+
+                failed = post(
+                    client, "1784800000.000006", routeGroup="natural_language_read",
+                    question="합성 분류 실패",
+                )
+                self.assertEqual(failed.status_code, 200)
+                self.assertIn("여러 건", diagnose(client, "1784800000.000007"))
+                explicit = diagnose(
+                    client, "1784800000.000008",
+                    question=(
+                        "왜 답을 못했어 <https://workspace.slack.com/archives/C01/p1784800000000006|이 질문>"
+                    ),
+                )
+                self.assertIn("형식 검사를 통과하지 못해", explicit)
+                self.assertEqual(len(runtime.requests), 3)
+                rows = _read_request_log_rows(db_path)
+
+            conflict = next(row for row in rows if row["requestKey"].endswith(thread))
+            self.assertEqual(conflict["requestText"], "[요청 분류 불일치]")
+            self.assertNotIn("12345678910", str(conflict))
 
     def test_server_prematch_protects_unhinted_live_device_detail(
         self,

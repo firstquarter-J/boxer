@@ -606,9 +606,21 @@ class CompanyAssistantTurn:
         try:
             decision = NaturalLanguageReadInterpreter(engine).interpret(original_request)
         except NaturalLanguageReadError as exc:
+            # 저장과 운영 진단에는 서버 고정 코드만 남긴다. 모델 출력이나 질문 원문은 쓰지 않는다.
+            self._logger.warning(
+                "Natural language read failed request_id=%s reason=%s detail=%s",
+                original_request.request_id, exc.reason, exc.detail,
+            )
+            body = {
+                "timeout": "질문 분류 시간이 초과됐어. 같은 질문으로 다시 시도해줘",
+                "provider_error": "질문 분류 모델 호출에 문제가 생겼어. 잠시 후 같은 질문으로 다시 시도해줘",
+                "invalid_output": (
+                    "분류 모델이 정해진 형식으로 응답하지 않아 조회를 시작하지 못했어. "
+                    "조회하려는 항목이 영상 개수, 녹화 날짜, 운영 문서 중 어느 쪽인지 알려줘"
+                ),
+            }[exc.reason]
             return _natural_language_read_message(
-                "질문을 해석하지 못했어. 잠시 후 다시 시도해줘",
-                reason=exc.reason,
+                body, reason=exc.reason,
             )
         if decision is None:
             return None

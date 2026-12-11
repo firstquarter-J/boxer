@@ -229,14 +229,28 @@ class NaturalLanguageReadApiTests(unittest.TestCase):
                 side_effect=[
                     self.model_response("unhandled"),
                     self.model_response("unregistered_operation"),
+                    AnswerResult("", "ollama", False, "timeout"),
+                    AnswerResult("", "ollama", False, "empty_response"),
                 ],
             ),
             self.make_client() as client,
         ):
             unmatched = self.post(client, "안녕")
-            malformed = self.post(client, f"{self.BARCODE} 기준 결과물이 몇 건이야?")
+            question = f"{self.BARCODE} 기준 결과물이 몇 건이야?"
+            with self.assertLogs("boxer_company.assistant.factory", level="WARNING") as logs:
+                malformed = self.post(client, question)
+                timeout = self.post(client, question)
+                unavailable = self.post(client, question)
         self.assertEqual(unmatched.json()["fallbackReason"], "no_matching_route")
         self.assertEqual(malformed.json()["route"], self.RAW_ROUTE)
         self.assertEqual(malformed.json()["outcome"], "failed")
+        self.assertEqual(malformed.json()["fallbackReason"], "invalid_output")
+        self.assertIn("정해진 형식", malformed.json()["messages"][0]["body"])
+        self.assertIn("시간이 초과", timeout.json()["messages"][0]["body"])
+        self.assertIn("모델 호출", unavailable.json()["messages"][0]["body"])
+        self.assertIn("request_id=req-natural-language-read reason=invalid_output detail=invalid_intent", logs.output[0])
+        self.assertIn("reason=provider_error detail=empty_response", logs.output[-1])
+        self.assertNotIn(self.BARCODE, "\n".join(logs.output))
+        self.assertNotIn("unregistered_operation", "\n".join(logs.output))
         self.assertNotIn("unregistered_operation", malformed.text)
         self.loader.assert_not_called()

@@ -17,7 +17,13 @@ from boxer_company.assistant.operations import (
     match_mutation_capable_company_operation_route,
 )
 from boxer_company.assistant.routing.operations import match_company_operation_route
+from boxer_company.assistant.routing.read import match_structured_read_route
+from boxer_company.assistant.routing.request_failure import REQUEST_FAILURE_DIAGNOSIS_ROUTE
 from boxer_company.devices.ssh_security import company_api_device_ssh_context
+from boxer_company_api.assistant.request_log import (
+    STRUCTURED_BARCODE_ROUTE_CONFLICT,
+    diagnose_request_failure,
+)
 from boxer_company_api.assistant.routing import resolve_effective_turn_route
 from boxer_company_api.assistant.schemas import (
     AssistantTurnInput,
@@ -109,6 +115,27 @@ def execute_assistant_turn(
         effective_route_group=route_decision.route_group,
     )
     if route_decision.client_hint_mismatch:
+        if (
+            turn.channel == "slack"
+            and turn.scope is not None
+            and turn.scope.channelContextId
+            and turn.routeGroup == "structured"
+            and route_decision.route_group == "operations"
+            and match_structured_read_route(hinted_domain_request) == "recordings_filter"
+            and match_company_operation_route(hinted_domain_request)
+            in {"barcode_validation_status", "barcode_pink_classification_reason"}
+        ):
+            # 인증된 분류 충돌도 종료 전에 기존 감사 로그에 원문 없이 기록한다.
+            persist_turn(
+                turn=turn,
+                request_id=request_id,
+                route="structured_read",
+                outcome="failed",
+                message_count=0,
+                enabled=api_settings.request_log_enabled,
+                db_path=api_settings.request_log_path,
+                fallback_reason=STRUCTURED_BARCODE_ROUTE_CONFLICT,
+            )
         # 권한·caller scope 확인 뒤 안전한 일반 validation problem만
         # 반환하고 어떤 matcher 이름이나 질문 원문도 노출하지 않는다.
         raise CompanyApiProblem(
@@ -342,8 +369,13 @@ def execute_assistant_turn(
             )
             # 기간 합계는 LLM 준비 상태나 모델 입력에 의존하지 않고 API가 확정한 숫자만 쓴다.
             memory_result = None
+            failure_diagnosis = (
+                turn.routeGroup == "operations"
+                and match_company_operation_route(domain_request) == REQUEST_FAILURE_DIAGNOSIS_ROUTE
+            )
             if turn.routeGroup == "operations":
-                memory_result = memory_runtime.manage(memory_request)
+                if not failure_diagnosis:
+                    memory_result = memory_runtime.manage(memory_request)
             elif conversation_stage:
                 memory_request = memory_runtime.stored_history_request(memory_request)
                 memory_result = memory_runtime.conversation_count(memory_request)
@@ -354,7 +386,14 @@ def execute_assistant_turn(
             # API context는 host 선택을 바꾸지 않고 side-effect marker와
             # 요청당 mutation/open 횟수 제한만 활성화한다.
             with company_api_device_ssh_context() as device_ssh_state:
-                if memory_result is not None:
+                if failure_diagnosis:
+                    result = diagnose_request_failure(
+                        turn,
+                        request_id,
+                        enabled=api_settings.request_log_enabled,
+                        db_path=api_settings.request_log_path,
+                    )
+                elif memory_result is not None:
                     result = memory_result
                 elif turn.routeGroup == "natural_language_read":
                     # 이 진입점만 읽기 의도 해석을 실행한다. 명시 stage 없는
@@ -508,6 +547,7 @@ def execute_assistant_turn(
                 message_count=len(payload["messages"]),
                 enabled=api_settings.request_log_enabled,
                 db_path=api_settings.request_log_path,
+                fallback_reason=payload.get("fallbackReason"),
                 operation_result=getattr(
                     result,
                     "operation_result",
