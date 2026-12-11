@@ -103,7 +103,7 @@ def test_operation_overlap_keeps_legacy_handler_stage_and_exact_executor() -> No
         (
             "48194663047 유효성 검사하고 2024년 4월 영상 복원해줘",
             "barcode_validation_status",
-            "barcode",
+            "pre_notion",
         ),
         (
             "MB2-C00419 음성을 지니로 바꾸고 장비 파일 다운로드해줘",
@@ -229,17 +229,18 @@ def test_diagnostic_candidates_keep_their_legacy_knowledge_precedence() -> None:
     assert match_company_operation_route(followup) == "device_diagnostic_followup"
     assert company_operation_legacy_stage(followup) == "knowledge"
 
-    for question, route in (
-        ("48194663047 유저 조회", "app_user_lookup"),
-        ("48194663047 유효성 검사해줘", "barcode_validation_status"),
+    for question, route, stage in (
+        ("48194663047 유저 조회", "app_user_lookup", "barcode"),
+        ("48194663047 유효성 검사해줘", "barcode_validation_status", "pre_notion"),
         (
             "48194663047 2024년 4월 영상 복원해줘",
             "recording_streaming_restore",
+            "barcode",
         ),
     ):
         request = _request(question, context_entries=diagnostic_context)
         assert match_company_operation_route(request) == route
-        assert company_operation_legacy_stage(request) == "barcode"
+        assert company_operation_legacy_stage(request) == stage
 
     # Notion playbook은 기존 knowledge handler에서 freeform live 진단보다
     # 먼저였으므로 문서형 질문을 operation으로 올리지 않는다.

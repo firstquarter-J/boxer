@@ -19,6 +19,7 @@ from boxer_company.assistant import (
     AssistantMessage,
     CompanyAssistantResult,
 )
+from boxer_company.assistant.routing.read import match_structured_read_route
 from boxer_company.team import context as team_chat_context
 from boxer_company_adapter_slack.api.client import (
     CompanyApiClientSettings,
@@ -631,6 +632,37 @@ class CompanyRouteContractTests(unittest.TestCase):
                 )
                 self.assertEqual(called, expected_read_stages)
 
+    def test_scoped_barcode_questions_reach_the_matching_api_group(self) -> None:
+        # 병실명에 들어 있는 '초음파'가 바코드 차단 사유와 녹화 조회 양쪽에 걸리는 경우다.
+        location = "테스트여성병원(부산) 입체초음파실 MB2-X00001 에서 "
+        for question, route in (
+            ("81000000000 바코드가 차단되는 이유가 뭔가요?", "barcode_validation_status"),
+            ("81000000000 핑크바코드로 등록된 이유가 뭐야?", "barcode_pink_classification_reason"),
+        ):
+            with self.subTest(route=route):
+                invocation = self._invoke_mention(
+                    question=location + question,
+                    read_stage="structured",
+                    read_result=_result("recordings_filter", body="녹화 조회 결과"),
+                    operation_result=_result(route, body="바코드 판정 결과"),
+                    use_real_operation_routing=True,
+                )
+                invocation.api_client.answer.assert_called_once()
+                self.assertEqual(invocation.api_client.answer.call_args.kwargs["route_group"], "operations")
+                self.assertFalse(invocation.read_services["structured"].calls)
+                self.assertEqual(invocation.replies, [("바코드 판정 결과", {})])
+
+        invocation = self._invoke_mention(
+            question=location + "오늘 녹화 영상 몇 건이야?",
+            read_stage="structured",
+            read_result=_result("recordings_filter", body="녹화 조회 결과"),
+            use_real_operation_routing=True,
+        )
+        request, = invocation.read_services["structured"].calls
+        self.assertEqual(match_structured_read_route(request), "recordings_filter")
+        invocation.api_client.answer.assert_not_called()
+        self.assertEqual(invocation.replies, [("녹화 조회 결과", {})])
+
     def test_diagnostic_probe_miss_continues_to_knowledge_remote(self) -> None:
         invocation = self._invoke_mention(
             read_stage="knowledge",
@@ -640,6 +672,21 @@ class CompanyRouteContractTests(unittest.TestCase):
         self.assertEqual(len(invocation.operation_service.answer_calls), 1)
         invocation.context_loader.assert_called_once()
         self.assertEqual(invocation.replies[-1][0], "API 답변")
+
+    def test_request_failure_followup_uses_operations_without_loading_thread_text(self) -> None:
+        invocation = self._invoke_mention(
+            question="다나 질문에 왜 대답 못했어",
+            operation_result=_result("request_failure_diagnosis", body="두 분류가 달라 조회 전에 멈췄어"),
+            use_real_operation_routing=True,
+            natural_language_read_enabled=True,
+        )
+        invocation.api_client.answer.assert_called_once()
+        self.assertEqual(invocation.api_client.answer.call_args.kwargs["route_group"], "operations")
+        request = invocation.api_client.answer.call_args.args[0]
+        self.assertEqual(request.context_entries, ())
+        invocation.context_loader.assert_not_called()
+        self.assertFalse(any(service.calls for service in invocation.read_services.values()))
+        self.assertEqual(invocation.replies, [("두 분류가 달라 조회 전에 멈췄어", {})])
 
     def test_natural_language_read_eligibility_uses_enabled_human_read_requests(self) -> None:
         # 기존 지식 경로에 전달하는 요청에서도 저장 대화, 봇과 빈 질문은 추가 분류를 피한다.
