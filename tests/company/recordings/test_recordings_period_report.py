@@ -144,6 +144,10 @@ def recordings_db():
 
                 def fetchall(self):
                     return [dict(row) for row in self.result.fetchall()]
+
+                def fetchone(self):
+                    row = self.result.fetchone()
+                    return dict(row) if row is not None else None
             yield Cursor()
 
         def close(self):
@@ -363,7 +367,7 @@ def test_empty_resolved_hospital_scope_cannot_mean_all():
     db.assert_not_called()
 
 
-def test_next_monday_cycle_uses_real_queries_and_renders_four_replies(recordings_db):
+def test_next_monday_cycle_uses_real_queries_and_renders_four_week_trend(recordings_db):
     # 실제 월요일 일정 → DB 집계 → 중립 delivery → Slack mock까지 한 번에 검증한다.
     monday = datetime(2026, 9, 21, 9, tzinfo=ZoneInfo("Asia/Seoul"))
     config = AutomationScheduleConfig()
@@ -376,7 +380,7 @@ def test_next_monday_cycle_uses_real_queries_and_renders_four_replies(recordings
         request_id="weekly-next-monday", tenant_id="T1", cycle="weekly_recordings",
         scheduled_at=plan.scheduled_at,
     ))
-    assert len(recordings_db) == 4
+    assert len(recordings_db) == 7
     summary = result.deliveries[0].payload
     assert summary["weekStartDate"] == "2026-09-14" and summary["weekEndDate"] == "2026-09-20"
     assert summary["previousWeekStartDate"] == "2026-09-07"
@@ -384,24 +388,65 @@ def test_next_monday_cycle_uses_real_queries_and_renders_four_replies(recordings
     assert summary["newBarcodes"]["previousTotalCount"] == 2
     assert summary["newBarcodes"]["totalCount"] == 0
     assert summary["queryOptions"]["hospitalRecordingMinimumDrop"] == 3
+    expected_weeks = [
+        ("2026-08-24", "2026-08-30", 6, 6),
+        ("2026-08-31", "2026-09-06", 9, 3),
+        ("2026-09-07", "2026-09-13", 2, 2),
+        ("2026-09-14", "2026-09-20", 0, 0),
+    ]
+    assert summary["fourWeekTrend"] == [
+        {"weekStartDate": start, "weekEndDate": end, "recordingCount": recordings, "newBarcodeCount": barcodes}
+        for start, end, recordings, barcodes in expected_weeks
+    ]
+    # 두 지표 모두 기준 주 대비 급감과 중간 반등이 함께 있는 사례다.
+    assert summary["fourWeekTrendAnalysis"] == {
+        "baselineWeek": {
+            "weekStartDate": "2026-08-17",
+            "weekEndDate": "2026-08-23",
+            "recordingCount": 3,
+            "newBarcodeCount": 3,
+        },
+        "recordingCount": {"streak": None, "cumulative": "drop"},
+        "newBarcodeCount": {"streak": None, "cumulative": "drop"},
+    }
     batch = AutomationRemoteDeliveryBatch(
         batch_id="batch:" + "a" * 64, tenant_id="T1", cycle="weekly_recordings",
         cycle_key=plan.cycle_key, scheduled_at=monday, channel_id="C035M22H5TR",
         deliveries=result.deliveries,
     )
     client = Mock()
-    client.chat_postMessage.side_effect = [{"ts": f"1723000000.{i:06d}"} for i in range(1, 6)]
-    with patch.object(weekly, "flush_automation_deliveries"), patch.object(weekly, "remember_automation_delivery"):
+    client.chat_postMessage.side_effect = [{"ts": f"1723000000.{i:06d}"} for i in range(1, 7)]
+    with (patch.object(weekly, "flush_automation_deliveries"),
+          patch.object(weekly, "remember_automation_delivery") as remember):
         assert weekly._run_weekly_recordings_report_if_due(
             client, logging.getLogger(__name__), now=monday,
             automation_client=Mock(pull_pending=Mock(return_value=batch)),
         )
     sent = [call.kwargs for call in client.chat_postMessage.call_args_list]
-    assert len(sent) == 5 and all(message["channel"] == "C035M22H5TR" for message in sent)
-    # 정기 보고서의 제목과 네 댓글은 같은 API 집계 기간을 표시한다.
+    assert len(sent) == 6 and all(message["channel"] == "C035M22H5TR" for message in sent)
     assert sent[0]["text"] == (
         "주간 초음파 녹화 & 신규 바코드 요약\n2026-09-14 ~ 2026-09-20"
     )
     assert all(message["thread_ts"] == "1723000000.000001" for message in sent[1:])
-    assert "*총 신규 바코드* `0개`" in sent[3]["text"]
-    assert "*급감 진료실* `0곳`" in sent[4]["text"]
+    trend_text = sent[1]["text"]
+    assert trend_text.startswith("*최근 4주 추이*")
+    assert [line for line in trend_text.splitlines() if line.startswith("• ")] == [
+        f"• {start} ~ {end} | 녹화 {recordings}건 | 신규 바코드 {barcodes}개"
+        for start, end, recordings, barcodes in expected_weeks
+    ]
+    assert trend_text.splitlines()[-3:] == [
+        "*4주 누적 변화* (기준 주 2026-08-17 ~ 2026-08-23)",
+        "녹화 -3건 (-100.0%) | *4주 누적 급감*",
+        "신규 바코드 -3개 (-100.0%) | *4주 누적 급감*",
+    ]
+    assert "*총 신규 바코드* `0개`" in sent[4]["text"]
+    assert "*급감 진료실* `0곳`" in sent[5]["text"]
+    # 추이 댓글이 추가되어도 기존 네 댓글의 재전송 ID는 유지한다.
+    for section_index, message in enumerate(sent[2:]):
+        assert message["client_msg_id"] == weekly.build_automation_delivery_client_msg_id(
+            cycle=batch.cycle, cycle_key=batch.cycle_key,
+            delivery_id=result.deliveries[0].delivery_id, part=f"report:v2:{section_index}:0",
+        )
+    assert len({message["client_msg_id"] for message in sent}) == 6
+    remember.assert_called_once()
+    assert remember.call_args.kwargs["delivery"].external_message_id == "1723000000.000006"

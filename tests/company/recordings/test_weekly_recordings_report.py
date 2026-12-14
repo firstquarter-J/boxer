@@ -116,6 +116,24 @@ class WeeklyRecordingsReportLoadTests(unittest.TestCase):
 
 
 class WeeklyRecordingsReportSummaryTests(unittest.TestCase):
+    def test_four_week_growth_and_drop_check_streak_and_cumulative_change_independently(self) -> None:
+        # 보합, 반전, 0 기준 및 기존 급변 기준의 경계를 검증한다.
+        cases = (
+            ([20, 23, 31, 38, 40], "increase", "surge"),
+            ([8, 7, 6, 5, 4], "decrease", "drop"),
+            ([20, 27, 26, 33, 40], None, "surge"),
+            ([5, 6, 7, 8, 10], "increase", None),
+            ([4, 3, 3, 2, 2], None, None),
+            ([0, 12, 20, 35, 50], "increase", None),
+            ([10_000, 9_700, 9_200, 8_600, 8_000], "decrease", None),
+        )
+        for counts, streak, cumulative in cases:
+            with self.subTest(counts=counts):
+                self.assertEqual(
+                    report._analyze_weekly_trend(counts, minimum_drop=3, drop_percent=50),
+                    {"streak": streak, "cumulative": cumulative},
+                )
+
     def test_room_drops_survive_device_changes_and_hospital_growth(self) -> None:
         # 실제 GROUP BY를 실행해 여러 장비 합산, 같은 이름의 다른 병원 진료실,
         # 이번 주 0건과 KST 주간 경계를 한 번에 확인한다.

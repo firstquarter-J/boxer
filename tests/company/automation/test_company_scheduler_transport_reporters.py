@@ -281,6 +281,45 @@ def _weekly_activity_delivery() -> AutomationDelivery:
     return delivery
 
 
+def _weekly_trend_delivery() -> AutomationDelivery:
+    delivery = _weekly_activity_delivery()
+    delivery.payload["fourWeekTrend"] = [
+        {
+            "weekStartDate": start,
+            "weekEndDate": end,
+            "recordingCount": recordings,
+            "newBarcodeCount": barcodes,
+        }
+        for start, end, recordings, barcodes in (
+            ("2026-07-13", "2026-07-19", 0, 0),
+            ("2026-07-20", "2026-07-26", 4, 2),
+            ("2026-07-27", "2026-08-02", 6, 6),
+            ("2026-08-03", "2026-08-09", 3, 3),
+        )
+    ]
+    return delivery
+
+
+def _weekly_trend_analysis_delivery() -> AutomationDelivery:
+    delivery = _weekly_trend_delivery()
+    delivery.payload.update(
+        totalCount=224, previousTotalCount=130, totalDelta=94, totalChangeRate=94 / 130 * 100,
+    )
+    for row, recordings, barcodes in zip(
+        delivery.payload["fourWeekTrend"], (110, 120, 130, 224), (9, 8, 6, 3), strict=True,
+    ):
+        row.update(recordingCount=recordings, newBarcodeCount=barcodes)
+    delivery.payload["fourWeekTrendAnalysis"] = {
+        "baselineWeek": {
+            "weekStartDate": "2026-07-06", "weekEndDate": "2026-07-12",
+            "recordingCount": 100, "newBarcodeCount": 10,
+        },
+        "recordingCount": {"streak": "increase", "cumulative": "surge"},
+        "newBarcodeCount": {"streak": "decrease", "cumulative": "drop"},
+    }
+    return delivery
+
+
 def test_weekly_activity_posts_title_and_four_sections_in_one_thread() -> None:
     batch = _batch("weekly_recordings", "weekly:2026-08-03", (_weekly_activity_delivery(),))
     client = _SlackClient()
@@ -307,6 +346,119 @@ def test_weekly_activity_posts_title_and_four_sections_in_one_thread() -> None:
     assert len({m["client_msg_id"] for m in client.messages}) == 5
     remember.assert_called_once()
     assert remember.call_args.kwargs["delivery"].external_message_id == "1723000000.000005"
+
+
+def test_weekly_activity_posts_four_week_trend_first_with_stable_section_ids() -> None:
+    legacy = _weekly_activity_delivery()
+    trend = _weekly_trend_delivery()
+    legacy_client, trend_client = _SlackClient(), _SlackClient()
+    with (
+        patch.object(weekly, "flush_automation_deliveries"),
+        patch.object(weekly, "remember_automation_delivery") as remember,
+    ):
+        for client, delivery in ((legacy_client, legacy), (trend_client, trend)):
+            # 전달이 지연돼도 추이 범위와 댓글 ID는 원래 집계 주차를 따른다.
+            batch = _batch("weekly_recordings", "weekly:2026-08-03", (delivery,))
+            assert weekly._run_weekly_recordings_report_if_due(
+                client, logging.getLogger(__name__), now=_NOW.replace(day=11),
+                automation_client=Mock(pull_pending=Mock(return_value=batch)),
+            )
+    assert len(trend_client.messages) == 6
+    assert trend_client.messages[0] == legacy_client.messages[0]
+    trend_message = trend_client.messages[1]
+    assert trend_message["thread_ts"] == "1723000000.000001"
+    assert trend_message["text"].startswith("*최근 4주 추이*")
+    assert "비교 불가" in trend_message["text"]
+    dates = [row["weekStartDate"] for row in trend.payload["fourWeekTrend"]]
+    positions = [trend_message["text"].index(day) for day in dates]
+    assert positions == sorted(positions)
+    assert trend_client.messages[2:] == legacy_client.messages[1:]
+    assert len({message["client_msg_id"] for message in trend_client.messages}) == 6
+    assert remember.call_args.kwargs["delivery"].external_message_id == "1723000000.000006"
+
+
+def test_weekly_activity_posts_trend_analysis_using_baseline_with_stable_ids() -> None:
+    analyzed = _weekly_trend_analysis_delivery()
+    legacy = _weekly_trend_analysis_delivery()
+    del legacy.payload["fourWeekTrendAnalysis"]
+    legacy_client, analyzed_client = _SlackClient(), _SlackClient()
+    with (
+        patch.object(weekly, "flush_automation_deliveries"),
+        patch.object(weekly, "remember_automation_delivery"),
+    ):
+        for client, delivery in ((legacy_client, legacy), (analyzed_client, analyzed)):
+            batch = _batch("weekly_recordings", "weekly:2026-08-03", (delivery,))
+            assert weekly._run_weekly_recordings_report_if_due(
+                client, logging.getLogger(__name__), now=_NOW,
+                automation_client=Mock(pull_pending=Mock(return_value=batch)),
+            )
+    legacy_trend = legacy_client.messages[1]["text"]
+    analyzed_trend = analyzed_client.messages[1]["text"]
+    assert legacy_trend.split("\n\n", 1)[0] == analyzed_trend.split("\n\n", 1)[0]
+    assert "첫 주 대비 녹화 +114건 (+103.6%)" in legacy_trend
+    assert "*4주 누적 변화* (기준 주 2026-07-06 ~ 2026-07-12)" in analyzed_trend
+    assert "녹화 +124건 (+124.0%) | *4주 연속 증가*, *4주 누적 급증*" in analyzed_trend
+    assert "신규 바코드 -7개 (-70.0%) | *4주 연속 감소*, *4주 누적 급감*" in analyzed_trend
+    assert [message["client_msg_id"] for message in analyzed_client.messages] == [
+        message["client_msg_id"] for message in legacy_client.messages
+    ]
+
+
+@pytest.mark.parametrize(("row_key", "fields"), [
+    ("baselineWeek", {"weekStartDate": "2026-07-13"}),
+    ("baselineWeek", {"recordingCount": False}),
+    ("baselineWeek", {"unexpected": 7}),
+    ("recordingCount", {"streak": "surge"}),
+    ("newBarcodeCount", {"cumulative": "decrease"}),
+])
+def test_weekly_activity_rejects_invalid_trend_analysis_before_title(row_key, fields) -> None:
+    delivery = _weekly_trend_analysis_delivery()
+    delivery.payload["fourWeekTrendAnalysis"][row_key].update(fields)
+    batch = _batch("weekly_recordings", "weekly:2026-08-03", (delivery,))
+    client = _SlackClient()
+    with (
+        patch.object(weekly, "flush_automation_deliveries"),
+        pytest.raises(RuntimeError, match="계약"),
+    ):
+        weekly._run_weekly_recordings_report_if_due(
+            client, logging.getLogger(__name__), now=_NOW,
+            automation_client=Mock(pull_pending=Mock(return_value=batch)),
+        )
+    assert client.messages == []
+
+
+@pytest.mark.parametrize(("row_index", "fields"), [
+    (0, {"weekStartDate": "2026-07-20"}),
+    (0, {"weekEndDate": "2026-07-18"}),
+    (0, {"recordingCount": False}),
+    (0, {"newBarcodeCount": -1}),
+    (1, {"unexpected": 7}),
+    (2, {"recordingCount": 7}),
+    (3, {"newBarcodeCount": 2}),
+])
+def test_weekly_activity_rejects_invalid_four_week_trend_before_title(row_index, fields) -> None:
+    delivery = _weekly_trend_delivery()
+    delivery.payload["fourWeekTrend"][row_index].update(fields)
+    batch = _batch("weekly_recordings", "weekly:2026-08-03", (delivery,))
+    client = _SlackClient()
+    with (
+        patch.object(weekly, "flush_automation_deliveries"),
+        pytest.raises(RuntimeError, match="계약"),
+    ):
+        weekly._run_weekly_recordings_report_if_due(
+            client, logging.getLogger(__name__), now=_NOW,
+            automation_client=Mock(pull_pending=Mock(return_value=batch)),
+        )
+    assert client.messages == []
+
+
+def test_weekly_activity_rejects_incomplete_four_week_trend() -> None:
+    delivery = _weekly_trend_delivery()
+    delivery.payload["fourWeekTrend"].pop(0)
+    batch = _batch("weekly_recordings", "weekly:2026-08-03", (delivery,))
+
+    with pytest.raises(RuntimeError, match="계약"):
+        weekly._validate_weekly_transport_batch(batch)
 
 
 def test_weekly_activity_splits_long_new_barcode_list_without_losing_rows() -> None:
