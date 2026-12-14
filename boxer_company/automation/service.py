@@ -216,6 +216,7 @@ class WeeklyRecordingsCycleHandler:
                 now=request.scheduled_at,
                 # 정기 보고도 요청형과 같은 네 지표·급감 기본값을 API에서 집계한다.
                 include_new_barcodes=True,
+                include_four_week_trend=True,
             )
         except OperationalError as exc:
             code = exc.args[0] if exc.args else None
