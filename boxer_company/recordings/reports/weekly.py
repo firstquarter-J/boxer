@@ -2,6 +2,7 @@
 from boxer_company.config.deployment import get_local_zone, get_timezone_label, report_local_datetime
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from itertools import pairwise
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -14,6 +15,9 @@ from boxer_company.recordings.reports.options import (
     RecordingsReportOptions,
     RecordingsReportOptionsError,
 )
+from boxer_company.recordings.reports.summary_format import (
+    recordings_report_change_rate as _weekly_recordings_report_change_rate,
+)
 
 _WEEKLY_RECORDINGS_REPORT_TITLE = "주간 초음파 촬영 요약"
 _WEEKLY_RECORDINGS_REPORT_TOP_HOSPITALS = 10
@@ -21,6 +25,19 @@ _WEEKLY_RECORDINGS_REPORT_MAX_CHANGE_ROWS = 10
 _WEEKLY_RECORDINGS_REPORT_CHANGE_MIN_DELTA = 20
 _WEEKLY_RECORDINGS_REPORT_SURGE_MIN_RATIO = 2.0
 _WEEKLY_RECORDINGS_ROOM_DROP_MIN_DELTA = 3
+
+# (fullBarcode, recordedAt) 인덱스에서 최초 시각을 찾고 동시각은 최소 seq에 귀속한다.
+# 최초 촬영 판정에는 기간, 병원, 삭제 여부와 무관하게 전체 이력을 사용한다.
+_FIRST_RECORDING_PREDICATE = (
+    "r.fullBarcode IS NOT NULL AND r.fullBarcode <> '' "
+    "AND r.recordedAt = (SELECT history.recordedAt FROM recordings history "
+    "WHERE history.fullBarcode = r.fullBarcode "
+    "AND history.recordedAt IS NOT NULL "
+    "ORDER BY history.recordedAt LIMIT 1) "
+    "AND NOT EXISTS (SELECT 1 FROM recordings earlier "
+    "WHERE earlier.fullBarcode = r.fullBarcode "
+    "AND earlier.recordedAt = r.recordedAt AND earlier.seq < r.seq)"
+)
 
 
 def _weekly_recordings_report_timezone() -> ZoneInfo:
@@ -79,6 +96,15 @@ def _weekly_recordings_report_date_range_to_utc_range(
     )
 
 
+def _weekly_recordings_hospital_filter(hospital_seqs: tuple[int, ...] | None) -> str:
+    if hospital_seqs is None:
+        return ""
+    if not hospital_seqs:
+        raise RecordingsReportOptionsError("조회할 병원을 지정해줘")
+    # 병원 범위는 현재 집계에만 적용하고 최초 촬영은 전체 이력으로 판정한다.
+    return "AND r.hospitalSeq IN (" + ", ".join("%s" for _ in hospital_seqs) + ") "
+
+
 def _load_weekly_recordings_report(
     *,
     start_date: date | None = None,
@@ -88,8 +114,7 @@ def _load_weekly_recordings_report(
     new_barcodes_only: bool = False,
     hospital_seqs: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
-    if hospital_seqs is not None and not hospital_seqs:
-        raise RecordingsReportOptionsError("조회할 병원을 지정해줘")
+    hospital_filter = _weekly_recordings_hospital_filter(hospital_seqs)
     resolved_start_date = start_date
     resolved_end_date = end_date
     if resolved_start_date is None or resolved_end_date is None:
@@ -108,27 +133,8 @@ def _load_weekly_recordings_report(
     timeout = max(s.DB_QUERY_TIMEOUT_SEC, 30) if new_barcodes_only else s.DB_QUERY_TIMEOUT_SEC
     connection = _create_db_connection(timeout)
     select = "SELECT /*+ MAX_EXECUTION_TIME(25000) */ " if new_barcodes_only else "SELECT "
-    first_recording_filter = ""
-    hospital_filter = ""
-    params = (utc_start, utc_end)
-    if hospital_seqs is not None:
-        # 병원 범위는 현재 집계에만 적용한다. 최초 촬영 여부는 여전히 전체 이력으로 판정한다.
-        hospital_filter = "AND r.hospitalSeq IN (" + ", ".join("%s" for _ in hospital_seqs) + ") "
-        params += hospital_seqs
-    if new_barcodes_only:
-        # (fullBarcode, recordedAt) 인덱스에서 최초 시각만 읽는다. 과거 전체와
-        # OR 비교하거나 createdAt 뒤의 seq까지 정렬하면 대량 이력에서 느려진다.
-        # 같은 시각은 최소 seq에 귀속하며 병원·삭제 여부로 과거를 제한하지 않는다.
-        first_recording_filter = (
-            "AND r.fullBarcode IS NOT NULL AND r.fullBarcode <> '' "
-            "AND r.recordedAt = (SELECT history.recordedAt FROM recordings history "
-            "WHERE history.fullBarcode = r.fullBarcode "
-            "AND history.recordedAt IS NOT NULL "
-            "ORDER BY history.recordedAt LIMIT 1) "
-            "AND NOT EXISTS (SELECT 1 FROM recordings earlier "
-            "WHERE earlier.fullBarcode = r.fullBarcode "
-            "AND earlier.recordedAt = r.recordedAt AND earlier.seq < r.seq) "
-        )
+    first_recording_filter = f"AND {_FIRST_RECORDING_PREDICATE} " if new_barcodes_only else ""
+    params = (utc_start, utc_end) + (hospital_seqs or ())
     try:
         with connection.cursor() as cursor:
             # 녹화 당시 진료실로 장비들을 합산하고 같은 결과에서 병원 합계도 만든다.
@@ -208,15 +214,6 @@ def _weekly_recordings_report_row_key(row: dict[str, Any]) -> tuple[object, str]
     return row.get("hospitalSeq"), hospital_name
 
 
-def _weekly_recordings_report_change_rate(
-    current_count: int,
-    previous_count: int,
-) -> float | None:
-    if previous_count <= 0:
-        return None
-    return ((current_count - previous_count) / previous_count) * 100.0
-
-
 def _matches_report_drop(
     previous: int, current: int, *, minimum_delta: int, drop_percent: float,
 ) -> bool:
@@ -226,6 +223,14 @@ def _matches_report_drop(
         previous > 0 and delta > 0 and delta >= minimum_delta
         and Decimal(delta * 100) >= Decimal(previous) * Decimal(str(drop_percent))
     )
+
+
+def _matches_report_surge(previous: int, current: int, *, minimum_delta: int) -> bool:
+    if current - previous < minimum_delta:
+        return False
+    if previous <= 0:
+        return current >= minimum_delta
+    return current / previous >= _WEEKLY_RECORDINGS_REPORT_SURGE_MIN_RATIO
 
 
 def _build_weekly_recordings_report_change_rows(
@@ -258,12 +263,7 @@ def _build_weekly_recordings_report_change_rows(
         delta = current_count - previous_count
 
         if direction == "surge":
-            if delta < minimum_delta:
-                continue
-            if previous_count <= 0:
-                if current_count < minimum_delta:
-                    continue
-            elif (current_count / previous_count) < _WEEKLY_RECORDINGS_REPORT_SURGE_MIN_RATIO:
+            if not _matches_report_surge(previous_count, current_count, minimum_delta=minimum_delta):
                 continue
         elif direction == "drop":
             if not _matches_report_drop(
@@ -382,6 +382,61 @@ def _resolve_report_hospitals(names: tuple[str, ...]) -> list[dict[str, Any]]:
     return list(resolved.values())
 
 
+def _load_earlier_weekly_totals(
+    week_start: date, *, hospital_seqs: tuple[int, ...] | None = None,
+) -> list[dict[str, Any]]:
+    # 표시할 앞선 두 주와 전주 비교용 기준 주를 주 단위로 읽어 기존 조회 제한 시간을 적용한다.
+    hospital_filter = _weekly_recordings_hospital_filter(hospital_seqs)
+    weeks = []
+    connection = _create_db_connection(max(s.DB_QUERY_TIMEOUT_SEC, 30))
+    try:
+        with connection.cursor() as cursor:
+            for days_ago in (28, 21, 14):
+                start = week_start - timedelta(days=days_ago)
+                end = start + timedelta(days=6)
+                utc_range = _weekly_recordings_report_date_range_to_utc_range(start, end)
+                cursor.execute(
+                    "SELECT /*+ MAX_EXECUTION_TIME(25000) */ COUNT(*) AS recordingCount, "
+                    f"COUNT(CASE WHEN {_FIRST_RECORDING_PREDICATE} THEN 1 END) AS newBarcodeCount "
+                    "FROM recordings r WHERE r.recordedAt >= %s AND r.recordedAt < %s "
+                    + hospital_filter,
+                    utc_range + (hospital_seqs or ()),
+                )
+                counts = cursor.fetchone()
+                weeks.append({
+                    "weekStartDate": start.isoformat(),
+                    "weekEndDate": end.isoformat(),
+                    "recordingCount": int(counts["recordingCount"]),
+                    "newBarcodeCount": int(counts["newBarcodeCount"]),
+                })
+    finally:
+        connection.close()
+    return weeks
+
+
+def _analyze_weekly_trend(
+    counts: list[int], *, minimum_drop: int, drop_percent: float,
+) -> dict[str, str | None]:
+    # 다섯 개 완료 주의 네 번 비교 중 보합이나 방향 반전이 있으면 연속으로 세지 않는다.
+    deltas = [current - previous for previous, current in pairwise(counts)]
+    streak = None
+    if all(delta > 0 for delta in deltas):
+        streak = "increase"
+    elif all(delta < 0 for delta in deltas):
+        streak = "decrease"
+
+    # 누적 급변은 기준 주와 최신 주만 비교한다. 기준이 0건이면 증가율은 계산할 수 없다.
+    first, latest = counts[0], counts[-1]
+    cumulative = None
+    if first > 0 and _matches_report_surge(
+        first, latest, minimum_delta=_WEEKLY_RECORDINGS_REPORT_CHANGE_MIN_DELTA,
+    ):
+        cumulative = "surge"
+    elif _matches_report_drop(first, latest, minimum_delta=minimum_drop, drop_percent=drop_percent):
+        cumulative = "drop"
+    return {"streak": streak, "cumulative": cumulative}
+
+
 def _build_weekly_recordings_report_summary(
     *,
     target_date: date | None = None,
@@ -389,6 +444,7 @@ def _build_weekly_recordings_report_summary(
     start_date: date | None = None,
     end_date: date | None = None,
     include_new_barcodes: bool = False,
+    include_four_week_trend: bool = False,
     options: RecordingsReportOptions | None = None,
 ) -> dict[str, Any]:
     if (start_date is None) != (end_date is None):
@@ -404,6 +460,10 @@ def _build_weekly_recordings_report_summary(
         )
     # 지정 기간은 양 끝 날짜를 포함하며 바로 앞의 같은 일수와 비교한다.
     period_days = (week_end_date - week_start_date).days + 1
+    if include_four_week_trend:
+        if week_start_date.weekday() != 0 or period_days != 7:
+            raise ValueError("4주 추이에는 월요일부터 일요일까지의 집계 기간이 필요해")
+        include_new_barcodes = True
     previous_week_start_date = week_start_date - timedelta(days=period_days)
     previous_week_end_date = week_start_date - timedelta(days=1)
     resolved_options = options or RecordingsReportOptions()
@@ -469,7 +529,7 @@ def _build_weekly_recordings_report_summary(
             "hospitalRecordingMinimumDrop": hospital_minimum,
         }
     if include_new_barcodes:
-        # 자동 주간 delivery의 기존 계약은 유지하고 요청형 리포트가 네 지표를 쓴다.
+        # 정기와 요청형 리포트의 신규 바코드 지표는 같은 최초 촬영 기준을 쓴다.
         current_new = _load_weekly_recordings_report(
             start_date=week_start_date, end_date=week_end_date, new_barcodes_only=True,
             **scope,
@@ -499,6 +559,33 @@ def _build_weekly_recordings_report_summary(
             "roomDropRows": new_room_drops,
             "roomDropCount": len(new_room_drops),
         }
+        if include_four_week_trend:
+            # 상세 항목과 추이의 최신 두 주가 동일한 집계 결과를 사용한다.
+            baseline, *earlier_weeks = _load_earlier_weekly_totals(week_start_date, **scope)
+            recent_weeks = earlier_weeks + [
+                {
+                    "weekStartDate": previous_week_start_date.isoformat(),
+                    "weekEndDate": previous_week_end_date.isoformat(),
+                    "recordingCount": previous_total,
+                    "newBarcodeCount": previous_count,
+                },
+                {
+                    "weekStartDate": week_start_date.isoformat(),
+                    "weekEndDate": week_end_date.isoformat(),
+                    "recordingCount": current_total,
+                    "newBarcodeCount": current_count,
+                },
+            ]
+            summary["fourWeekTrend"] = recent_weeks
+            analysis_weeks = [baseline, *recent_weeks]
+            analysis: dict[str, Any] = {"baselineWeek": baseline}
+            for metric in ("recordingCount", "newBarcodeCount"):
+                analysis[metric] = _analyze_weekly_trend(
+                    [week[metric] for week in analysis_weeks],
+                    minimum_drop=minimum_drop,
+                    drop_percent=drop_percent,
+                )
+            summary["fourWeekTrendAnalysis"] = analysis
     return summary
 
 

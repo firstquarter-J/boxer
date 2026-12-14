@@ -1,10 +1,17 @@
-"""병원·진료실의 녹화와 신규 바코드를 네 개의 CommonMark 메시지로 표시한다."""
+"""녹화와 신규 바코드 집계 및 추이를 CommonMark로 표시한다."""
 
 
 from boxer_company.config.deployment import get_timezone_label, report_local_datetime
 import re
 from datetime import datetime
 from typing import Any
+
+_TREND_LABELS = {
+    "increase": "4주 연속 증가",
+    "decrease": "4주 연속 감소",
+    "surge": "4주 누적 급증",
+    "drop": "4주 누적 급감",
+}
 
 
 def _label(value: object) -> str:
@@ -15,6 +22,47 @@ def _label(value: object) -> str:
 
 def _rate(value: float | None) -> str:
     return "비교 불가" if value is None else f"{value:+.1f}%"
+
+
+def recordings_report_change_rate(current_count: int, previous_count: int) -> float | None:
+    if previous_count <= 0:
+        return None
+    return ((current_count - previous_count) / previous_count) * 100.0
+
+
+def format_weekly_recordings_trend(
+    weeks: list[dict[str, Any]], *, analysis: dict[str, Any] | None = None,
+) -> str:
+    """최근 4주 수량과 기준 주 대비 변화, 연속 증감과 급변 판정을 표시한다."""
+
+    lines = ["**최근 4주 추이**"]
+    lines.extend(
+        f"• {week['weekStartDate']} ~ {week['weekEndDate']} | "
+        f"녹화 {week['recordingCount']:,}건 | 신규 바코드 {week['newBarcodeCount']:,}개"
+        for week in weeks
+    )
+    lines.append("")
+    # 분석이 추가되기 전의 발송 대기 리포트는 기존 첫 주 비교 문구로 표시한다.
+    baseline = weeks[0] if analysis is None else analysis["baselineWeek"]
+    if analysis is not None:
+        lines.append(f"**4주 누적 변화** (기준 주 {baseline['weekStartDate']} ~ {baseline['weekEndDate']})")
+    for key, label, unit in (
+        ("recordingCount", "녹화", "건"),
+        ("newBarcodeCount", "신규 바코드", "개"),
+    ):
+        baseline_count, latest_count = baseline[key], weeks[-1][key]
+        rate = recordings_report_change_rate(latest_count, baseline_count)
+        change = f"{label} {latest_count - baseline_count:+,}{unit} ({_rate(rate)})"
+        if analysis is None:
+            lines.append(f"첫 주 대비 {change}")
+            continue
+        flags = [
+            f"**{_TREND_LABELS[status]}**"
+            for status in (analysis[key]["streak"], analysis[key]["cumulative"])
+            if status is not None
+        ]
+        lines.append(f"{change} | {', '.join(flags)}" if flags else change)
+    return "\n".join(lines)
 
 
 def _changes(rows: list[dict[str, Any]], *, unit: str) -> list[str]:
