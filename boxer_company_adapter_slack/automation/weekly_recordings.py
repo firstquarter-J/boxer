@@ -10,6 +10,7 @@ from boxer_company.config.deployment import report_local_datetime as _coerce_wee
 
 from boxer_company.recordings.reports.summary_format import (
     format_recordings_report_sections,
+    format_weekly_recordings_trend,
 )
 from boxer_company_adapter_slack.dispatch.assistant_bridge import _commonmark_to_slack
 from boxer_company_adapter_slack.automation.api_client import (
@@ -37,6 +38,7 @@ _WEEKLY_TRANSPORT_CYCLE_KEY_PATTERN = re.compile(
 _SLACK_TRANSPORT_CHANNEL_ID_PATTERN = re.compile(
     r"^[CGD][A-Z0-9]{5,31}$"
 )
+_WEEKLY_TREND_METRICS = ("recordingCount", "newBarcodeCount")
 
 
 def _format_weekly_recordings_report(
@@ -186,9 +188,14 @@ def _split_weekly_report_blocks(
 def _build_weekly_report_parts(
     summary: dict[str, Any], *, scheduled_at: datetime,
 ) -> list[tuple[str, list[dict[str, Any]]]]:
-    # 새 보고는 네 항목의 댓글 경계를 보존한다. 재전송 때도 시각·part ID는 고정된다.
+    # 추이는 독립된 ID를 사용해 기존 네 항목의 분할과 재전송 ID를 보존한다.
     if "newBarcodes" in summary:
         parts = []
+        if "fourWeekTrend" in summary:
+            trend_text = _commonmark_to_slack(format_weekly_recordings_trend(
+                summary["fourWeekTrend"], analysis=summary.get("fourWeekTrendAnalysis"),
+            ))
+            parts.append(("report:four-week-trend", _build_weekly_text_blocks(trend_text)))
         sections = format_recordings_report_sections(
             summary, now=_coerce_weekly_recordings_report_now(scheduled_at),
         )
@@ -377,6 +384,8 @@ def _validate_weekly_transport_batch(
         "dropCount",
         "changeRowsLimit",
     }
+    activity_keys = expected_keys | {"roomDropRows", "roomDropCount", "newBarcodes", "queryOptions"}
+    trend_keys = activity_keys | {"fourWeekTrend"}
     count_keys = {
         "hospitalCount",
         "totalCount",
@@ -391,11 +400,13 @@ def _validate_weekly_transport_batch(
         or delivery.delivery_id
         != f"weekly_recordings:{week_start.isoformat()}"
         or not isinstance(payload, dict)
-        # 기존 pending 두 형식과 네 지표를 모두 가진 새 형식만 허용한다.
+        # 기존 pending 형식과 4주 추이가 추가된 네 지표 형식을 허용한다.
         or set(payload) not in (
             expected_keys,
             expected_keys | {"roomDropRows", "roomDropCount"},
-            expected_keys | {"roomDropRows", "roomDropCount", "newBarcodes", "queryOptions"},
+            activity_keys,
+            trend_keys,
+            trend_keys | {"fourWeekTrendAnalysis"},
         )
         or payload.get("weekStartDate") != week_start.isoformat()
         or payload.get("weekEndDate") != week_end.isoformat()
@@ -443,7 +454,59 @@ def _validate_weekly_transport_batch(
             raise RuntimeError("주간 recordings 진료실 급감 계약이 올바르지 않아")
     if "newBarcodes" in payload:
         _validate_weekly_new_barcodes(payload)
+    if "fourWeekTrend" in payload:
+        _validate_weekly_four_week_trend(payload, week_start=week_start)
     return dict(payload)
+
+
+def _validate_weekly_four_week_trend(payload: dict[str, Any], *, week_start: date) -> None:
+    error = "최근 4주 추이 transport 계약이 올바르지 않아"
+    weeks = payload["fourWeekTrend"]
+    if not isinstance(weeks, list) or len(weeks) != 4:
+        raise RuntimeError(error)
+    for week, days_ago in zip(weeks, (21, 14, 7, 0)):
+        start = week_start - timedelta(days=days_ago)
+        if not _is_weekly_trend_week(week, start=start):
+            raise RuntimeError(error)
+    # 요약과 같은 기간의 총계가 맞아야 스레드에 일관된 수치를 전달할 수 있다.
+    for week, count_key in zip(weeks[-2:], ("previousTotalCount", "totalCount")):
+        if (
+            week["recordingCount"] != payload[count_key]
+            or week["newBarcodeCount"] != payload["newBarcodes"][count_key]
+        ):
+            raise RuntimeError(error)
+    if "fourWeekTrendAnalysis" in payload:
+        _validate_weekly_four_week_analysis(payload["fourWeekTrendAnalysis"], week_start=week_start)
+
+
+def _is_weekly_trend_week(week: object, *, start: date) -> bool:
+    return (
+        isinstance(week, dict)
+        and set(week) == {"weekStartDate", "weekEndDate", *_WEEKLY_TREND_METRICS}
+        and week["weekStartDate"] == start.isoformat()
+        and week["weekEndDate"] == (start + timedelta(days=6)).isoformat()
+        and all(type(week[key]) is int and week[key] >= 0 for key in _WEEKLY_TREND_METRICS)
+    )
+
+
+def _validate_weekly_four_week_analysis(analysis: object, *, week_start: date) -> None:
+    # Slack은 API에서 확정한 두 지표의 판정만 표시하고 기준 주가 연속한 완료 주인지 확인한다.
+    error = "4주 연속 증감과 누적 변화 transport 계약이 올바르지 않아"
+    if (
+        not isinstance(analysis, dict)
+        or set(analysis) != {"baselineWeek", *_WEEKLY_TREND_METRICS}
+        or not _is_weekly_trend_week(analysis["baselineWeek"], start=week_start - timedelta(days=28))
+    ):
+        raise RuntimeError(error)
+    for metric in _WEEKLY_TREND_METRICS:
+        flags = analysis[metric]
+        if (
+            not isinstance(flags, dict)
+            or set(flags) != {"streak", "cumulative"}
+            or flags["streak"] not in (None, "increase", "decrease")
+            or flags["cumulative"] not in (None, "surge", "drop")
+        ):
+            raise RuntimeError(error)
 
 
 def _validate_weekly_new_barcodes(payload: dict[str, Any]) -> None:
