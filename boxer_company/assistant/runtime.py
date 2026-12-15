@@ -12,7 +12,6 @@ from boxer.context.windowing import (
 )
 from boxer.core import settings as core_settings
 from boxer_company.config import settings as company_settings
-from boxer_company.assistant.agent.context import prior_messages
 from boxer_company.assistant.agent.loop import ReadAgent
 from boxer_company.assistant.answer_composer import (
     CompanyEvidenceAnswerComposer,
@@ -617,15 +616,15 @@ class CompanyAssistantTurn:
         interpreter = NaturalLanguageReadInterpreter(engine)
         if agent is not None:
             summary = RecordingSummary(self.recordings)
-            completed = frozenset(
-                entry.question for entry in prior_messages(original_request)
-                if SUMMARY_TOOLS.intersection(agent.history.previous(original_request, entry))
-            )
+
+            # 실제로 대상 복원이 필요한 후속 발화만 이전 집계 성공 여부를 확인한다.
+            def is_completed_followup(question: str) -> bool:
+                return not SUMMARY_TOOLS.isdisjoint(agent.history.previous(original_request, question))
 
             # 모델이 고르는 것은 이름뿐이다. 기존 원문, 작성자, 국가, 범위 검증을 유지한다.
             def execute(tool: str) -> CompanyAssistantResult | None:
                 decision = interpreter.interpret(
-                    original_request, selected_intent=tool, completed_followups=completed,
+                    original_request, selected_intent=tool, is_completed_followup=is_completed_followup,
                 )
                 if decision is None:
                     return None
