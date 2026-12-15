@@ -15,6 +15,7 @@ class EffectiveTurnRoute:
 
     route_group: str | None
     client_hint_mismatch: bool = False
+    operation_route: str | None = None
 
 
 def resolve_effective_turn_route(
@@ -33,6 +34,7 @@ def resolve_effective_turn_route(
         return _sensitive_route(
             "operations",
             client_route_group=normalized_hint,
+            operation_route=operation_route,
         )
 
     # 비-count 장비 상세·상태·목록은 MDA/SSH와 필요 시 sshOrder(open)을
@@ -53,11 +55,13 @@ def _sensitive_route(
     route_group: str,
     *,
     client_route_group: str | None,
+    operation_route: str | None = None,
 ) -> EffectiveTurnRoute:
     """민감 분류와 명시적 client hint가 다르면 실행 전 불일치로 표시한다."""
 
     return EffectiveTurnRoute(
         route_group=route_group,
+        operation_route=operation_route,
         client_hint_mismatch=(
             client_route_group is not None
             and client_route_group != route_group

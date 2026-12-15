@@ -10,11 +10,13 @@ from zoneinfo import ZoneInfo
 from boxer_company.assistant.routing.common import (
     AssistantRequestScopeMismatch,
     CompanyOperationRequestContract as CompanyAssistantRequest,
+    _DEVICE_NAME_TOKEN_PATTERN,
     _extract_barcode,
     _normalize_spaces,
     company_settings as cs,
     core_settings as s,
     resolve_assistant_request_scope,
+    window_assistant_context_entries,
 )
 from boxer_company.assistant.routing.files import (
     _is_recording_streaming_restore_request,
@@ -22,6 +24,7 @@ from boxer_company.assistant.routing.files import (
 from boxer_company.assistant.routing.knowledge import (
     looks_like_barcode_policy_question,
 )
+from boxer_company.recordings.query_dates import _DATE_PATTERN
 
 
 def _extract_db_query(question: str) -> str | None:
@@ -215,6 +218,82 @@ def _is_barcode_pink_classification_reason_request(question: str, barcode: str |
         normalized,
         _PINK_CLASSIFICATION_SUBJECT_HINTS,
     ) and _contains_any_hint(normalized, _PINK_CLASSIFICATION_REASON_HINTS)
+
+
+_RESTRICTION = re.compile(
+    r"핑크|무료바코드|환불|제한(?:목록|바코드|대상|인데)|차단|안막|막히지않|유효성검사|바코드검증"
+    r"|pinkbarcode|special_barcodes|refund"
+)
+_RECORDING_PASSED = re.compile(
+    r"(?:녹화|촬영|저장)(?:가|이|를|을|는)?(?:왜|어떻게|그대로|정상적으로)?"
+    r"(?:진행(?!되지않|이?안|실패)|시작|성공|허용|완료|통과|돼|됐|되었|된|됨|했|한이유|가능했)"
+    r"|찍혔|찍힌|통과(?:했|됐|된|되었)|뚫렸|안막[혔히힌]|막히지않"
+    r"|차단이?(?:왜|어떻게)?(?:되지)?(?:안|않|못)"
+)
+# 단순 검사 실패와 검사 설정의 적용 지연을 분리한다.
+_VALIDATION_SYNC = re.compile(
+    r"동기화|싱크|목록반영|cfg1_barcode_sync_date|유효성검사.{0,24}(?:적용|반영|지연|늦)"
+)
+_DELAY = re.compile(r"늦|지연|안됐|안된|안되|않았|누락|실패|밀렸|밀린|미반영|언제(?:적용|반영)")
+
+
+def _has_validation_incident(text: str) -> bool:
+    # '첫 녹화 후 왜 핑크로 분류됐어?'는 등록 사유 조회를 유지한다.
+    if "첫녹화" in text and ("분류" in text or "날짜" in text) and "차단" not in text:
+        return False
+    restriction = _RESTRICTION.search(text)
+    return bool(
+        (restriction and _RECORDING_PASSED.search(text))
+        or (_VALIDATION_SYNC.search(text) and _DELAY.search(text) and (restriction or "바코드" in text))
+    )
+
+
+def _is_incident_target_answer(question: str) -> bool:
+    # 누락된 대상만 보충한 답글은 첫 질문의 권한 경계를 유지한다.
+    # 다른 동사가 섞인 장비 정보 요청, 새 조회와 변경 명령은 포함하지 않는다.
+    text, devices = _DEVICE_NAME_TOKEN_PATTERN.subn(" ", question)
+    text, barcodes = cs.BARCODE_PATTERN.subn(" ", text)
+    text, dates = _DATE_PATTERN.subn(" ", text)
+    return bool(
+        (devices or barcodes or dates)
+        and re.fullmatch(r"(?:바코드|번호|장비명?|날짜|일자|녹화일|은|는|이야|야|이요|요|입니다|[\s,.?!:=\x60])*", text)
+    )
+
+
+def is_barcode_recording_investigation(request: CompanyAssistantRequest) -> bool:
+    """판정이 기대와 달랐던 사건만 기존 바코드 조회 권한 안에서 조사한다."""
+    if not cs.AGENT_ENABLED or request.metadata.get("operation_action") is not None:
+        return False
+    text = re.sub(r"\s+", "", request.question).lower()
+    passed = _RECORDING_PASSED.search(text)
+    if passed or _VALIDATION_SYNC.search(text):
+        if looks_like_barcode_policy_question(request.question):
+            return False
+        if _has_validation_incident(text):
+            return True
+        if not (passed or _DELAY.search(text) or "왜" in text or "이력" in text):
+            return False
+    elif not request.context_entries or not _is_incident_target_answer(request.question):
+        return False
+
+    # '그럼 동기화가 안 된 거야?'는 같은 사람의 직전 사건에만 연결한다.
+    # 다른 사람의 장비나 문서 속 예시로 실데이터 조회를 시작하지 않는다.
+    if not request.actor_id:
+        return False
+    for entry in reversed(window_assistant_context_entries(request)[-8:]):
+        if (
+            entry.get("kind", "message") != "message"
+            or entry.get("source") != "slack"
+            or entry.get("author_id") != request.actor_id
+            or (entry.get("created_at") and entry["created_at"] == request.metadata.get("message_id"))
+        ):
+            continue
+        previous = re.sub(r"\s+", "", entry["text"]).lower()
+        if _has_validation_incident(previous):
+            return not looks_like_barcode_policy_question(entry["text"])
+        if not (_VALIDATION_SYNC.search(previous) or _is_incident_target_answer(entry["text"])):
+            break
+    return False
 
 
 _REQUEST_LOG_PREFIXES = (

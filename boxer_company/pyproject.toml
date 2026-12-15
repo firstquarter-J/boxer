@@ -42,6 +42,7 @@ packages = [
   "boxer_company.admin",
   "boxer_company.assets",
   "boxer_company.assistant",
+  "boxer_company.assistant.agent",
   "boxer_company.assistant.routing",
   "boxer_company.automation",
   "boxer_company.common",

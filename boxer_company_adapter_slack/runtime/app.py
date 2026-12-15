@@ -157,7 +157,8 @@ def _build_remote_read_service(
         logger,
     )
 
-    # 기존 플레이북까지 매칭되지 않은 요청만 자연어 API에 보내고, 미매칭은 일반 답변으로 연결한다.
+    # 에이전트를 켜면 자연어 읽기를 일반 조회보다 먼저 한 번만 실행한다.
+    # 미매칭이 기존 knowledge 체인으로 내려가도 같은 API를 다시 호출하지 않는다.
     natural_language_read = (
         CompanyNaturalLanguageReadApiRolloutService(
             api_client=api_client, logger=logger,
@@ -166,7 +167,7 @@ def _build_remote_read_service(
         else None
     )
     knowledge = wrap_company_playbook_service(
-        natural_language_read, api_client, logger,
+        None if cs.AGENT_ENABLED else natural_language_read, api_client, logger,
     )
     knowledge = wrap_company_barcode_freeform_service(
         knowledge,
@@ -185,6 +186,11 @@ def _build_remote_read_service(
     )
 
     return {
+        **(
+            {"agent": natural_language_read}
+            if cs.AGENT_ENABLED and natural_language_read is not None
+            else {}
+        ),
         "notion": wrap_company_notion_service(None, api_client, logger),
         "device": wrap_company_device_service(None, api_client, logger),
         "failure": wrap_company_recording_failure_service(

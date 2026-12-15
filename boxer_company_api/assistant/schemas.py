@@ -32,6 +32,7 @@ from boxer_company.assistant.file_contracts import (
     XLSX_MEDIA_TYPE,
     serialize_report_files,
 )
+from boxer_company.assistant.transport_contracts import AGENT_ROUTE_GROUPS
 
 
 _IDENTIFIER_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,255}$"
@@ -899,6 +900,9 @@ class AssistantTurnInput(_StrictInputModel):
         "fun",
         "operations",
     ] | None = None
+    # 기존 API는 미지원 필드를 거부한다. 조사와 실시간 진단이 같은
+    # operations 그룹을 쓰므로 새 요청은 반드시 별도 표식을 보낸다.
+    agentRoute: Literal["agent_read", "barcode_recording_investigation"] | None = None
     operationAction: (
         DeviceFileDownloadDeliveryActionInput
         | DeviceOperationDeliveryActionInput
@@ -970,6 +974,14 @@ class AssistantTurnInput(_StrictInputModel):
 
     @model_validator(mode="after")
     def _validate_operation_action_scope(self) -> "AssistantTurnInput":
+        if self.agentRoute is not None and (
+            self.channel != "slack"
+            or self.routeGroup != AGENT_ROUTE_GROUPS[self.agentRoute]
+            or self.operationAction is not None
+            or self.memoryContext is not None
+            or (self.routeGroup == "operations" and self.auditContext is None)
+        ):
+            raise ValueError("agentRoute scope is inconsistent")
         if self.operationAction is not None and self.routeGroup != "operations":
             raise ValueError("operationAction requires routeGroup=operations")
         if self.auditContext is not None:

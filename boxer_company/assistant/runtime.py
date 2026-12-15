@@ -12,10 +12,13 @@ from boxer.context.windowing import (
 )
 from boxer.core import settings as core_settings
 from boxer_company.config import settings as company_settings
+from boxer_company.assistant.agent.context import prior_messages
+from boxer_company.assistant.agent.loop import ReadAgent
 from boxer_company.assistant.answer_composer import (
     CompanyEvidenceAnswerComposer,
     CompanyEvidenceAnswerComposerDeps,
 )
+from boxer_company.recordings.agent_summary import RecordingSummary, SUMMARY_TOOLS
 from boxer_company.recordings.barcode_log_route import (
     BarcodeLogAssistantRoute,
 )
@@ -58,6 +61,7 @@ from boxer_company.assistant.structured_route import (
     StructuredAssistantRoute,
 )
 from boxer_company.assistant.structured_read import STRUCTURED_READ_INTENTS, answer_structured_read
+from boxer_company.knowledge.agent_search import search_operating_knowledge
 from boxer_company.knowledge.playbooks import _select_notion_references
 from boxer_company.assistant.prompt_security import (
     build_prompt_security_refusal,
@@ -181,6 +185,7 @@ class CompanyAssistantRuntimeDeps:
     log_analysis_live_enrichment_enabled: bool = False
     log_analysis_explicit_date_required: bool = False
     natural_language_read_engine: AnswerEngine | None = None
+    read_agent: ReadAgent | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,7 +324,9 @@ class CompanyAssistantRuntime:
     ) -> CompanyAssistantResult | None:
         # 명시적으로 요청된 읽기 단계만 사용하고 모델에는 보강 전 요청을 준다.
         return self.start_turn(request).answer_natural_language_read(
-            request, self._deps.natural_language_read_engine
+            request,
+            self._deps.natural_language_read_engine,
+            None if request.metadata.get("legacy_natural_language_read") else self._deps.read_agent,
         )
 
     def _build_route_groups(
@@ -593,6 +600,7 @@ class CompanyAssistantTurn:
         self,
         original_request: CompanyAssistantRequest,
         engine: AnswerEngine | None,
+        agent: ReadAgent | None = None,
     ) -> CompanyAssistantResult | None:
         guard_result = self._request_guard_result or self._scope_mismatch_result
         if guard_result is not None:
@@ -606,8 +614,28 @@ class CompanyAssistantTurn:
                 "지금은 질문 해석을 사용할 수 없어. 잠시 후 다시 시도해줘",
                 reason="provider_unavailable",
             )
+        interpreter = NaturalLanguageReadInterpreter(engine)
+        if agent is not None:
+            summary = RecordingSummary(self.recordings)
+            completed = frozenset(
+                entry.question for entry in prior_messages(original_request)
+                if SUMMARY_TOOLS.intersection(agent.history.previous(original_request, entry))
+            )
+
+            # 모델이 고르는 것은 이름뿐이다. 기존 원문, 작성자, 국가, 범위 검증을 유지한다.
+            def execute(tool: str) -> CompanyAssistantResult | None:
+                decision = interpreter.interpret(
+                    original_request, selected_intent=tool, completed_followups=completed,
+                )
+                if decision is None:
+                    return None
+                if decision.intent in PLAYBOOK_TOPICS:
+                    return search_operating_knowledge(original_request.question, topic=decision.intent)
+                return self._answer_interpreted_read(decision, original_request, summary=summary)
+
+            return agent.run(original_request, execute)
         try:
-            decision = NaturalLanguageReadInterpreter(engine).interpret(original_request)
+            decision = interpreter.interpret(original_request)
         except NaturalLanguageReadError as exc:
             # 저장과 운영 진단에는 서버 고정 코드만 남긴다. 모델 출력이나 질문 원문은 쓰지 않는다.
             self._logger.warning(
@@ -641,6 +669,8 @@ class CompanyAssistantTurn:
         self,
         decision: NaturalLanguageReadDecision,
         original_request: CompanyAssistantRequest,
+        *,
+        summary: RecordingSummary | None = None,
     ) -> CompanyAssistantResult | None:
         """검증한 조회 인자로 고정된 읽기 실행 함수만 호출한다."""
         if decision.intent == "clarify":
@@ -691,6 +721,8 @@ class CompanyAssistantTurn:
                 reason="unsupported_recordings_scope",
                 outcome="needs_input",
             )
+        if summary is not None and decision.intent in SUMMARY_TOOLS:
+            return summary.read(decision)
         if decision.intent == "recording_failure_analysis":
             failure = self._route_groups["failure"][0]
             assert isinstance(failure, RecordingFailureAssistantRoute)
