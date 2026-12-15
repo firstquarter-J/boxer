@@ -1,35 +1,40 @@
 from __future__ import annotations
 
-from collections import OrderedDict
-from copy import deepcopy
-from datetime import datetime
-from decimal import Decimal, ROUND_HALF_UP
 import hashlib
 import json
 import logging
 import re
 import threading
+from collections import OrderedDict
+from copy import deepcopy
+from datetime import datetime
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Callable, Mapping
 from urllib.parse import urlencode, urlsplit
-from boxer_company.config.deployment import get_local_zone, get_timezone_label
 
-from boxer_company.config.deployment import get_deployment_profile
-from boxer_company.config.deployment import sms_sending_enabled
 from boxer_company.assistant.transport_contracts import (
     DEVICE_HEALTH_ALERT_MARK_DONE_ACTION,
     DEVICE_HEALTH_ALERT_SMS_ACTION,
     DEVICE_HEALTH_ALERT_UI_RECEIPT_ACTION,
     DEVICE_HEALTH_ALERT_VOICE_ACTION,
 )
-from boxer_company_adapter_slack.automation.delivery import slack_response_value as _response_value
-from boxer_company_adapter_slack.dispatch.assistant_bridge import _commonmark_to_slack
+from boxer_company.common.formatting import _positive_int
+from boxer_company.config.deployment import (
+    get_deployment_profile,
+    get_local_zone,
+    get_timezone_label,
+    sms_sending_enabled,
+)
+from boxer_company_adapter_slack.automation.delivery import (
+    slack_response_value as _response_value,
+)
 from boxer_company_adapter_slack.devices.alert_api import (
     DeviceHealthAlertApiBridge,
     DeviceHealthAlertApiTarget,
     build_device_health_alert_api_target,
     build_device_health_alert_request_id,
 )
-
+from boxer_company_adapter_slack.dispatch.assistant_bridge import _commonmark_to_slack
 
 DEVICE_HEALTH_ALERT_ACTION_CONTACT_HOSPITAL = (
     DEVICE_HEALTH_ALERT_SMS_ACTION
@@ -1768,14 +1773,6 @@ def _parse_json_mapping(value: Any) -> dict[str, Any]:
     except (TypeError, ValueError):
         return {}
     return dict(parsed) if isinstance(parsed, Mapping) else {}
-
-
-def _positive_int(value: Any) -> int | None:
-    try:
-        result = int(value)
-    except (TypeError, ValueError):
-        return None
-    return result if result > 0 else None
 
 
 def _text(value: Any, default: str) -> str:

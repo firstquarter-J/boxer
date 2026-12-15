@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from boxer.core import settings as s
+from boxer_company.common.formatting import _positive_int
 from boxer_company.config import settings as cs
 from boxer.retrieval.connectors.db import _create_db_connection
 from boxer.retrieval.connectors.s3 import _build_s3_client
@@ -157,30 +158,6 @@ def _load_recording_streaming_restore_targets(
             "recordings DB row가 없어"
         )
     return requested_year, rows
-
-
-def _candidate_seq(candidate: dict[str, Any]) -> int | None:
-    try:
-        seq = int(candidate.get("seq") or 0)
-    except (TypeError, ValueError):
-        return None
-    return seq if seq > 0 else None
-
-
-def _row_seq(row: dict[str, Any]) -> int | None:
-    try:
-        seq = int(row.get("seq") or 0)
-    except (TypeError, ValueError):
-        return None
-    return seq if seq > 0 else None
-
-
-def _row_hospital_seq(row: dict[str, Any]) -> int | None:
-    try:
-        seq = int(row.get("hospitalSeq") or 0)
-    except (TypeError, ValueError):
-        return None
-    return seq if seq > 0 else None
 
 
 def _row_hospital_name(row: dict[str, Any]) -> str:
@@ -339,19 +316,19 @@ def _request_s3_archive_restores_for_recordings(
 def _group_recording_rows_by_hospital(rows: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
     groups: dict[int, dict[str, Any]] = {}
     for row in rows:
-        hospital_seq = _row_hospital_seq(row)
-        recording_seq = _row_seq(row)
+        hospital_seq = _positive_int(row.get("hospitalSeq"))
+        recording_seq = _positive_int(row.get("seq"))
         if hospital_seq is None or recording_seq is None:
             continue
         if hospital_seq not in groups:
             groups[hospital_seq] = {
-                "hospitalSeq": hospital_seq,
                 "hospitalName": _row_hospital_name(row),
-                "rows": [],
-                "recordingSeqs": set(),
+                "rowsBySeq": {},
+                "dbTargetCount": 0,
             }
-        groups[hospital_seq]["rows"].append(row)
-        groups[hospital_seq]["recordingSeqs"].add(recording_seq)
+        # 같은 녹화가 중복되어도 조회 건수는 유지하고 복원 대상은 한 번만 등록한다.
+        groups[hospital_seq]["rowsBySeq"][recording_seq] = row
+        groups[hospital_seq]["dbTargetCount"] += 1
     return groups
 
 
@@ -405,17 +382,12 @@ def _restore_streaming_stopped_recordings_by_barcode_month(
     messages: list[str] = []
 
     for hospital_seq, group in sorted(hospital_groups.items()):
-        target_recording_seqs = set(group["recordingSeqs"])
-        rows_by_seq = {
-            seq: row
-            for row in group["rows"]
-            if (seq := _row_seq(row)) in target_recording_seqs
-        }
+        rows_by_seq = group["rowsBySeq"]
         candidates = _get_mda_stopped_recording_restore_candidates(normalized_barcode, hospital_seq)
         candidate_by_seq = {
             seq: candidate
             for candidate in candidates
-            if (seq := _candidate_seq(candidate)) in target_recording_seqs
+            if (seq := _positive_int(candidate.get("seq"))) in rows_by_seq
         }
         restorable_seqs = [
             seq
@@ -428,7 +400,7 @@ def _restore_streaming_stopped_recordings_by_barcode_month(
             _StreamingRestoreHospitalSummary(
                 hospital_seq=hospital_seq,
                 hospital_name=str(group.get("hospitalName") or "미확인"),
-                db_target_count=len(group["rows"]),
+                db_target_count=group["dbTargetCount"],
                 restorable_count=len(restorable_seqs),
             )
         )
@@ -458,7 +430,7 @@ def _restore_streaming_stopped_recordings_by_barcode_month(
         failed_item_seqs = {
             seq
             for item in mda_result.get("failedItems") or []
-            if (seq := _candidate_seq(item)) is not None
+            if (seq := _positive_int(item.get("seq"))) is not None
         }
 
         if mda_status:
