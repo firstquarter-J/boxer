@@ -55,6 +55,7 @@ def _build_retrieval_synthesis_input(
     evidence_payload: Any,
     *,
     extra_rules: str = "",
+    output_schema: dict[str, Any] | None = None,
 ) -> str:
     evidence_text = _serialize_evidence_payload(evidence_payload)
     normalized_question = (question or "").strip()
@@ -62,14 +63,22 @@ def _build_retrieval_synthesis_input(
 
     # 스레드 유무와 관계없이 같은 질문, 근거, 출력 규칙을 모델에 전달한다.
     context_prefix = f"Thread context (older -> newer):\n{thread_context}\n\n" if thread_context else ""
-    return (
+    user_input = (
         f"{context_prefix}"
         "User question:\n"
         f"{normalized_question}\n\n"
         "Evidence(JSON):\n"
         f"{evidence_text}\n\n"
         "Output rules:\n"
-        "1) Answer in the user's language when it is clear from the question; otherwise answer in English.\n"
+    )
+    # JSON을 요청한 호출에는 자연어 요약 규칙을 섞지 않는다. 스키마 제약을
+    # 지원하지 않는 모델도 같은 출력 계약을 프롬프트에서 읽을 수 있다.
+    if output_schema is not None:
+        schema_json = json.dumps(output_schema, ensure_ascii=False, separators=(",", ":"))
+        return f"{user_input}Return only JSON matching this schema:\n{schema_json}{normalized_extra_rules}"
+    return (
+        user_input
+        + "1) Answer in the user's language when it is clear from the question; otherwise answer in English.\n"
         "2) Use only evidence.\n"
         "3) If evidence is insufficient, say what is missing.\n"
         "4) Do not claim actions or results not in evidence.\n"
@@ -91,6 +100,7 @@ def _synthesize_retrieval_answer(
     evidence_transform: Callable[[Any], Any] | None = None,
     max_tokens: int | None = None,
     ollama_timeout_sec: int | None = None,
+    output_schema: dict[str, Any] | None = None,
 ) -> str:
     normalized_provider = (provider or "").lower().strip()
     if not normalized_provider:
@@ -107,6 +117,7 @@ def _synthesize_retrieval_answer(
         thread_context=thread_context,
         evidence_payload=payload,
         extra_rules=extra_rules,
+        output_schema=output_schema,
     )
     prompt = (system_prompt or s.RETRIEVAL_SYNTHESIS_SYSTEM_PROMPT).strip()
 
@@ -118,6 +129,7 @@ def _synthesize_retrieval_answer(
             user_input,
             system_prompt=prompt,
             max_tokens=max_tokens,
+            output_schema=output_schema,
         )
         if str(response.get("stop_reason") or "").strip().lower() == "max_tokens":
             return ""

@@ -1,7 +1,11 @@
+import json
 import subprocess
 import sys
 import unittest
 from unittest.mock import patch
+
+import httpx
+from anthropic import Anthropic
 
 import boxer
 from boxer.answering import (
@@ -147,6 +151,53 @@ assert 'boxer.answering' not in sys.modules
         self.assertEqual(result.failure_reason, "timeout")
         self.assertNotIn("secret", repr(result))
         self.assertNotIn("raw evidence", repr(result))
+
+    def test_json_request_preserves_the_wire_contract_for_supported_and_older_models(self):
+        schema = {
+            "type": "object", "properties": {"category": {"type": "string"}},
+            "required": ["category"], "additionalProperties": False,
+        }
+        payloads = []
+
+        def reply(request):
+            payloads.append(json.loads(request.content))
+            return httpx.Response(200, json={
+                "id": "synthetic", "type": "message", "role": "assistant",
+                "model": payloads[-1]["model"], "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": '{"category":"sample"}'}],
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            })
+
+        with (
+            httpx.Client(transport=httpx.MockTransport(reply)) as transport,
+            Anthropic(api_key="synthetic", http_client=transport) as client,
+            patch("boxer.core.llm._refresh_claude_oauth_token"),
+        ):
+            engine = AnswerEngine(provider="claude", provider_client=client)
+            for model in ("claude-sonnet-5-5", "claude-3-haiku-20240307"):
+                with patch("boxer.core.llm.s.ANTHROPIC_MODEL", model):
+                    answer = engine.answer(AnswerRequest("Classify", {}, output_schema=schema))
+                self.assertEqual(answer.text, '{"category":"sample"}')
+            engine.answer(AnswerRequest("Summarize", {}))
+
+        self.assertEqual(len(payloads), 3)
+        self.assertEqual(payloads[0]["output_config"]["format"], {"type": "json_schema", "schema": schema})
+        self.assertNotIn("output_config", payloads[1])
+        self.assertNotIn("output_config", payloads[2])
+        for payload in payloads[:2]:
+            self.assertIn('"category"', payload["messages"][0]["content"])
+            self.assertNotIn("direct yes/no", payload["messages"][0]["content"])
+        self.assertIn("direct yes/no", payloads[2]["messages"][0]["content"])
+
+    def test_json_request_preserves_ollama_chat_settings(self):
+        with patch("boxer.retrieval.synthesis._ask_ollama_chat", return_value="{}") as chat:
+            answer = AnswerEngine(provider="ollama").answer(
+                AnswerRequest("Classify", {}, output_schema={"type": "object"}, timeout_sec=7)
+            )
+        self.assertTrue(answer.used_llm)
+        self.assertIn('{"type":"object"}', chat.call_args.args[0])
+        self.assertEqual(chat.call_args.kwargs["timeout_sec"], 7)
+        self.assertIs(chat.call_args.kwargs["think"], False)
 
     def test_provider_specific_timeout_is_normalized_without_error_detail(self) -> None:
         class ProviderTimeoutError(Exception):
