@@ -76,6 +76,26 @@ def _format_pink_activity_change(value: Any) -> str:
     return text or "내용 없음"
 
 
+def _load_restriction_history(barcode: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """현재 유형과 각 이력의 시각만 읽고, 사유와 등록자는 모델에 전달하지 않는다."""
+    connection = _create_db_connection(s.DB_QUERY_TIMEOUT_SEC)
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT type, createdAt, updatedAt FROM special_barcodes WHERE barcode = %s",
+                (barcode,),
+            )
+            restriction = cursor.fetchone() or {}
+            # 예외를 이미 해제했어도 과거 녹화 시점에 적용됐을 가능성이 있다.
+            cursor.execute(
+                "SELECT createdAt, updatedAt, deletedAt FROM barcode_pink_exceptions WHERE barcode = %s",
+                (barcode,),
+            )
+            return restriction, cursor.fetchone() or {}
+    finally:
+        connection.close()
+
+
 def _load_barcode_pink_classification_context(barcode: str) -> dict[str, Any]:
     if not s.DB_HOST or not s.DB_USERNAME or not s.DB_PASSWORD or not s.DB_DATABASE:
         raise RuntimeError("DB 접속 정보(DB_*)가 비어 있어")
