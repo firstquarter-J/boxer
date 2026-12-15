@@ -13,6 +13,8 @@ from boxer.core.llm import (
     _check_ollama_health,
 )
 from boxer.retrieval.connectors.s3 import _build_s3_client
+from boxer_company.assistant.agent.investigation import BarcodeInvestigationRoute
+from boxer_company.assistant.agent.loop import ReadAgent
 from boxer_company.assistant.answer_composer import (
     CompanyEvidenceAnswerComposer,
     CompanyEvidenceAnswerComposerDeps,
@@ -318,6 +320,10 @@ def create_company_assistant_runtime(
             provider_client=interpretation_client,
             logger=app_logger,
         )
+    read_agent = (
+        ReadAgent(natural_language_read_engine, app_logger)
+        if natural_language_read_engine is not None and company_settings.AGENT_ENABLED else None
+    )
     operation_answer_composer = CompanyEvidenceAnswerComposer(
         CompanyEvidenceAnswerComposerDeps(
             answer_engine=answer_engine,
@@ -404,6 +410,7 @@ def create_company_assistant_runtime(
         CompanyAssistantRuntimeDeps(
             answer_engine=answer_engine,
             natural_language_read_engine=natural_language_read_engine,
+            read_agent=read_agent,
             synthesis_enabled=core_settings.LLM_SYNTHESIS_ENABLED,
             provider_ready=provider_ready,
             get_s3_client=get_s3_client,
@@ -443,6 +450,9 @@ def create_company_assistant_runtime(
             # API가 operations stage를 명시했을 때만 실행한다.
             operation_routes=(
                 *build_company_operation_routes(
+                    investigation=(
+                        BarcodeInvestigationRoute(read_agent, get_s3_client) if read_agent else None
+                    ),
                     context_max_chars=(
                         company_settings.THREAD_PLAYBOOK_LEARNING_MAX_THREAD_CHARS
                     ),

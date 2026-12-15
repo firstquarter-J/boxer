@@ -68,7 +68,7 @@ def test_pure_routing_preserves_ambiguous_legacy_priority() -> None:
         (
             "48194663047 유효성 검사하고 2024년 4월 영상 복원해줘",
             "barcode_validation_status",
-            "barcode",
+            "pre_notion",
         ),
     )
     for question, route, stage in cases:

@@ -57,6 +57,36 @@ def _is_barcode_log_analysis_request(
     )
 
 
+_FAILURE_ANALYSIS_HINTS = (
+    "녹화 실패",
+    "실패 원인",
+    "원인 분석",
+    "왜 실패",
+    "왜 안 됐",
+    "왜 깨졌",
+    "영상 손상",
+    "손상 원인",
+    "업로드 실패",
+    "정상 녹화 안",
+    "정상 녹화 실패",
+)
+
+
+def _has_recording_failure_analysis_hints(question: str) -> bool:
+    text = (question or "").strip()
+    lowered = text.lower()
+    return any(
+        hint in text or hint in lowered for hint in _FAILURE_ANALYSIS_HINTS
+    )
+
+
+def _is_recording_failure_analysis_request(
+    question: str,
+    barcode: str | None,
+) -> bool:
+    return bool(barcode and _has_recording_failure_analysis_hints(question))
+
+
 def _is_explicit_barcode_log_analysis_request(question: str) -> bool:
     """operation 완화에는 metadata·thread가 아닌 현재 질문 바코드만 쓴다."""
 

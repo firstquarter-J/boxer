@@ -1180,7 +1180,9 @@ def _score_notion_playbook_entry(entry: dict[str, Any], query_text: str, route: 
         if normalized_title in title_matches:
             score += 20
 
-    score += _PLAYBOOK_PRIORITY_WEIGHT.get(normalized_priority, 0)
+    # 우선순위만 높은 무관한 페이지를 읽거나 답변의 근거로 선택하지 않는다.
+    if score > 0:
+        score += _PLAYBOOK_PRIORITY_WEIGHT.get(normalized_priority, 0)
     return score, matched_terms[:6]
 
 

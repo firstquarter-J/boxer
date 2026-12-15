@@ -40,7 +40,9 @@ from boxer_company.assistant.routing.common import (
     _extract_hospital_room_scope,
     _extract_log_date_with_presence,
     _extract_relative_day_offset,
+    _has_recording_failure_analysis_hints,
     _is_barcode_log_analysis_request,
+    _is_recording_failure_analysis_request,
     _normalize_spaces,
     _normalize_year,
     _parse_explicit_date_expression,
@@ -1720,36 +1722,6 @@ def match_barcode_log_route(
     return None
 
 
-_FAILURE_ANALYSIS_HINTS = (
-    "녹화 실패",
-    "실패 원인",
-    "원인 분석",
-    "왜 실패",
-    "왜 안 됐",
-    "왜 깨졌",
-    "영상 손상",
-    "손상 원인",
-    "업로드 실패",
-    "정상 녹화 안",
-    "정상 녹화 실패",
-)
-
-
-def _has_recording_failure_analysis_hints(question: str) -> bool:
-    text = (question or "").strip()
-    lowered = text.lower()
-    return any(
-        hint in text or hint in lowered for hint in _FAILURE_ANALYSIS_HINTS
-    )
-
-
-def _is_recording_failure_analysis_request(
-    question: str,
-    barcode: str | None,
-) -> bool:
-    return bool(barcode and _has_recording_failure_analysis_hints(question))
-
-
 def _metadata_text(
     request: CompanyAssistantRequest,
     *keys: str,
@@ -1923,6 +1895,13 @@ def match_recording_failure_route(
     ):
         return "recording_failure_analysis"
     return None
+
+
+def needs_scoped_recording_analysis(request: CompanyAssistantRequest) -> bool:
+    """수동 장비/병실 범위를 지원하는 기존 저장 로그 조회를 유지한다."""
+    return has_structured_location_filter(request.question) and (
+        match_recording_failure_route(request) is not None or match_barcode_log_route(request) is not None
+    )
 
 
 _BARCODE_EVIDENCE_FREEFORM_ROUTE = "barcode_evidence_freeform"
@@ -2275,6 +2254,7 @@ __all__ = [
     "match_usage_help_rollout_route",
     "match_usage_help_route",
     "match_weekly_recordings_summary_route",
+    "needs_scoped_recording_analysis",
     "resolve_assistant_request_scope",
     "window_assistant_context_entries",
 ]
