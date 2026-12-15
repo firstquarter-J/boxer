@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import date
 from typing import Literal, get_args
 
 from boxer.answering import AnswerEngine, AnswerRequest
+from boxer.context.entries import ContextEntry
 from boxer_company.assistant.contracts import CompanyAssistantRequest
 from boxer_company.assistant.prompt_security import (
     looks_like_prompt_exfiltration_question,
@@ -133,7 +135,7 @@ class NaturalLanguageReadInterpreter:
         request: CompanyAssistantRequest,
         *,
         selected_intent: NaturalLanguageReadIntent | None = None,
-        completed_followups: frozenset[str] = frozenset(),
+        is_completed_followup: Callable[[str], bool] | None = None,
     ) -> NaturalLanguageReadDecision | None:
         original = request.question.strip()
         if not original or len(original) > _MAX_QUESTION_CHARS:
@@ -176,7 +178,7 @@ class NaturalLanguageReadInterpreter:
                 question,
                 reference_date,
                 allow_barcode_only=not (bare_barcode or bare_date),
-                completed_followups=completed_followups,
+                is_completed_followup=is_completed_followup,
             )
             if selected_intent and previous and not can_reuse_read_context(request, previous):
                 # 모델에 숨긴 과거 작업의 바코드도 이번 조회의 인자로 사용하지 않는다.
@@ -324,21 +326,11 @@ def can_reuse_read_context(request: CompanyAssistantRequest, previous: str) -> b
     ) is None
 
 
-def _previous_recording_context(
-    request: CompanyAssistantRequest,
-    question: str,
-    reference_date: date,
-    *,
-    allow_barcode_only: bool,
-    completed_followups: frozenset[str] = frozenset(),
-) -> tuple[str, str, str | None]:
-    """같은 작성자의 조회 대상과 가장 최근에 확인한 날짜만 이어받는다."""
-    empty = ("", "", None)
+def same_actor_messages(request: CompanyAssistantRequest) -> Iterator[ContextEntry]:
+    """이번 발화는 제외하고 슬랙이 전달한 최근 스레드에서 같은 작성자의 발화만 읽는다."""
     if not request.actor_id or request.channel != "slack" or not request.conversation_id:
-        return empty
+        return
     message_id = request.metadata.get("message_id")
-    followup = ""
-    followup_stamp = None
     for entry in reversed(request.context_entries[-_MAX_CONTEXT_MESSAGES:]):
         if (
             entry.get("kind", "message") != "message"
@@ -347,6 +339,22 @@ def _previous_recording_context(
             or (message_id and entry.get("created_at") == message_id)
         ):
             continue
+        yield entry
+
+
+def _previous_recording_context(
+    request: CompanyAssistantRequest,
+    question: str,
+    reference_date: date,
+    *,
+    allow_barcode_only: bool,
+    is_completed_followup: Callable[[str], bool] | None = None,
+) -> tuple[str, str, str | None]:
+    """같은 작성자의 조회 대상과 가장 최근에 확인한 날짜만 이어받는다."""
+    empty = ("", "", None)
+    followup = ""
+    followup_stamp = None
+    for entry in same_actor_messages(request):
         text = entry["text"]
         if len(text) > _MAX_CONTEXT_MESSAGE_CHARS:
             return empty
@@ -359,7 +367,7 @@ def _previous_recording_context(
             or has_structured_location_filter(cleaned)
         ):
             return empty
-        if cleaned in completed_followups and not _barcodes(cleaned):
+        if is_completed_followup and not _barcodes(cleaned) and is_completed_followup(cleaned):
             # 같은 스레드에서 실제 집계에 성공한 짧은 후속 질문만 건너뛴다.
             # 생략된 바코드는 원문에서 찾고 가장 최근에 명시한 날짜를 보존한다.
             if not followup and (
