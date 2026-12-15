@@ -48,8 +48,21 @@ _RECORDING_MEDIA_PATTERN = re.compile(
 )
 
 
+_RECOVERY_GUIDE = re.compile(
+    r"(?:복구|복원)\s*(?:하는\s*법|(?:하는\s*)?(?:방법|절차|가이드|매뉴얼)|하려면\s*어떻게)"
+    r"|어떻게\s*(?:복구|복원)\s*(?:하|해|할)"
+    r"|\bhow\s+(?:to|do I|can I)\s+(?:recover|restore)\b",
+    re.IGNORECASE,
+)
+
+
+def is_recording_recovery_guide(question: str) -> bool:
+    # 바코드가 본문이나 스레드에 있어도 절차를 물은 것만으로 파일 복구를 시작하지 않는다.
+    return bool(_RECOVERY_GUIDE.search(question))
+
+
 def _is_recording_streaming_restore_request(question: str, barcode: str | None) -> bool:
-    if not barcode:
+    if not barcode or is_recording_recovery_guide(question):
         return False
     normalized = question or ""
     return bool(
@@ -151,7 +164,7 @@ _DEVICE_FILE_PROBE_HINTS = _DEVICE_FILE_ID_HINTS + _DEVICE_FILE_REMOTE_HINTS
 
 
 def _is_barcode_device_file_probe_request(question: str, barcode: str | None) -> bool:
-    if not barcode:
+    if not barcode or is_recording_recovery_guide(question):
         return False
     text = (question or "").strip()
     lowered = text.lower()

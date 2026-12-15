@@ -31,23 +31,22 @@ def _local_zone() -> ZoneInfo:
     return get_local_zone()
 
 
-def _local_date_to_utc_range(target_date: str) -> tuple[datetime, datetime]:
+def _local_date_to_utc_range(
+    target_date: str,
+    end_date: str | None = None,
+) -> tuple[datetime, datetime]:
     try:
         parsed = datetime.strptime(target_date, "%Y-%m-%d")
+        last = parsed if end_date is None else datetime.strptime(end_date, "%Y-%m-%d")
     except ValueError as exc:
         raise ValueError("날짜 형식은 YYYY-MM-DD로 입력해줘") from exc
+    if last < parsed or last.date() == datetime.max.date():
+        raise ValueError("시작일과 종료일을 확인해줘")
 
+    # 종료일도 포함한다. 현지 자정을 각각 변환해 서머타임 전환일의 23/25시간을 보존한다.
     local_tz = _local_zone()
-    local_start = datetime(
-        year=parsed.year,
-        month=parsed.month,
-        day=parsed.day,
-        hour=0,
-        minute=0,
-        second=0,
-        tzinfo=local_tz,
-    )
-    local_end = local_start + timedelta(days=1)
+    local_start = parsed.replace(tzinfo=local_tz)
+    local_end = (last + timedelta(days=1)).replace(tzinfo=local_tz)
 
     utc_start = local_start.astimezone(timezone.utc).replace(tzinfo=None)
     utc_end = local_end.astimezone(timezone.utc).replace(tzinfo=None)
@@ -482,13 +481,28 @@ def _load_recordings_context_by_barcode(barcode: str) -> dict[str, Any]:
 def _query_recordings_count_by_barcode(
     barcode: str,
     recordings_context: dict[str, Any] | None = None,
+    *,
+    target_date: str | None = None,
+    end_date: str | None = None,
 ) -> str:
-    context = recordings_context or _load_recordings_context_by_barcode(barcode)
-    summary = context.get("summary") or {}
-    count = int(summary.get("recordingCount") or 0)
+    period = ""
+    if target_date is None:
+        if end_date is not None:
+            raise ValueError("조회할 시작일을 알려줘")
+        context = recordings_context or _load_recordings_context_by_barcode(barcode)
+        summary = context.get("summary") or {}
+    else:
+        # 최근 30개 목록으로 기간 개수를 추정하지 않고 날짜별 녹화 여부와 동일한 집계를 사용한다.
+        summary = _dated_recordings_summary(barcode, target_date, end_date)
+        display_date = f"{target_date} ~ {end_date}" if end_date else target_date
+        period = f"• 녹화일({get_timezone_label()}): `{display_date}`\n"
+    if summary.get("recordingCount") is None:
+        raise RuntimeError("녹화 개수 집계 결과가 없어")
+    count = int(summary["recordingCount"])
     return (
         "*바코드 영상 개수 조회 결과*\n"
         f"• 바코드: `{barcode}`\n"
+        f"{period}"
         f"• recordings row 수: *{count}개*"
     )
 
@@ -820,20 +834,39 @@ def _load_recordings_timeline_summary_by_barcode(
         connection.close()
 
 
+def _dated_recordings_summary(
+    barcode: str, target_date: str, end_date: str | None = None,
+) -> dict[str, Any]:
+    utc_start, utc_end = _local_date_to_utc_range(target_date, end_date)
+    return _load_recordings_timeline_summary_by_barcode(
+        barcode, utc_start=utc_start, utc_end=utc_end,
+    )
+
+
 def _query_last_recorded_at_by_barcode(
     barcode: str,
     recordings_context: dict[str, Any] | None = None,
+    *,
+    target_date: str | None = None,
 ) -> str:
-    # 기존 호출 시그니처는 유지하되, 최근 context의 summary가 아닌 정확한 전체 집계를 사용한다.
+    # 최근 목록에 해당 날짜의 기록이 없어도 지정한 범위 전체에서 마지막 시각을 찾는다.
     _ = recordings_context
-    summary = _load_recordings_timeline_summary_by_barcode(barcode)
-    count = int(summary.get("recordingCount") or 0)
+    summary = (
+        _dated_recordings_summary(barcode, target_date)
+        if target_date else _load_recordings_timeline_summary_by_barcode(barcode)
+    )
+    if summary.get("recordingCount") is None:
+        raise RuntimeError("마지막 녹화 집계 결과가 없어")
+    count = int(summary["recordingCount"])
     last_recorded_at = summary.get("lastRecordedAt")
-    if count <= 0 or not last_recorded_at:
+    if count > 0 and not last_recorded_at:
+        raise RuntimeError("마지막 녹화 시각이 없어")
+    if count <= 0:
+        period = f"{target_date}에 " if target_date else ""
         return (
             "*바코드 마지막 녹화 날짜 조회 결과*\n"
             f"• 바코드: `{barcode}`\n"
-            "• 결과: recordedAt 기준 녹화 기록이 없어"
+            f"• 결과: recordedAt 기준 {period}녹화 기록이 없어"
         )
 
     return (
@@ -853,11 +886,11 @@ def _query_recordings_on_date_by_barcode(
     _ = recordings_context
     utc_start, utc_end = _local_date_to_utc_range(target_date)
     summary = _load_recordings_timeline_summary_by_barcode(
-        barcode,
-        utc_start=utc_start,
-        utc_end=utc_end,
+        barcode, utc_start=utc_start, utc_end=utc_end,
     )
-    count = int(summary.get("recordingCount") or 0)
+    if summary.get("recordingCount") is None:
+        raise RuntimeError("녹화 여부 집계 결과가 없어")
+    count = int(summary["recordingCount"])
     first_recorded_at = summary.get("firstRecordedAt")
     last_recorded_at = summary.get("lastRecordedAt")
     if count <= 0:

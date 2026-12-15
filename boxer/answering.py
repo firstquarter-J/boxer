@@ -25,6 +25,7 @@ class AnswerRequest:
     evidence_transform: EvidenceTransform | None = None
     max_tokens: int | None = None
     timeout_sec: int | None = None
+    output_schema: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +48,7 @@ def synthesize_retrieval_answer(
     evidence_transform: EvidenceTransform | None = None,
     max_tokens: int | None = None,
     timeout_sec: int | None = None,
+    output_schema: dict[str, Any] | None = None,
 ) -> str:
     """provider별 client와 timeout 이름을 숨긴 공개 retrieval synthesis facade다."""
     normalized_provider = (provider or "").strip().lower()
@@ -62,6 +64,7 @@ def synthesize_retrieval_answer(
         extra_rules=extra_rules,
         evidence_transform=evidence_transform,
         max_tokens=max_tokens,
+        output_schema=output_schema,
         ollama_timeout_sec=(
             timeout_sec if normalized_provider == "ollama" else None
         ),
@@ -126,6 +129,8 @@ class AnswerEngine:
                 evidence_transform=request.evidence_transform,
                 max_tokens=request.max_tokens,
                 timeout_sec=request.timeout_sec,
+                # 기존 호출자가 주입한 합성 함수는 원래의 키워드 계약을 유지한다.
+                **({"output_schema": request.output_schema} if request.output_schema is not None else {}),
             ).strip()
         except TimeoutError:
             self._logger.warning("Evidence answer provider timed out provider=%s", self._provider)

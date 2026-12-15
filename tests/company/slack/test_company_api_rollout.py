@@ -362,6 +362,30 @@ class CompanyApiRemoteRolloutTests(unittest.TestCase):
                 self.assertIs(services["knowledge"].answer(request), result)
                 self.assertEqual(api.calls, [(request, request_group)])
 
+    def test_natural_language_routes_preserve_rule_precedence_and_read_results(self) -> None:
+        cases = (
+            ("12345678910 어제 영상 몇 개야?", "recordings_filter", "structured"),
+            ("12345678910 어제 영상 복구하는 법", "notion_playbook_qa", "knowledge"),
+            ("마미박스 몇 대까지 설치 가능한지 문서로 알려줘", "notion_playbook_qa", "knowledge"),
+            ("서울병원에 설치된 마미박스가 몇 대야?", "devices_filter", "natural_language_read"),
+            ("서울병원에 진료실이 몇 곳이나 되는지 알려줘", "hospital_rooms_filter", "natural_language_read"),
+            ("2026년에 새로 생긴 병원은 몇 곳이야?", "hospitals_filter", "natural_language_read"),
+            ("왜 이렇게 적어?", "recording_failure_analysis", "natural_language_read"),
+            ("12345678910 스캔한 뒤 무슨 일이 있었는지 기록을 따라가 줘", "barcode_log_analysis", "natural_language_read"),
+        )
+        for question, route, group in cases:
+            with self.subTest(question=question):
+                result = _result(route)
+                api = _ApiClient(result)
+                services = _build_remote_read_service(api, self.logger, natural_language_read_enabled=True)
+                request = replace(_request(question), metadata={"natural_language_read_eligible": True})
+                for service in services.values():
+                    answer = service.answer(request)
+                    if answer is not None:
+                        break
+                self.assertIs(answer, result)
+                self.assertEqual(api.calls, [(request, group)])
+
     def test_natural_language_read_falls_through_only_on_exact_no_match(self) -> None:
         request = replace(
             _request("올라온 컷이 도합 얼마야?"), metadata={"natural_language_read_eligible": True},

@@ -23,6 +23,10 @@ _FINAL_SECTION_MARKERS = (
     "• 핵심 원인:",
     "핵심 원인:",
 )
+_CLAUDE_JSON_SCHEMA_MODELS = frozenset({
+    "claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-5",
+    "claude-sonnet-4-6", "claude-opus-4-6", "claude-sonnet-5-5", "claude-opus-5-5",
+})
 
 
 def _flatten_error_text(value: Any) -> str:
@@ -163,14 +167,23 @@ def _ask_claude_with_meta(
     system_prompt: str | None = None,
     *,
     max_tokens: int | None = None,
+    output_schema: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     _refresh_claude_oauth_token(client)
     prompt = (system_prompt or s.DEFAULT_SYSTEM_PROMPT).strip()
+    # 고정 SDK 0.74.1은 GA 필드를 extra_body로 전달한다. 구형 모델과
+    # 알 수 없는 별칭은 요청을 반복하지 않고 기존 프롬프트 기반 응답을 사용한다.
+    options: dict[str, Any] = {}
+    if output_schema is not None and re.sub(r"-\d{8}$", "", s.ANTHROPIC_MODEL) in _CLAUDE_JSON_SCHEMA_MODELS:
+        options["extra_body"] = {
+            "output_config": {"format": {"type": "json_schema", "schema": output_schema}}
+        }
     result = client.messages.create(
         model=s.ANTHROPIC_MODEL,
         max_tokens=max_tokens or s.ANTHROPIC_MAX_TOKENS,
         system=prompt,
         messages=[{"role": "user", "content": question}],
+        **options,
     )
     text_blocks = [
         block.text

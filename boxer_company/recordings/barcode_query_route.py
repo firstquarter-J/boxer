@@ -4,7 +4,6 @@ from __future__ import annotations
 from boxer_company.assistant.routing.read import (
     AssistantRequestScopeMismatch,
     _BABY_MAGIC_RESULT_LINK_PATTERN,
-    _extract_log_date,
     _extract_log_date_with_presence,
     _is_baby_ai_list_request_without_barcode,
     _is_barcode_all_recorded_dates_request,
@@ -15,6 +14,7 @@ from boxer_company.assistant.routing.read import (
     _is_barcode_video_length_request,
     _is_barcode_video_list_request,
     _is_barcode_video_recorded_on_date_request,
+    has_structured_location_filter,
     is_safe_baby_magic_source_uri,
     resolve_assistant_request_scope,
 )
@@ -23,6 +23,7 @@ from boxer_company.assistant.routing.operations import (
     _is_barcode_validation_status_request,
     _is_recording_streaming_restore_request,
 )
+from boxer_company.assistant.routing.common import _current_local_date
 
 import logging
 import re
@@ -47,6 +48,7 @@ from boxer_company.recordings.context import (
     RecordingsContextBarcodeMismatch,
     RequestScopedRecordingsContext,
 )
+from boxer_company.recordings.query_dates import _date_candidate, recording_count_dates
 from boxer_company.assistant.scope_guard import (
     build_scope_mismatch_result,
 )
@@ -91,7 +93,8 @@ class BarcodeQueryAssistantRoute:
     ) -> CompanyAssistantResult | None:
         question = request.question
         try:
-            barcode = resolve_assistant_request_scope(request).barcode
+            scope = resolve_assistant_request_scope(request)
+            barcode = scope.barcode
         except AssistantRequestScopeMismatch as mismatch:
             return build_scope_mismatch_result(mismatch)
         try:
@@ -126,7 +129,30 @@ class BarcodeQueryAssistantRoute:
             return None
 
         if barcode and _is_barcode_video_count_request(question, barcode):
-            return self.answer_video_count(request, barcode)
+            # 한 바코드의 개수만 지원한다. 질문에 들어 있는 조건을 버리고 전체를 조회하지 않는다.
+            if len(set(cs.BARCODE_PATTERN.findall(question))) > 1:
+                return build_message_result(
+                    route="barcode_video_count",
+                    outcome="needs_input",
+                    body="확인할 11자리 바코드 하나를 알려줘.",
+                    fallback_reason="ambiguous_request",
+                )
+            if scope.hospital_name or scope.room_name or scope.device_name or has_structured_location_filter(question):
+                return build_message_result(
+                    route="barcode_video_count",
+                    outcome="needs_input",
+                    body="바코드별 개수를 보려면 병원, 병실이나 장비 조건을 빼고 다시 물어봐줘.",
+                    fallback_reason="unsupported_recordings_scope",
+                )
+            dates = recording_count_dates(question, _current_local_date())
+            if dates.ambiguous:
+                return build_message_result(
+                    route="barcode_video_count",
+                    outcome="needs_input",
+                    body="조회할 날짜 하루 또는 시작일과 종료일을 알려줘.",
+                    fallback_reason="ambiguous_request",
+                )
+            return self.answer_video_count(request, barcode, dates.target_date, dates.end_date)
 
         if _is_baby_ai_list_request_without_barcode(question, barcode):
             return build_message_result(
@@ -219,20 +245,24 @@ class BarcodeQueryAssistantRoute:
                 request_id=request.request_id,
             )
 
-        if barcode and _is_barcode_last_recorded_at_request(question, barcode):
-            return self.answer_last_recorded_at(request, barcode)
-
-        if barcode and _is_barcode_video_recorded_on_date_request(question, barcode):
-            try:
-                target_date = date.fromisoformat(_extract_log_date(question))
-            except ValueError as exc:
+        last_requested = _is_barcode_last_recorded_at_request(question, barcode)
+        if barcode and (last_requested or _is_barcode_video_recorded_on_date_request(question, barcode)):
+            day = _date_candidate(question, _current_local_date())
+            if (
+                day.ambiguous
+                or (not last_requested and day.target_date is None)
+                or len(set(cs.BARCODE_PATTERN.findall(question))) > 1
+            ):
                 return build_message_result(
-                    route="barcode recordedAt-on-date",
+                    route="barcode last recordedAt" if last_requested else "barcode recordedAt-on-date",
                     outcome="needs_input",
-                    body=f"영상 날짜 조회 요청 형식 오류: {exc}",
-                    fallback_reason="invalid_request",
+                    body="바코드 하나를 알려줘. 날짜를 지정할 땐 하루만 알려줘.",
+                    fallback_reason="ambiguous_request",
                 )
-            return self.answer_recorded_on_date(request, barcode, target_date)
+            if last_requested:
+                return self.answer_last_recorded_at(request, barcode, day.target_date)
+            assert day.target_date is not None
+            return self.answer_recorded_on_date(request, barcode, day.target_date)
         return None
 
     # 규칙 경로와 서버가 승인한 자연어 경로에서 같은 조회 및 응답 계약을 사용한다.
@@ -240,13 +270,26 @@ class BarcodeQueryAssistantRoute:
         self,
         request: CompanyAssistantRequest,
         barcode: str,
+        target_date: date | None = None,
+        end_date: date | None = None,
     ) -> CompanyAssistantResult:
-        return self._run_query(
-            route="barcode_video_count",
-            query=lambda: _query_recordings_count_by_barcode(
+        def query_count() -> str:
+            if target_date is not None or end_date is not None:
+                # 기간 집계는 목록 캐시를 읽지 않아도 같은 요청의 바코드 경계를 지킨다.
+                self._recordings.validate_barcode(barcode)
+                return _query_recordings_count_by_barcode(
+                    barcode,
+                    target_date=target_date.isoformat() if target_date else None,
+                    end_date=end_date.isoformat() if end_date else None,
+                )
+            return _query_recordings_count_by_barcode(
                 barcode,
                 recordings_context=self._recordings.get(requested_barcode=barcode),
-            ),
+            )
+
+        return self._run_query(
+            route="barcode_video_count",
+            query=query_count,
             format_error_prefix="영상 개수 조회 요청 형식 오류",
             dependency_error="영상 개수 조회 중 오류가 발생했어. DB 연결 정보와 네트워크 상태를 확인해줘",
             retry_error="영상 개수 조회 중 오류가 발생했어. 잠시 후 다시 시도해줘",
@@ -257,7 +300,21 @@ class BarcodeQueryAssistantRoute:
         self,
         request: CompanyAssistantRequest,
         barcode: str,
+        target_date: date | None = None,
     ) -> CompanyAssistantResult | None:
+        if target_date is not None:
+            # 지정일 결과에 다른 날의 최근 목록을 섞지 않는다.
+            self._recordings.validate_barcode(barcode)
+            return self._run_query(
+                route="barcode last recordedAt",
+                query=lambda: _query_last_recorded_at_by_barcode(
+                    barcode, target_date=target_date.isoformat(),
+                ),
+                format_error_prefix="마지막 녹화 날짜 조회 요청 형식 오류",
+                dependency_error="마지막 녹화 날짜 조회 중 DB 연결을 확인할 수 없어",
+                retry_error="마지막 녹화 날짜 조회 중 오류가 발생했어. 잠시 후 다시 시도해줘",
+                request_id=request.request_id,
+            )
         return self._run_composed_recordings_query(
             request,
             barcode=barcode,
