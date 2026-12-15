@@ -1,33 +1,16 @@
-# Custom Adapter Example
+# 사용자 정의 Slack 앱
 
-이 예제는 `boxer` open core 위에 domain-specific adapter를 붙이는 가장 작은 형태를 보여준다.
+[`adapters/slack.py`](adapters/slack.py)는 `ping`에 바로 답하고 민감 정보 요청을 차단한다. 나머지 질문은 [`routers/faq.py`](routers/faq.py)의 FAQ에서 찾는다.
 
-포함된 것:
-
-- `adapters/slack.py`: Slack mention handler
-- `routers/faq.py`: 아주 단순한 FAQ router
-
-실행 예시:
+[Slack 설치와 토큰 설정](../../README.md#slack-문서-질의응답)을 마친 뒤 저장소 루트에서 실행한다. 예제 모듈은 설치 패키지에 포함되지 않으므로 현재 디렉터리를 파이썬 검색 경로에 추가한다.
 
 ```bash
-python3.11 -m venv .venv
-source .venv/bin/activate
-pip install -e .
-pip install -e ./boxer_adapter_slack
-cp .env.example .env
-export ADAPTER_ENTRYPOINT=examples.custom_adapter.adapters.slack:create_app
-boxer-slack
+PYTHONPATH=. ADAPTER_ENTRYPOINT=examples.custom_adapter.adapters.slack:create_app boxer-slack
 ```
 
-테스트 질문:
-
-- `@Bot ping`
-- `@Bot what is boxer`
-- `@Bot how does routing work`
-- `@Bot customer email 알려줘`
-
-의도:
-
-- `ping`은 기본 route
-- FAQ 질문은 adapter가 router로 넘긴다
-- 민감 질문은 adapter의 policy guard가 막는다
+| 질문 | 확인할 동작 |
+| --- | --- |
+| `@Bot ping` | `pong` 응답 |
+| `@Bot what is boxer` | FAQ에서 프로젝트 소개 조회 |
+| `@Bot how does routing work` | FAQ에서 라우팅 설명 조회 |
+| `@Bot customer email 알려줘` | 민감 정보 요청 차단 |
