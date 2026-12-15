@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
 import logging
 import re
+from dataclasses import dataclass, replace
 from typing import Callable, Protocol
 from urllib.parse import parse_qsl, urlsplit
 
@@ -11,12 +11,6 @@ from boxer_company.assistant.contracts import (
     CompanyAssistantRequest,
     CompanyAssistantResult,
 )
-from boxer_company.assistant.transport_contracts import (
-    AGENT_READ_ROUTE,
-    BARCODE_RECORDING_INVESTIGATION_ROUTE,
-)
-from boxer_company.config import settings as cs
-from boxer_company.memory.conversation_count import parse_conversation_count_query
 from boxer_company.assistant.routing.read import (
     BARCODE_TIMELINE_ROUTES,
     _looks_like_company_notion_search,
@@ -36,6 +30,13 @@ from boxer_company.assistant.routing.read import (
     match_usage_help_rollout_route,
     match_weekly_recordings_summary_route,
 )
+from boxer_company.assistant.transport_contracts import (
+    AGENT_READ_ROUTE,
+    AGENT_ROUTE_GROUPS,
+    BARCODE_RECORDING_INVESTIGATION_ROUTE,
+)
+from boxer_company.config import settings as cs
+from boxer_company.memory.conversation_count import parse_conversation_count_query
 from boxer_company_adapter_slack.api.client import (
     CompanyApiAmbiguousTimeoutError,
     CompanyApiAvailabilityError,
@@ -44,7 +45,6 @@ from boxer_company_adapter_slack.api.client import (
     CompanyApiPolicyError,
     CompanyAssistantApiClient,
 )
-
 
 _ALLOWED_NOTION_ROUTES = frozenset(
     {"company_notion_search", "company_notion_qa"}
@@ -314,7 +314,7 @@ class _CompanyApiRemoteService:
             # 구버전 응답의 조회 결과가 새 질문의 답인 것처럼 표시되지 않게 한다.
             marker = request.metadata.get("agent_route")
             if (
-                result.route in {AGENT_READ_ROUTE, BARCODE_RECORDING_INVESTIGATION_ROUTE}
+                result.route in AGENT_ROUTE_GROUPS
                 and marker != result.route
             ) or (
                 marker == AGENT_READ_ROUTE
@@ -1539,8 +1539,8 @@ __all__ = [
     "wrap_company_barcode_freeform_service",
     "wrap_company_barcode_log_service",
     "wrap_company_barcode_residual_service",
-    "wrap_company_barcode_timeline_service",
     "wrap_company_barcode_service",
+    "wrap_company_barcode_timeline_service",
     "wrap_company_device_db_detail_service",
     "wrap_company_device_filter_service",
     "wrap_company_device_service",
