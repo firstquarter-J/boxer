@@ -28,7 +28,11 @@ def _question_time(request: CompanyAssistantRequest) -> datetime | None:
             or memory.get("threadTs") != request.conversation_id
             or memory.get("triggerKind") != "app_mention"):
         return None
-    value = memory.get("currentMessageTs")
+    return slack_local_datetime(memory.get("currentMessageTs"))
+
+
+def slack_local_datetime(value: object) -> datetime | None:
+    """스레드 발화의 Slack 시각을 배포 지역의 날짜 계산 기준으로 바꾼다."""
     match = _SLACK_TS.fullmatch(value) if isinstance(value, str) else None
     if match is None:
         return None

@@ -19,6 +19,7 @@ from boxer_company.assistant.routing.read import (
 )
 
 from dataclasses import replace
+from datetime import date
 import logging
 import re
 from typing import Any, Callable, Mapping
@@ -39,6 +40,7 @@ from boxer_company.assistant.contracts import (
     CompanyAssistantRequest,
     CompanyAssistantResult,
 )
+from boxer_company.recordings.analysis_scope import InterpretedAnalysisScope
 from boxer_company.recordings.context import (
     RecordingsContextBarcodeMismatch,
     RequestScopedRecordingsContext,
@@ -113,15 +115,38 @@ class RecordingFailureAssistantRoute:
         self,
         request: CompanyAssistantRequest,
     ) -> CompanyAssistantResult | None:
+        return self._handle(request)
+
+    def answer_interpreted_analysis(
+        self,
+        request: CompanyAssistantRequest,
+        barcode: str,
+        target_date: date | None,
+    ) -> CompanyAssistantResult | None:
+        return self._handle(request, InterpretedAnalysisScope(barcode, target_date))
+
+    def _handle(
+        self,
+        request: CompanyAssistantRequest,
+        interpreted: InterpretedAnalysisScope | None = None,
+    ) -> CompanyAssistantResult | None:
         question = request.question
-        context_text = _context_text(request)
         try:
-            resolve_assistant_request_scope(request)
+            scope = resolve_assistant_request_scope(request)
         except AssistantRequestScopeMismatch as mismatch:
             return build_scope_mismatch_result(mismatch)
+        if interpreted is not None:
+            prepared = interpreted.prepare_request(
+                request, scope, route=self.name,
+                live_enrichment_enabled=self._live_enrichment_enabled,
+            )
+            if isinstance(prepared, CompanyAssistantResult):
+                return prepared
+            request = prepared
+        context_text = _context_text(request)
         barcode = _resolve_barcode(request)
         hospital_name, room_name = _resolve_hospital_room(request)
-        direct_match = _is_recording_failure_analysis_request(
+        direct_match = interpreted is not None or _is_recording_failure_analysis_request(
             question,
             barcode,
         )
@@ -160,7 +185,9 @@ class RecordingFailureAssistantRoute:
             )
 
         try:
-            log_date, has_requested_date = _resolve_log_date(request)
+            log_date, has_requested_date = (
+                interpreted.log_date() if interpreted is not None else _resolve_log_date(request)
+            )
         except ValueError as exc:
             return _result(
                 outcome="needs_input",

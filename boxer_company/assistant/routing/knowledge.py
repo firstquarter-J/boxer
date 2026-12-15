@@ -478,6 +478,14 @@ def _match_notion_playbook_route(
     # operation 우선순위와 API 실제 route가 모두 이 한 경계를 공유한다.
     question = str(request.question or "").strip()
     has_document_request = any(hint in question.lower() for hint in _EXPLICIT_PLAYBOOK_REQUEST_HINTS)
+    # 제품 이름만으로 장비 수량 질문을 문서 검색으로 보내지 않는다.
+    if (
+        not has_document_request
+        and request.metadata.get("natural_language_read_eligible") is True
+        and re.search(r"마미박스|mommybox", question, re.IGNORECASE)
+        and re.search(r"몇\s*대|대수|how many", question, re.IGNORECASE)
+    ):
+        return None
     if (
         not has_document_request
         and _has_device_diagnostic_network_hint(question)

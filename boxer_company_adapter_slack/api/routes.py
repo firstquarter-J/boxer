@@ -82,6 +82,12 @@ _ALLOWED_BARCODE_TIMELINE_ROUTES = BARCODE_TIMELINE_ROUTES
 _ALLOWED_PLAYBOOK_ROUTES = frozenset({"notion_playbook_qa"})
 _ALLOWED_NATURAL_LANGUAGE_READ_ROUTES = frozenset(
     {
+        # 일반 읽기에서 허용한 DB 필터 및 저장된 녹화 분석 결과만 추가한다.
+        "hospitals_filter",
+        "hospital_rooms_filter",
+        *_ALLOWED_DEVICE_FILTER_ROUTES,
+        *_ALLOWED_RECORDING_FAILURE_ROUTES,
+        *_ALLOWED_BARCODE_LOG_ROUTES,
         "barcode last recordedAt",
         "barcode recordedAt-on-date",
         "barcode_video_count",
