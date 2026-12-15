@@ -7,6 +7,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Request
 from pydantic import Field
 
+from boxer_company.assistant import transport_contracts as transport
 from boxer_company.memory.commands import parse_memory_command
 from boxer_company.memory.contracts import MemoryError
 from boxer_company_api.transport.auth import CallerRegistry
@@ -32,10 +33,12 @@ class MemoryRetrievalInput(MemoryInput):
     actorId: Identifier
     channel: Literal["slack"] = "slack"
     conversationId: Identifier
-    question: str = Field(max_length=40000)
+    question: str = Field(max_length=transport.MAX_QUESTION_CHARS)
     locale: str = "ko"
     requestId: Identifier
-    contextEntries: list[ContextEntryInput] = Field(default_factory=list, max_length=100)
+    contextEntries: list[ContextEntryInput] = Field(
+        default_factory=list, max_length=transport.MAX_OPERATION_CONTEXT_ENTRIES
+    )
     memoryContext: MemoryContextInput
 
     def to_request(self):
