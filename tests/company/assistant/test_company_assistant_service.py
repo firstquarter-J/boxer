@@ -750,7 +750,7 @@ class BarcodeQueryAssistantRouteTests(unittest.TestCase):
         self.assertEqual(result.fallback_reason, "barcode_scope_mismatch")
         self.assertEqual(load_calls, [])
 
-    def test_multiple_question_barcodes_keep_legacy_first_barcode_query(self) -> None:
+    def test_multiple_question_barcodes_require_one_target_before_counting(self) -> None:
         route, load_calls, _ = self._route()
         with patch(
             "boxer_company.recordings.barcode_query_route."
@@ -762,10 +762,9 @@ class BarcodeQueryAssistantRouteTests(unittest.TestCase):
             )
 
         self.assertEqual(result.route, "barcode_video_count")
-        self.assertEqual(result.outcome, "answered")
-        self.assertEqual(load_calls, ["12345678910"])
-        query.assert_called_once()
-        self.assertEqual(query.call_args.args[0], "12345678910")
+        self.assertEqual(result.outcome, "needs_input")
+        self.assertEqual(load_calls, [])
+        query.assert_not_called()
 
     def test_video_count_converts_slack_link_to_commonmark(self) -> None:
         route, _, _ = self._route()

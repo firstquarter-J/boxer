@@ -3,6 +3,7 @@ from __future__ import annotations
 # 구조화 실행은 provider-free 정본이 확정한 파싱 결과만 소비한다.
 from boxer_company.assistant.routing.read import (
     AssistantRequestScopeMismatch,
+    _StructuredQueryMatch,
     _build_structured_query_match,
     _is_weekly_recordings_report_request,
 )
@@ -11,6 +12,7 @@ import logging
 from typing import Callable
 
 import pymysql
+from boxer_company.config.settings import BARCODE_PATTERN
 from boxer_company.assistant.contracts import (
     build_message_result,
     CompanyAssistantRequest,
@@ -25,6 +27,7 @@ from boxer_company.integrations.box_db import (
     _query_hospitals_by_filters,
     _query_hospital_rooms_by_filters,
     _query_recordings_by_filters,
+    _query_recordings_count_by_barcode,
     _query_ultrasound_captures_by_filters,
 )
 class StructuredAssistantRoute:
@@ -60,7 +63,14 @@ class StructuredAssistantRoute:
             return build_scope_mismatch_result(mismatch)
         if matched is None:
             return None
+        return self.answer_matched(request, matched)
 
+    def answer_matched(
+        self,
+        request: CompanyAssistantRequest,
+        matched: _StructuredQueryMatch,
+    ) -> CompanyAssistantResult | None:
+        """규칙과 자연어에서 서버가 확정한 조건을 같은 DB 조회와 응답으로 연결한다."""
         if (
             matched.route == "devices_filter"
             and not self._device_filter_enabled
@@ -126,9 +136,8 @@ class StructuredAssistantRoute:
                     active_flag=matched.active_flag,
                     install_flag=matched.install_flag,
                     count_only=matched.count_only,
-                    include_live_enrichment=(
-                        self._device_live_enrichment_enabled
-                    ),
+                    # 수량/존재는 로컬 런타임에서도 장비 접속 없이 DB 집계만 실행한다.
+                    include_live_enrichment=self._device_live_enrichment_enabled and not matched.count_only,
                 ),
                 format_error_prefix="장비 조회 요청 형식 오류",
                 dependency_error="장비 조회 중 오류가 발생했어. DB 연결 정보와 네트워크 상태를 확인해줘",
@@ -161,19 +170,7 @@ class StructuredAssistantRoute:
         if matched.route == "recordings_filter":
             return self._run_query(
                 route="recordings_filter",
-                query=lambda: _raise_or_call(
-                    matched.date_error,
-                    lambda: _query_recordings_by_filters(
-                        barcode=matched.barcode,
-                        target_date=matched.target_date,
-                        target_year=matched.target_year,
-                        hospital_name=matched.hospital_name,
-                        room_name=matched.room_name,
-                        hospital_seq=matched.hospital_seq,
-                        hospital_room_seq=matched.hospital_room_seq,
-                        count_only=matched.count_only,
-                    ),
-                ),
+                query=lambda: _query_recordings(request.question, matched),
                 format_error_prefix="영상 조회 요청 형식 오류",
                 dependency_error="영상 조회 중 오류가 발생했어. DB 연결 정보와 네트워크 상태를 확인해줘",
                 retry_error="영상 조회 중 오류가 발생했어. 잠시 후 다시 시도해줘",
@@ -231,6 +228,38 @@ class StructuredAssistantRoute:
                 body=retry_error,
                 fallback_reason="query_error",
             )
+
+
+def _query_recordings(question: str, matched: _StructuredQueryMatch) -> str:
+    # 슬랙은 날짜가 있는 영상 개수를 이 경로에서 먼저 처리한다. 첫 날짜만
+    # 남는 일반 필터 대신 바코드 조회와 같은 기간 검증 및 집계를 적용한다.
+    if matched.date_error:
+        raise matched.date_error
+    if matched.barcode and matched.count_only:
+        if len(set(BARCODE_PATTERN.findall(question))) > 1:
+            raise ValueError("확인할 11자리 바코드 하나를 알려줘")
+        if matched.device_name or matched.device_seq is not None:
+            raise ValueError("바코드별 개수는 장비 조건 없이 물어봐줘")
+        has_location = (
+            matched.hospital_name or matched.room_name
+            or matched.hospital_seq is not None or matched.hospital_room_seq is not None
+        )
+        if matched.target_date and not has_location:
+            return _query_recordings_count_by_barcode(
+                matched.barcode, target_date=matched.target_date, end_date=matched.end_date,
+            )
+        if matched.end_date:
+            raise ValueError("병원이나 병실까지 지정할 때는 날짜를 하루로 알려줘")
+    return _query_recordings_by_filters(
+        barcode=matched.barcode,
+        target_date=matched.target_date,
+        target_year=matched.target_year,
+        hospital_name=matched.hospital_name,
+        room_name=matched.room_name,
+        hospital_seq=matched.hospital_seq,
+        hospital_room_seq=matched.hospital_room_seq,
+        count_only=matched.count_only,
+    )
 
 
 def _raise_or_call(
