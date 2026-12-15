@@ -137,14 +137,8 @@ def _search_documents(
 
 def tokenize_knowledge_text(text: str) -> list[str]:
     """Markdown/Notion과 adapter 저장소가 함께 쓰는 결정적 검색 토큰을 만든다."""
-    seen: set[str] = set()
-    tokens: list[str] = []
-    for token in _TOKEN_PATTERN.findall(normalize_knowledge_text(text)):
-        if token in seen:
-            continue
-        seen.add(token)
-        tokens.append(token)
-    return tokens
+    # 검색어를 재구성할 때 처음 등장한 순서를 유지한다.
+    return list(dict.fromkeys(_TOKEN_PATTERN.findall(normalize_knowledge_text(text))))
 
 
 def score_knowledge_document(
@@ -158,19 +152,17 @@ def score_knowledge_document(
     if not query_tokens:
         return 0.0
 
-    normalized_query = normalize_knowledge_text(query)
-    normalized_title = normalize_knowledge_text(document.title)
     normalized_haystack = normalize_knowledge_text(f"{document.title}\n{document.content}")
-    haystack_tokens = set(tokenize_knowledge_text(normalized_haystack))
-    matched_tokens = query_tokens & haystack_tokens
-    matched_substrings = {token for token in query_tokens if token in normalized_haystack}
-    if not matched_tokens and not matched_substrings:
+    # 부분 문자열 일치에 단어 전체 일치도 포함된다. 일치한 문서만 밀도 계산에 쓴다.
+    matched = {token for token in query_tokens if token in normalized_haystack}
+    if not matched:
         return 0.0
 
-    # 단순한 결정적 점수는 원격 source와 SQLite 후보가 같은 순서를 재현하게 한다.
-    matched = matched_tokens | matched_substrings
-    coverage_score = len(matched) / max(1, len(query_tokens))
-    density_score = len(matched) / max(1.0, math.sqrt(len(haystack_tokens)))
+    normalized_query = normalize_knowledge_text(query)
+    normalized_title = normalize_knowledge_text(document.title)
+    unique_tokens = tokenize_knowledge_text(normalized_haystack)
+    coverage_score = len(matched) / len(query_tokens)
+    density_score = len(matched) / max(1.0, math.sqrt(len(unique_tokens)))
     phrase_bonus = 0.25 if normalized_query and normalized_query in normalized_haystack else 0.0
     title_bonus = 0.15 if any(token in normalized_title for token in query_tokens) else 0.0
     return round(coverage_score + density_score + phrase_bonus + title_bonus, 4)

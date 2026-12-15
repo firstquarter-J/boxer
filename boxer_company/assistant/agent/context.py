@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import re
 from collections import OrderedDict
+from collections.abc import Iterator
 from dataclasses import dataclass
 from hashlib import sha256
+from itertools import chain
 from threading import Lock
 from time import monotonic
 
 from boxer_company.assistant.contracts import CompanyAssistantRequest
 from boxer_company.assistant.natural_language_read import (
-    _MAX_CONTEXT_MESSAGES,
     _MAX_QUESTION_CHARS,
     _barcodes,
     _clean_message,
     _mask_barcodes,
+    same_actor_messages,
 )
 from boxer_company.assistant.prompt_security import (
     looks_like_prompt_exfiltration_question,
@@ -41,25 +43,9 @@ class PriorMessage:
     timestamp: str | None
 
 
-def prior_messages(request: CompanyAssistantRequest) -> list[PriorMessage]:
-    """최근순으로 읽는다. 봇 응답, 다른 작성자, 기억 DB 내용은 대상 근거로 쓰지 않는다."""
-    if (
-        not request.actor_id
-        or request.channel != "slack"
-        or not request.conversation_id
-    ):
-        return []
-    messages = []
-    for entry in reversed(request.context_entries[-_MAX_CONTEXT_MESSAGES:]):
-        if (
-            entry.get("kind", "message") != "message"
-            or entry.get("source") != "slack"
-            or entry.get("author_id") != request.actor_id
-        ):
-            continue
-        stamp = entry.get("created_at")
-        if stamp and stamp == request.metadata.get("message_id"):
-            continue
+def prior_messages(request: CompanyAssistantRequest) -> Iterator[PriorMessage]:
+    """주제를 이어 갈 수 없는 발화에서 멈추고 필요한 만큼만 읽는다."""
+    for entry in same_actor_messages(request):
         text = _clean_message(entry["text"])
         if (
             not text
@@ -67,8 +53,7 @@ def prior_messages(request: CompanyAssistantRequest) -> list[PriorMessage]:
             or looks_like_prompt_exfiltration_question(text)
         ):
             break
-        messages.append(PriorMessage(text, stamp))
-    return messages
+        yield PriorMessage(text, entry.get("created_at"))
 
 
 class InvestigationHistory:
@@ -99,9 +84,9 @@ class InvestigationHistory:
         return sha256("\0".join(parts).encode()).digest()
 
     def previous(
-        self, request: CompanyAssistantRequest, message: PriorMessage
+        self, request: CompanyAssistantRequest, question: str
     ) -> tuple[str, ...]:
-        key = self._key(request, message.question)
+        key = self._key(request, question)
         if not key:
             return ()
         with self._lock:
@@ -149,9 +134,8 @@ def _incident_date_text(text: str) -> str:
 def scan_target(request: CompanyAssistantRequest) -> ScanTarget | str:
     """명시한 값이 우선이다. 서로 다른 사건의 식별자나 날짜를 합치지 않는다."""
     barcode = device = day = None
-    for i, message in enumerate(
-        [PriorMessage(_clean_message(request.question), None), *prior_messages(request)]
-    ):
+    current = PriorMessage(_clean_message(request.question), None)
+    for i, message in enumerate(chain((current,), prior_messages(request))):
         text = message.question
         numbers = _barcodes(text)
         devices = {m.upper() for m in _DEVICE_NAME_TOKEN_PATTERN.findall(text)}

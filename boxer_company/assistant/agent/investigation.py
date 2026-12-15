@@ -7,6 +7,10 @@ from typing import Any
 
 from boxer_company.assistant.agent.context import scan_target
 from boxer_company.assistant.agent.loop import ReadAgent, ReadTrace
+from boxer_company.assistant.agent.planner import (
+    INCIDENT_TOOLS,
+    REQUIRED_INCIDENT_TOOLS,
+)
 from boxer_company.assistant.contracts import (
     CompanyAssistantRequest,
     CompanyAssistantResult,
@@ -76,7 +80,7 @@ class BarcodeInvestigationRoute:
         def conclude(trace: ReadTrace) -> CompanyAssistantResult:
             # 서버 등록과 장비 스캔을 대조하기 전에는 조사를 끝내지 않는다.
             # 누락된 증거만 보완하고 이미 시도한 조회, 실패한 조회를 반복하지 않는다.
-            for required in ("scan_validation", "restriction_history", "sync_history"):
+            for required in REQUIRED_INCIDENT_TOOLS:
                 if required not in trace.results:
                     trace.invoke(required, lookup)
                 if case.needs_input:
@@ -88,12 +92,7 @@ class BarcodeInvestigationRoute:
                         fallback_reason="scan_target_required",
                     )
             evidence = []
-            for name in (
-                "scan_validation",
-                "restriction_history",
-                "sync_history",
-                "barcode_policy",
-            ):
+            for name in INCIDENT_TOOLS:
                 if name in trace.results:
                     text = trace.results[name].messages[0].body
                     if name == "barcode_policy":

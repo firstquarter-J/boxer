@@ -152,7 +152,6 @@ class ReadAgent:
         route = BARCODE_RECORDING_INVESTIGATION_ROUTE if incident else AGENT_READ_ROUTE
         if not request.actor_id or not request.question.strip():
             return None
-        previous = prior_messages(request)
         question = model_text(request.question)
         if is_prompt_exfiltration_attempt(request.question):
             return build_message_result(
@@ -172,8 +171,8 @@ class ReadAgent:
             return execute("clarify")
 
         context = {"current_message": question}
-        if previous:
-            tools = self.history.previous(request, previous[0])
+        if previous := next(prior_messages(request), None):
+            tools = self.history.previous(request, previous.question)
             # 무관한 과거 대화나 다른 도메인의 작업을 모델에 주입하지 않는다.
             if tools and set(tools).issubset(
                 INCIDENT_TOOLS if incident else READ_TOOLS
@@ -181,10 +180,10 @@ class ReadAgent:
                 context["previous_tools"] = tools
             # 사건의 장비, 날짜와 번호는 scan_target이 직접 대조한다.
             if not incident and _can_share_previous(
-                request, question, previous[0].question, "previous_tools" in context
+                request, question, previous.question, "previous_tools" in context
             ):
                 context["previous_same_actor_message"] = model_text(
-                    previous[0].question
+                    previous.question
                 )[:_MAX_CONTEXT_MESSAGE_CHARS]
         trace = ReadTrace()
         try:
@@ -276,7 +275,7 @@ class ReadAgent:
 
     @staticmethod
     def _compose(trace: ReadTrace) -> CompanyAssistantResult:
-        completed = [r for r in trace.results.values() if r.outcome == "answered"]
+        completed = any(r.outcome == "answered" for r in trace.results.values())
         bodies = list(
             dict.fromkeys(m.body for r in trace.results.values() for m in r.messages)
         )
