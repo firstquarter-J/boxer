@@ -10,6 +10,14 @@ from enum import Enum
 import re
 from typing import Any, Mapping, Protocol
 
+AGENT_READ_ROUTE = "agent_read"
+BARCODE_RECORDING_INVESTIGATION_ROUTE = "barcode_recording_investigation"
+# 기존 routeGroup은 유지하되, 구버전 API가 이 표식을 모르면 요청 전체를 거부한다.
+AGENT_ROUTE_GROUPS = {
+    AGENT_READ_ROUTE: "natural_language_read",
+    BARCODE_RECORDING_INVESTIGATION_ROUTE: "operations",
+}
+
 DEVICE_LOG_UPLOAD_ROUTE = "device_log_upload"
 DEVICE_FILE_LOOKUP_ROUTE = "device_file_lookup"
 DEVICE_FILE_DOWNLOAD_ROUTE = "device_file_download"
@@ -222,6 +230,7 @@ def company_operation_route_names() -> frozenset[str]:
             "recording_streaming_restore",
             "barcode_pink_classification_reason",
             "barcode_validation_status",
+            BARCODE_RECORDING_INVESTIGATION_ROUTE,
             "admin_s3_ultrasound",
             "admin_s3_device_log",
             "admin_request_log",
@@ -357,6 +366,9 @@ def _has_hospital_room(question: str) -> bool:
 
 
 __all__ = [
+    "AGENT_READ_ROUTE",
+    "AGENT_ROUTE_GROUPS",
+    "BARCODE_RECORDING_INVESTIGATION_ROUTE",
     "DEVICE_DIAGNOSTIC_FOLLOWUP_PROBE_ACTION",
     "DEVICE_HEALTH_ALERT_ACK_REQUEST_ID_PREFIX",
     "DEVICE_HEALTH_ALERT_MARK_DONE_ACTION",

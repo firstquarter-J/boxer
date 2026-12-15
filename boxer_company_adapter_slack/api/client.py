@@ -31,6 +31,7 @@ from boxer_company.assistant.file_contracts import (
     MAX_FILE_RESPONSE_BYTES,
     deserialize_report_files,
 )
+from boxer_company.assistant.transport_contracts import AGENT_ROUTE_GROUPS
 from boxer_company_adapter_slack.api.session import CompanyApiSessions
 
 
@@ -862,6 +863,8 @@ class CompanyAssistantApiClient:
                 "company_api_audit_context_missing",
                 request_id=request.request_id,
             )
+        # 전달 영수증은 원래 조사 요청을 다시 실행하지 않는 별도 typed action이다.
+        metadata.pop("agent_route", None)
         metadata["operation_action"] = {
             "name": "request_log_delivery",
             "phase": "receipt",
@@ -1190,6 +1193,18 @@ def _serialize_request(
     if route_group is not None:
         # routeGroup은 권한이 아니라 실행 범위를 더 좁히는 transport hint다.
         payload["routeGroup"] = route_group
+    agent_route = request.metadata.get("agent_route")
+    if agent_route is not None:
+        if (
+            not isinstance(agent_route, str)
+            or agent_route not in AGENT_ROUTE_GROUPS
+            or AGENT_ROUTE_GROUPS[agent_route] != route_group
+            or request.metadata.get("operation_action") is not None
+        ):
+            raise CompanyApiContractError(
+                "company_api_agent_route_invalid", request_id=request.request_id,
+            )
+        payload["agentRoute"] = agent_route
     if request.memory_context is not None and route_group in {"freeform", "fun", "operations"}:
         # 기억 metadata는 generic scope나 질문에 섞지 않고 전용 계약으로 보낸다.
         payload["memoryContext"] = _serialize_memory_context(request)

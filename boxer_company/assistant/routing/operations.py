@@ -18,7 +18,9 @@ from boxer_company.assistant.routing.automation import (
 )
 from boxer_company.assistant.routing.common import (
     CompanyOperationRequestContract,
+    _extract_barcode,
     _is_explicit_barcode_log_analysis_request,
+    _is_recording_failure_analysis_request,
 )
 from boxer_company.assistant.routing.devices import (
     DEVICE_DIAGNOSTIC_FOLLOWUP_PROBE_ACTION,
@@ -85,9 +87,11 @@ from boxer_company.assistant.routing.private import (
     _is_barcode_validation_status_request,
     _should_analyze_app_user_baby_selection,
     _should_lookup_barcode,
+    is_barcode_recording_investigation,
     match_private_operations_route,
 )
 from boxer_company.assistant.transport_contracts import (
+    BARCODE_RECORDING_INVESTIGATION_ROUTE,
     DEVICE_HEALTH_ALERT_MARK_DONE_ACTION,
     DEVICE_HEALTH_ALERT_MARK_DONE_ROUTE,
     DEVICE_HEALTH_ALERT_SMS_ACTION,
@@ -254,7 +258,7 @@ def match_company_operation_route(
         # 바코드 없는 다운로드 안내는 기존 device handler의 첫 guard였다.
         return file_route
 
-    device_route = match_device_operation_route(scoped)
+    device_route = device_action_route
     if device_route in _LEGACY_EARLY_DEVICE_OPERATION_ROUTES:
         # 음성 변경과 진단 시작은 기존 device handler에서 LED/file보다 앞이다.
         return device_route
@@ -264,6 +268,14 @@ def match_company_operation_route(
         return None
     if file_route is not None:
         return file_route
+    # 저장된 스캔 판정을 묻는 사건을 현재 제한 상태나 실시간 장비 진단이
+    # 선점하지 않게 한다. 명시적인 작업, PII 조회, typed action은 승격하지 않는다.
+    if (
+        private_route in {None, BARCODE_PINK_CLASSIFICATION_ROUTE, BARCODE_VALIDATION_STATUS_ROUTE}
+        and device_route in {None, "device_diagnostic_followup", "device_diagnostic_analysis"}
+        and is_barcode_recording_investigation(scoped)
+    ):
+        return BARCODE_RECORDING_INVESTIGATION_ROUTE
     if device_route in {
         "device_diagnostic_followup",
         "device_diagnostic_analysis",
@@ -272,9 +284,12 @@ def match_company_operation_route(
         # 앞이었다. 이 요청은 API barcode stage가 먼저 소유한다.
         if private_route is not None:
             return private_route
-        if _is_explicit_barcode_log_analysis_request(scoped.question):
-            # 현재 질문이 직접 지정한 바코드 로그 조회는 DB/S3 read stage가
-            # 소유한다. 앞에서 확정한 mutation·live probe에는 적용하지 않는다.
+        if _is_explicit_barcode_log_analysis_request(scoped.question) or (
+            any(term in scoped.question for term in ("녹화", "영상", "촬영", "업로드"))
+            and _is_recording_failure_analysis_request(scoped.question, _extract_barcode(scoped.question))
+        ):
+            # 현재 질문의 바코드 로그/녹화 실패는 DB/S3 조회가 맡는다. 단순
+            # '원인 분석'이나 이전 대화의 번호만으로 실시간 진단을 낮추지 않는다.
             return None
         if (
             device_route == "device_diagnostic_analysis"
@@ -299,7 +314,7 @@ CompanyOperationLegacyStage = Literal[
 def company_operation_legacy_stage(
     request: CompanyOperationRequestContract,
 ) -> CompanyOperationLegacyStage | None:
-    """기존 Slack handler 순서에서 operation이 실행되던 위치를 반환한다."""
+    """공통 판정이 선택한 작업을 슬랙 멘션의 어느 단계에서 실행할지 정한다."""
 
     scoped = as_operations_request(request)
     matched = match_company_operation_route(scoped)
@@ -310,6 +325,10 @@ def company_operation_legacy_stage(
             SECURITY_REVIEW_ROUTE,
             DAILY_AUTO_UPDATE_ROUTE,
             RECORDING_MEDIA_DIAGNOSIS_ROUTE,
+            # 병실명의 '초음파'가 일반 녹화 조회로도 분류되므로 확정된 바코드 판정을 먼저 보낸다.
+            BARCODE_VALIDATION_STATUS_ROUTE,
+            BARCODE_PINK_CLASSIFICATION_ROUTE,
+            BARCODE_RECORDING_INVESTIGATION_ROUTE,
             "thread_playbook_learning",
         }
         | set(_LEGACY_PRE_DEVICE_PRIVATE_ROUTES)
@@ -321,7 +340,6 @@ def company_operation_legacy_stage(
             DEVICE_HEALTH_ALERT_UI_RECEIPT_ROUTE,
         }
     ):
-        # 학습·보안·admin은 기존 Notion matcher보다 앞이었다.
         return "pre_notion"
     if matched in {
         "device_diagnostic_followup",
@@ -336,7 +354,7 @@ def company_operation_legacy_stage(
     ):
         # 장비와 일자 파일 작업은 Notion 다음, 분석 route들보다 앞이었다.
         return "device"
-    # app-user·streaming restore·barcode 판정은 기존 barcode handler 위치다.
+    # 앱 사용자 조회와 영상 복원은 기존 바코드 처리 위치를 유지한다.
     return "barcode"
 
 
@@ -348,6 +366,7 @@ __all__ = [
     "APP_USER_BABY_ANALYSIS_ROUTE",
     "APP_USER_PROFILE_ROUTE",
     "BARCODE_PINK_CLASSIFICATION_ROUTE",
+    "BARCODE_RECORDING_INVESTIGATION_ROUTE",
     "BARCODE_VALIDATION_STATUS_ROUTE",
     "CompanyOperationLegacyStage",
     "CompanyOperationRequestContract",

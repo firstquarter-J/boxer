@@ -23,11 +23,20 @@ from boxer_adapter_slack.events.request_log import (
     _set_request_log_status,
 )
 from boxer_company.assistant.contracts import CompanyAssistantRequest
+from boxer_company.assistant.routing.read import (
+    is_usage_help_question,
+    match_device_detail_route,
+    match_weekly_recordings_summary_route,
+    needs_scoped_recording_analysis,
+)
 from boxer_company.assistant.transport_contracts import (
+    AGENT_READ_ROUTE,
+    BARCODE_RECORDING_INVESTIGATION_ROUTE,
     DEVICE_DIAGNOSTIC_FOLLOWUP_PROBE_ACTION,
     DEVICE_FILE_DOWNLOAD_ROUTE,
     DEVICE_FILE_LOOKUP_ROUTE,
     DEVICE_FILE_RECOVERY_ROUTE,
+    _looks_like_company_notion_search,
     build_trusted_mda_recovery_scope_metadata,
     resolve_device_file_operation_scope,
 )
@@ -265,6 +274,39 @@ def build_mention_handler(
         )
         # 명시 operation의 필요한 스레드 문맥은 유지하고 일반 대화 기록 조회만 분리한다.
         stored_conversation_question = operation_route is None and is_stored_conversation_question(question, current_ts)
+        human_read = (
+            natural_language_read_enabled
+            and bool(question and user_id)
+            and not payload.get("is_bot")
+            and not stored_conversation_question
+        )
+        agent_first = human_read and "agent" in remote_read_services
+        # 스레드 후속 질문은 API가 실제로 받는 문맥으로 다시 분류한다.
+        # 문맥만 보고 명령을 실행하지 않고 읽기 전용 조사에만 진입한다.
+        if (
+            agent_first
+            and operation_route in {None, "device_diagnostic_analysis"}
+            and not operation_probe_request.context_entries
+            and (thread_entries := get_context_entries())
+        ):
+            scoped_request = replace(operation_probe_request, context_entries=thread_entries)
+            scoped_route = routing.match_operation(scoped_request)
+            if scoped_route == BARCODE_RECORDING_INVESTIGATION_ROUTE:
+                operation_probe_request = scoped_request
+                operation_route = scoped_route
+            elif scoped_route is not None and operation_route is None:
+                agent_first = False
+        if (
+            agent_first
+            and operation_route == "device_diagnostic_analysis"
+            and match_device_detail_route(operation_probe_request) is not None
+        ):
+            # 상세와 진단은 서로 다른 실시간 권한을 쓴다. 둘 다 일치하면
+            # 아직 요청을 실행하지 않고 명시적인 선택을 받는다.
+            _set_request_log_skip_persist(payload, True)
+            _set_request_log_status(payload, "needs_input")
+            reply("장비 정보 조회와 실시간 원인 진단 중 어느 쪽이 필요해? 장비명과 함께 `장비 정보` 또는 `진단 시작`을 입력해줘.")
+            return
         operation_stage = (
             routing.operation_stage(operation_probe_request)
             if operation_route is not None
@@ -374,6 +416,8 @@ def build_mention_handler(
             metadata: dict[str, Any] = {
                 "audit_context": get_operation_audit_context()
             }
+            if operation_route == BARCODE_RECORDING_INVESTIGATION_ROUTE:
+                metadata["agent_route"] = operation_route
             execution_context = get_context_entries()
             if operation_route == "thread_playbook_learning":
                 execution_context = tuple(
@@ -564,13 +608,7 @@ def build_mention_handler(
         # read wrapper는 matcher만 Slack에서 판정하고 근거 조회는 API에
         # 맡긴다. operation gate를 stage 사이에 그대로 둔다.
         # 기존 대화 조회와 작업 명령은 자연어 읽기 단계에 전달하지 않는다.
-        natural_language_read_eligible = (
-            natural_language_read_enabled
-            and bool(question and user_id)
-            and not payload.get("is_bot")
-            and operation_route is None
-            and not stored_conversation_question
-        )
+        natural_language_read_eligible = human_read and operation_route is None
         request = build_company_assistant_request(
             payload,
             context_entries=get_context_entries(),
@@ -584,7 +622,12 @@ def build_mention_handler(
             request = replace(request, memory_context=conversation_memory.context_for(payload))
 
         def handle_read_stage(stage: str) -> bool:
-            result = remote_read_services[stage].answer(request)
+            # 미일치로 기존 단계를 계속하더라도 새 표식은 agent 요청에만 보낸다.
+            stage_request = (
+                replace(request, metadata={**request.metadata, "agent_route": AGENT_READ_ROUTE})
+                if stage == "agent" else request
+            )
+            result = remote_read_services[stage].answer(stage_request)
             if result is None:
                 return False
             _set_request_log_route(
@@ -619,6 +662,19 @@ def build_mention_handler(
                     conversation_memory.record_delivery(capture, receipts)
             return True
 
+        # 장비 상세는 SSH 권한이 별도로 필요하다. 명시적 문서 검색, 도움말과
+        # 보고서 요청도 원래 계약으로 보내고 일반 질문만 도구 선택에 맡긴다.
+        if (
+            agent_first
+            and natural_language_read_eligible
+            and not is_usage_help_question(question)
+            and not _looks_like_company_notion_search(question)
+            and match_weekly_recordings_summary_route(request) is None
+            and match_device_detail_route(request) is None
+            and not needs_scoped_recording_analysis(request)
+            and handle_read_stage("agent")
+        ):
+            return
         if handle_read_stage("notion"):
             return
         if handle_operation("device"):

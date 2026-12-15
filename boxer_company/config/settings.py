@@ -25,6 +25,14 @@ def _strict_bool_env(name: str, default: str = "false") -> bool:
     raise ValueError(f"{name} must be a boolean")
 
 
+# API와 슬랙의 순수 분류기가 같은 경계를 쓴다. 기존 읽기 해석이 꺼져 있으면
+# 새 분기만 따로 켜서 작업 경로나 도구 선택을 우회할 수 없다.
+AGENT_ENABLED = (
+    _strict_bool_env("BOXER_COMPANY_AGENT_ENABLED")
+    and os.getenv("BOXER_COMPANY_NATURAL_LANGUAGE_READ_ENABLED", "false").strip().lower()
+    in _TRUE_ENV_VALUES
+)
+
 # 기본 사용 권한 관리자는 이름이나 배포 env만 신뢰하지 않고 고정 Slack ID와도 교차 검증한다.
 BOXER_ACCESS_ADMIN_USER_ID = "U0629HDSJHG"
 HYUN_USER_ID = os.getenv("HYUN_USER_ID", "").strip()

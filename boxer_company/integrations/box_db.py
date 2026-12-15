@@ -799,6 +799,7 @@ def _load_recordings_timeline_summary_by_barcode(
     *,
     utc_start: datetime | None = None,
     utc_end: datetime | None = None,
+    device_name: str | None = None,
 ) -> dict[str, Any]:
     if not s.DB_HOST or not s.DB_USERNAME or not s.DB_PASSWORD or not s.DB_DATABASE:
         raise RuntimeError("DB 접속 정보(DB_*)가 비어 있어")
@@ -808,6 +809,12 @@ def _load_recordings_timeline_summary_by_barcode(
     barcode_clause, barcode_params = _build_recordings_barcode_match(barcode)
     where_clauses = [barcode_clause]
     params: list[Any] = list(barcode_params)
+    device_join = ""
+    if device_name is not None:
+        # 실제 녹화 장비가 일치할 때만 그 장비의 로그를 열 수 있도록 조회 단계에서 제한한다.
+        device_join = "JOIN devices d ON d.seq = r.deviceSeq "
+        where_clauses.append("d.deviceName = %s")
+        params.append(device_name)
     if utc_start is not None and utc_end is not None:
         where_clauses.extend(
             [
@@ -826,6 +833,7 @@ def _load_recordings_timeline_summary_by_barcode(
                 "MIN(r.recordedAt) AS firstRecordedAt, "
                 "MAX(r.recordedAt) AS lastRecordedAt "
                 "FROM recordings r "
+                f"{device_join}"
                 f"WHERE {' AND '.join(where_clauses)}",
                 tuple(params),
             )
