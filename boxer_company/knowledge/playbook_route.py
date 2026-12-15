@@ -368,10 +368,13 @@ class NotionPlaybookQAAssistantRoute:
     def answer_playbook_question(
         self,
         request: CompanyAssistantRequest,
+        *,
+        search_topic: str | None = None,
     ) -> CompanyAssistantResult:
         # 서버가 문서 조회 의도를 확정한 요청도 조회 전 보호와 근거 처리 과정을 다시 거친다.
         return self._answer_playbook_question(
-            request, _request_context_text(request), confirmed_without_matcher=True
+            request, _request_context_text(request), confirmed_without_matcher=True,
+            search_topic=search_topic,
         )
 
     def _answer_playbook_question(
@@ -380,6 +383,7 @@ class NotionPlaybookQAAssistantRoute:
         context_text: str,
         *,
         confirmed_without_matcher: bool,
+        search_topic: str | None = None,
     ) -> CompanyAssistantResult:
         if self._deps.is_exfiltration_attempt(request.question, context_text) or (
             confirmed_without_matcher
@@ -397,7 +401,12 @@ class NotionPlaybookQAAssistantRoute:
             "source": "notion",
             "request": {"question": request.question},
         }
-        query = self._deps.build_query(request.question, context_text)
+        # 짧은 후속 답변이 가리키는 주제는 검색에만 쓰고, 원래 질문과 인용 근거는 보존한다.
+        query = (
+            f"{search_topic}\n{request.question}"
+            if search_topic
+            else self._deps.build_query(request.question, context_text)
+        )
         if query and query != request.question:
             evidence["request"]["contextualQuestion"] = query
 

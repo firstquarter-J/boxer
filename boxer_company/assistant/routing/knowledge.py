@@ -17,6 +17,7 @@ from boxer_company.assistant.routing.devices import (
     _extract_device_name_for_diagnostic_freeform,
     _has_device_diagnostic_network_hint,
 )
+from boxer_company.assistant.routing.files import is_recording_recovery_guide
 from boxer_company.team.aliases import matches_team_member_alias
 
 _NOTION_QUESTION_TOKENS = (
@@ -418,7 +419,7 @@ def looks_like_notion_playbook_question(question: str) -> bool:
     text = (question or "").strip()
     if not text or _looks_like_thread_answer_instruction(text):
         return False
-    return looks_like_barcode_policy_question(text) or any(
+    return is_recording_recovery_guide(text) or looks_like_barcode_policy_question(text) or any(
         token in text for token in _NOTION_QUESTION_TOKENS
     )
 
@@ -477,6 +478,14 @@ def _match_notion_playbook_route(
     # operation 우선순위와 API 실제 route가 모두 이 한 경계를 공유한다.
     question = str(request.question or "").strip()
     has_document_request = any(hint in question.lower() for hint in _EXPLICIT_PLAYBOOK_REQUEST_HINTS)
+    # 제품 이름만으로 장비 수량 질문을 문서 검색으로 보내지 않는다.
+    if (
+        not has_document_request
+        and request.metadata.get("natural_language_read_eligible") is True
+        and re.search(r"마미박스|mommybox", question, re.IGNORECASE)
+        and re.search(r"몇\s*대|대수|how many", question, re.IGNORECASE)
+    ):
+        return None
     if (
         not has_document_request
         and _has_device_diagnostic_network_hint(question)

@@ -13,6 +13,7 @@ from boxer_company.assistant.routing.read import (
     resolve_assistant_request_scope,
 )
 
+from datetime import date
 import logging
 from typing import Any, Callable
 
@@ -36,6 +37,7 @@ from boxer_company.assistant.contracts import (
     CompanyAssistantRequest,
     CompanyAssistantResult,
 )
+from boxer_company.recordings.analysis_scope import InterpretedAnalysisScope
 from boxer_company.recordings.context import (
     RecordingsContextBarcodeMismatch,
     RequestScopedRecordingsContext,
@@ -132,6 +134,14 @@ class BarcodeLogAssistantRoute:
     ) -> CompanyAssistantResult | None:
         return self._handle(request)
 
+    def answer_interpreted_analysis(
+        self,
+        request: CompanyAssistantRequest,
+        barcode: str,
+        target_date: date | None,
+    ) -> CompanyAssistantResult | None:
+        return self._handle(request, interpreted=InterpretedAnalysisScope(barcode, target_date))
+
     def handle_with_progress(
         self,
         request: CompanyAssistantRequest,
@@ -146,6 +156,7 @@ class BarcodeLogAssistantRoute:
         self,
         request: CompanyAssistantRequest,
         *,
+        interpreted: InterpretedAnalysisScope | None = None,
         on_partial_result: Callable[
             [CompanyAssistantResult],
             None,
@@ -157,6 +168,14 @@ class BarcodeLogAssistantRoute:
             scope = resolve_assistant_request_scope(request)
         except AssistantRequestScopeMismatch as mismatch:
             return build_scope_mismatch_result(mismatch)
+        if interpreted is not None:
+            prepared = interpreted.prepare_request(
+                request, scope, route=self.name,
+                live_enrichment_enabled=self._live_enrichment_enabled,
+            )
+            if isinstance(prepared, CompanyAssistantResult):
+                return prepared
+            request = prepared
         barcode = scope.barcode or _resolve_barcode_log_barcode(request)
         hospital_name = scope.hospital_name
         room_name = scope.room_name
@@ -184,7 +203,8 @@ class BarcodeLogAssistantRoute:
             and has_context_log_request
         )
         if not (
-            _is_barcode_log_analysis_request(question, barcode)
+            interpreted is not None
+            or _is_barcode_log_analysis_request(question, barcode)
             or is_scope_followup
         ):
             return None
@@ -216,7 +236,11 @@ class BarcodeLogAssistantRoute:
             )
 
         try:
-            log_date, has_requested_date = _extract_log_date_with_presence(question)
+            log_date, has_requested_date = (
+                interpreted.log_date()
+                if interpreted is not None
+                else _extract_log_date_with_presence(question)
+            )
             if self._explicit_date_required and not has_requested_date:
                 return _result(
                     outcome="needs_input",

@@ -34,6 +34,7 @@ from boxer_company.devices.routes.led import (
 )
 from boxer_company.knowledge.playbook_route import NotionPlaybookQAAssistantRoute
 from boxer_company.assistant.natural_language_read import (
+    PLAYBOOK_TOPICS,
     NaturalLanguageReadDecision,
     NaturalLanguageReadError,
     NaturalLanguageReadInterpreter,
@@ -56,6 +57,7 @@ from boxer_company.assistant.scope_guard import (
 from boxer_company.assistant.structured_route import (
     StructuredAssistantRoute,
 )
+from boxer_company.assistant.structured_read import STRUCTURED_READ_INTENTS, answer_structured_read
 from boxer_company.knowledge.playbooks import _select_notion_references
 from boxer_company.assistant.prompt_security import (
     build_prompt_security_refusal,
@@ -67,6 +69,7 @@ from boxer_company.assistant.routing.read import (
     _extract_hospital_room_scope,
     _extract_log_date_with_presence,
     _has_recording_failure_analysis_hints,
+    has_structured_location_filter,
     resolve_assistant_request_scope,
 )
 from boxer_company.integrations.box_db import _load_recordings_context_by_barcode
@@ -616,7 +619,7 @@ class CompanyAssistantTurn:
                 "provider_error": "질문 분류 모델 호출에 문제가 생겼어. 잠시 후 같은 질문으로 다시 시도해줘",
                 "invalid_output": (
                     "분류 모델이 정해진 형식으로 응답하지 않아 조회를 시작하지 못했어. "
-                    "조회하려는 항목이 영상 개수, 녹화 날짜, 운영 문서 중 어느 쪽인지 알려줘"
+                    "조회할 대상과 확인하려는 내용을 다시 알려줘"
                 ),
             }[exc.reason]
             return _natural_language_read_message(
@@ -625,7 +628,7 @@ class CompanyAssistantTurn:
         if decision is None:
             return None
 
-        result = self._answer_interpreted_read(decision)
+        result = self._answer_interpreted_read(decision, original_request)
         if result is None:
             result = _natural_language_read_message(
                 "지금은 녹화 날짜를 확인할 수 없어",
@@ -637,6 +640,7 @@ class CompanyAssistantTurn:
     def _answer_interpreted_read(
         self,
         decision: NaturalLanguageReadDecision,
+        original_request: CompanyAssistantRequest,
     ) -> CompanyAssistantResult | None:
         """검증한 조회 인자로 고정된 읽기 실행 함수만 호출한다."""
         if decision.intent == "clarify":
@@ -645,7 +649,7 @@ class CompanyAssistantTurn:
                 reason="ambiguous_request",
                 outcome="needs_input",
             )
-        if decision.intent == "playbook":
+        if decision.intent in PLAYBOOK_TOPICS:
             playbook = next(
                 (
                     route for route in self._route_groups["knowledge"]
@@ -658,7 +662,14 @@ class CompanyAssistantTurn:
                     "지금은 운영 문서 조회를 사용할 수 없어",
                     reason="playbook_unavailable",
                 )
-            return playbook.answer_playbook_question(self.request)
+            return playbook.answer_playbook_question(
+                self.request, search_topic=PLAYBOOK_TOPICS[decision.intent]
+            )
+        if decision.intent in STRUCTURED_READ_INTENTS:
+            # 이전 영상 질문에서 복원한 바코드를 새 병원이나 장비 질문에 섞지 않는다.
+            structured = self._route_groups["structured"][-1]
+            assert isinstance(structured, StructuredAssistantRoute)
+            return answer_structured_read(original_request, decision.intent, structured)
 
         # 해석 단계가 가리킨 번호는 원본과 기존 스코프 파서가 확정한 요청 캐시와
         # 일치해야 한다. 동의 표현이 조회 대상을 변경하는 통로가 되지 않게 한다.
@@ -670,19 +681,32 @@ class CompanyAssistantTurn:
                 outcome="needs_input",
             )
         requested_scope = resolve_assistant_request_scope(self.request)
-        if requested_scope.hospital_name or requested_scope.room_name or requested_scope.device_name:
+        if (
+            requested_scope.hospital_name or requested_scope.room_name or requested_scope.device_name
+            or has_structured_location_filter(self.request.question)
+        ):
             # 영상 조회 함수가 적용하지 않는 대상 조건을 조용히 버리지 않는다.
             return _natural_language_read_message(
                 "이 조회는 바코드 기준이야. 병원, 병실이나 장비 조건을 빼고 다시 물어봐줘",
                 reason="unsupported_recordings_scope",
                 outcome="needs_input",
             )
+        if decision.intent == "recording_failure_analysis":
+            failure = self._route_groups["failure"][0]
+            assert isinstance(failure, RecordingFailureAssistantRoute)
+            return failure.answer_interpreted_analysis(self.request, barcode, decision.target_date)
+        if decision.intent == "barcode_log_analysis":
+            log = self._route_groups["log"][0]
+            assert isinstance(log, BarcodeLogAssistantRoute)
+            return log.answer_interpreted_analysis(self.request, barcode, decision.target_date)
         barcode_route = self._route_groups["barcode"][0]
         assert isinstance(barcode_route, BarcodeQueryAssistantRoute)
-        if decision.intent == "video_count" and decision.target_date is None:
-            return barcode_route.answer_video_count(self.request, barcode)
-        if decision.intent == "last_recorded_at" and decision.target_date is None:
-            return barcode_route.answer_last_recorded_at(self.request, barcode)
+        if decision.intent == "video_count":
+            return barcode_route.answer_video_count(
+                self.request, barcode, decision.target_date, decision.end_date
+            )
+        if decision.intent == "last_recorded_at":
+            return barcode_route.answer_last_recorded_at(self.request, barcode, decision.target_date)
         if decision.intent == "recorded_on_date":
             if decision.target_date is not None:
                 return barcode_route.answer_recorded_on_date(
@@ -693,10 +717,9 @@ class CompanyAssistantTurn:
                 reason="date_confirmation_required",
                 outcome="needs_input",
             )
-        # 기존 전체 개수/마지막 녹화일 함수는 기간 조건을 받지 않는다.
         return _natural_language_read_message(
-            "전체 영상 개수나 마지막 녹화일을 보려면 날짜 없이 물어봐줘. 특정 날짜는 그날 녹화됐는지 확인할 수 있어",
-            reason="unsupported_date_scope",
+            "어떤 기록을 확인할지 조금 더 알려줘",
+            reason="ambiguous_request",
             outcome="needs_input",
         )
 
