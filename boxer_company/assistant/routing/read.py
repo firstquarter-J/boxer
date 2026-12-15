@@ -15,6 +15,7 @@ from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
 from boxer_company.config import settings as cs
+from boxer_company.recordings.query_dates import recording_count_dates
 from boxer_company.recordings.reports.options import has_recordings_report_options
 from boxer_company.recordings.reports.trend_query import (
     has_recordings_trend_intent,
@@ -33,6 +34,7 @@ from boxer_company.assistant.routing.common import (
     _NUMERIC_MD_PATTERN,
     _NUMERIC_YMD_PATTERN,
     _YEAR_ONLY_PATTERN,
+    _current_local_date,
     _extract_barcode,
     _extract_device_name_scope,
     _extract_hospital_room_scope,
@@ -372,6 +374,16 @@ def _extract_leading_hospital_scope(question: str) -> str | None:
     return candidate
 
 
+def _has_recordings_filter_hint(text: str) -> bool:
+    lowered = text.lower()
+    if "로그" in text or re.search(r"\blog\b", lowered):
+        return False
+    return (
+        any(token in text or token in lowered for token in cs.VIDEO_HINT_TOKENS)
+        or any(token in text for token in ("초음파", "촬영", "녹화"))
+    )
+
+
 def _is_recordings_filter_query_request(
     question: str,
     *,
@@ -382,16 +394,7 @@ def _is_recordings_filter_query_request(
     hospital_seq: int | None,
     hospital_room_seq: int | None,
 ) -> bool:
-    text = (question or "").strip()
-    lowered = text.lower()
-    if "로그" in text or re.search(r"\blog\b", lowered):
-        return False
-    has_video_hint = (
-        any(token in text for token in cs.VIDEO_HINT_TOKENS)
-        or any(token in lowered for token in cs.VIDEO_HINT_TOKENS)
-        or any(token in text for token in ("초음파", "촬영", "녹화"))
-    )
-    if not has_video_hint:
+    if not _has_recordings_filter_hint(question):
         return False
     return any(
         (
@@ -596,6 +599,9 @@ def _is_barcode_video_count_request(
     text = (question or "").strip()
     lowered = text.lower()
     if "로그" in text or re.search(r"\blog\b", lowered):
+        return False
+    # '마지막 영상 몇 시야?'의 '몇'을 수량으로 오인하면 시각 조회가 가려진다.
+    if re.search(r"몇\s*(?:시|월|일|년)", text) and not re.search(r"몇\s*(?:개|건|편)|[개갯]수", text):
         return False
     has_video_hint = any(
         token in text for token in cs.VIDEO_HINT_TOKENS
@@ -1148,6 +1154,25 @@ def match_weekly_recordings_summary_route(
     return None
 
 
+# DB 조건 추출과 바코드 전용 분석의 범위 검사에서 같은 장소 표현을 확인한다.
+_HOSPITAL_TERM = re.compile(
+    r"병원|의원|클리닉|센터|산부인과|hospitals?|clinics?", re.IGNORECASE
+)
+_ROOM_TERM = re.compile(
+    r"병실|진료실|초음파실|분만실|수술실|원장실|rooms?|방이|방은|\d+\s*호(?!출)", re.IGNORECASE
+)
+
+
+def has_structured_location_filter(question: str) -> bool:
+    """바코드 전용 조회에서 병원, 병실, 특정 장비 조건을 빠뜨리지 않게 한다."""
+    return bool(
+        _HOSPITAL_TERM.search(question)
+        or _ROOM_TERM.search(question)
+        or _DEVICE_SEQ_PATTERN.search(question)
+        or _extract_device_name_scope(question)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _StructuredQueryMatch:
     """DB 호출 전에 확정한 구조화 조회 종류와 파싱 결과다."""
@@ -1167,6 +1192,7 @@ class _StructuredQueryMatch:
     install_flag: int | None
     count_only: bool
     date_error: ValueError | None
+    end_date: str | None = None
 
 
 def _is_generic_count_or_existence_request(question: str) -> bool:
@@ -1180,6 +1206,22 @@ def _is_generic_count_or_existence_request(question: str) -> bool:
         )
         or "count" in lowered
     )
+
+
+def _barcode_count_location_text(question: str, date_text: str | None) -> str:
+    """병원명 축약 문법에서 날짜나 '찍힌 영상'의 수식어가 병원명으로 잡히지 않게 한다."""
+    text = question.replace("`", "")
+    if date_text:
+        text = text.replace(date_text, " ", 1)
+    text = re.sub(
+        r"(?:바코드\s*)?(?<!\d)\d{11}(?!\d)(?:으로|로|은|는|에)?",
+        " ", text,
+    )
+    text = re.sub(
+        r"(?<!\S)(?:그럼|지금\s*까지|현재\s*까지|총|은|는|에|도|"
+        r"찍힌|찍은|올라온|업로드된|녹화된|촬영된|저장된)(?=\s)", " ", text,
+    )
+    return re.sub(r"(병원|의원|클리닉|센터|산부인과)(?:에서|에|의)(?=\s)", r"\1", text)
 
 
 def _build_structured_query_match(
@@ -1207,29 +1249,40 @@ def _build_structured_query_match(
     if is_weekly_report_request(question, barcode=barcode):
         return None
 
-    try:
-        parsed_date, has_requested_date = _extract_log_date_with_presence(
-            question
-        )
-        target_date = parsed_date if has_requested_date else None
-    except ValueError as exc:
-        target_date = None
-        date_error: ValueError | None = exc
-    else:
-        date_error = None
-
     target_year = _extract_year_filter(question)
-    if target_year is not None and target_date is None:
-        date_error = None
-    hospital_name, room_name = _extract_hospital_room_scope(question)
+    count_only = _is_generic_count_or_existence_request(question)
+    end_date = None
+    date_error = None
+    hospital_text = question
+    if (
+        barcode and count_only and target_year is None
+        and _has_recordings_filter_hint(question)
+        and not any(token in question.lower() for token in _CAPTURE_HINT_TOKENS)
+    ):
+        # 단일 날짜 파서가 범위를 첫날로 좁히거나 '어제'를 병원명으로 읽지 않게 한다.
+        dates = recording_count_dates(question, _current_local_date())
+        target_date = dates.target_date.isoformat() if dates.target_date else None
+        end_date = dates.end_date.isoformat() if dates.end_date else None
+        if dates.ambiguous:
+            date_error = ValueError("조회할 날짜 하루 또는 시작일과 종료일을 알려줘")
+        hospital_text = _barcode_count_location_text(question, dates.text)
+    else:
+        try:
+            parsed_date, has_requested_date = _extract_log_date_with_presence(question)
+            target_date = parsed_date if has_requested_date else None
+        except ValueError as exc:
+            target_date = None
+            if target_year is None:
+                date_error = exc
+
+    hospital_name, room_name = _extract_hospital_room_scope(hospital_text)
     if not hospital_name:
-        hospital_name = _extract_leading_hospital_scope(question)
+        hospital_name = _extract_leading_hospital_scope(hospital_text)
     hospital_seq, hospital_room_seq = _extract_capture_seq_filters(question)
     device_name = _extract_device_name_scope(question)
     device_seq = _extract_device_seq_filter(question)
     device_status = _extract_device_status_filter(question)
     active_flag, install_flag = _extract_device_flag_filters(question)
-    count_only = _is_generic_count_or_existence_request(question)
 
     route: str | None = None
     if _is_hospitals_filter_query_request(
@@ -1301,6 +1354,7 @@ def _build_structured_query_match(
         install_flag=install_flag,
         count_only=count_only,
         date_error=date_error,
+        end_date=end_date,
     )
 
 
@@ -2201,6 +2255,7 @@ __all__ = [
     "_looks_like_company_notion_search",
     "_normalize_spaces",
     "_resolve_weekly_recordings_report_question_target_date",
+    "has_structured_location_filter",
     "is_safe_baby_magic_source_uri",
     "is_usage_help_question",
     "looks_like_notion_playbook_followup",
