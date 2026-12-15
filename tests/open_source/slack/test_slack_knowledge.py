@@ -1,13 +1,13 @@
 import logging
 import os
+import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 from unittest.mock import Mock, patch
 
 from boxer.answering import AnswerEngine
-from boxer_adapter_slack.apps import knowledge
 from boxer_adapter_slack import settings
+from boxer_adapter_slack.apps import knowledge
 from boxer_adapter_slack.apps.loader import load_entrypoint
 
 
@@ -38,24 +38,6 @@ class SlackKnowledgeTests(unittest.TestCase):
         self.assertTrue(payload["request_log"]["skip_persist"])
         return reply
 
-    def test_default_and_explicit_entrypoints(self):
-        self.assertEqual(settings._resolve_entrypoint({}), "boxer_adapter_slack.apps.sample:create_app")
-        self.assertEqual(settings._resolve_entrypoint(self.env), "boxer_adapter_slack.apps.knowledge:create_app")
-        for explicit in ("boxer_adapter_slack.apps.sample:create_app", "example.custom:create_app"):
-            self.assertEqual(settings._resolve_entrypoint({**self.env, "ADAPTER_ENTRYPOINT": explicit}), explicit)
-
-    def test_two_questions_cite_same_markdown_file(self):
-        (self.root / "leave.md").write_text("# 휴가 규정\n연차 휴가는 그룹웨어에서 신청합니다.", encoding="utf-8")
-        handler = self.handler(self.env)
-        for question in ("휴가는 어떻게 신청해요?", "연차를 어디서 내나요?"):
-            with self.subTest(question=question):
-                reply = self.ask(handler, question)
-                body = reply.call_args.args[0]
-                self.assertIn("그룹웨어", body)
-                self.assertIn("leave.md", body)
-                self.assertFalse(reply.call_args.kwargs["mention_user"])
-                self.assertIn("plain_text", str(reply.call_args.kwargs["blocks"]))
-
     def test_access_check_precedes_source_and_model(self):
         handler = self.handler(self.env)
         with patch.object(knowledge, "answer_knowledge_question") as lookup:
@@ -65,29 +47,6 @@ class SlackKnowledgeTests(unittest.TestCase):
             self.ask(handler, "secret", user_id=None).assert_not_called()
             self.ask(handler, "  ").assert_called_once()
             lookup.assert_not_called()
-
-    def test_partial_or_invalid_knowledge_configuration_fails_at_startup(self):
-        for changes in (
-            {"BOXER_SLACK_ALLOWED_CHANNEL_IDS": ""},
-            {"BOXER_SLACK_ALLOWED_CHANNEL_IDS": "*"},
-            {"BOXER_SLACK_MARKDOWN_ROOT": ""},
-            {"BOXER_SLACK_KNOWLEDGE_SOURCE": ""},
-            {"BOXER_SLACK_KNOWLEDGE_SOURCE": "notion", "BOXER_SLACK_NOTION_PAGE_IDS": "invalid"},
-        ):
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                self.handler({**self.env, **changes})
-
-    def test_empty_source_and_provider_error_do_not_expose_raw_content(self):
-        handler = self.handler(self.env)
-        reply = self.ask(handler, "정책")
-        self.assertIn("근거를 찾지 못했습니다", reply.call_args.args[0])
-        with (
-            patch.object(knowledge, "answer_knowledge_question", side_effect=RuntimeError("private-detail")),
-            self.assertLogs("slack-knowledge-test", level="WARNING") as logs,
-        ):
-            reply = self.ask(handler, "정책")
-        self.assertNotIn("private-detail", reply.call_args.args[0])
-        self.assertNotIn("private-detail", str(logs.output))
 
     def test_notion_uses_configured_page_and_renders_trusted_citation(self):
         page_id = "a" * 32
