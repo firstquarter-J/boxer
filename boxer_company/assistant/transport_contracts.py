@@ -1,15 +1,53 @@
-"""Slack gateway가 실행 provider 없이 읽는 회사 transport 계약이다."""
+"""회사 API와 슬랙이 실행 서비스 없이 공유하는 요청과 응답의 형식, 한도와 검증 규칙."""
 
 from __future__ import annotations
 
-from boxer_company.assistant.routing.request_failure import REQUEST_FAILURE_DIAGNOSIS_ROUTE
-from boxer_company.config.deployment import get_local_zone
-
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from enum import Enum
-import re
-from typing import Any, Mapping, Protocol
+from typing import Any, Literal, Mapping, Protocol
+from urllib.parse import parse_qsl, urlsplit
+
+from boxer_company.assistant.routing.request_failure import (
+    REQUEST_FAILURE_DIAGNOSIS_ROUTE,
+)
+from boxer_company.config.deployment import get_local_zone
+
+# Slack이 보낼 수 있는 요청과 API가 받을 수 있는 요청의 한도는 같다.
+# 검증과 권한 판정은 각 경계에서 독립적으로 실행한다.
+AssistantRouteGroup = Literal[
+    "notion",
+    "device",
+    "device_detail",
+    "failure",
+    "log",
+    "structured",
+    "barcode",
+    "knowledge",
+    "natural_language_read",
+    "freeform",
+    "health",
+    "fun",
+    "operations",
+]
+MAX_CONTEXT_ENTRIES = 12
+MAX_CONTEXT_CHARS = 5_000
+MAX_OPERATION_CONTEXT_ENTRIES = 100
+MAX_OPERATION_CONTEXT_CHARS = 12_000
+MAX_QUESTION_CHARS = 40_000
+MAX_RESPONSE_BYTES = 1_048_576
+MAX_RESPONSE_MESSAGES = 8
+MAX_RESPONSE_SOURCES = 20
+MAX_PRIVATE_LINK_URI_CHARS = 16_384
+MAX_MESSAGE_CHARS = 30_000
+
+# API는 Pydantic 필드에 같은 제약을 적용하고, 슬랙은 전송 전에 정규식으로 검사한다.
+IDENTIFIER_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,255}$"
+LOCALE_PATTERN = r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$"
+SLACK_CHANNEL_ID_PATTERN = r"^[CDG][A-Z0-9]{1,20}$"
+SLACK_MESSAGE_TS_PATTERN = r"^\d{1,20}(?:\.\d{1,9})?$"
+SAFE_ERROR_TYPE_PATTERN = r"^[A-Za-z][A-Za-z0-9_.]{0,159}$"
 
 AGENT_READ_ROUTE = "agent_read"
 BARCODE_RECORDING_INVESTIGATION_ROUTE = "barcode_recording_investigation"
@@ -59,6 +97,161 @@ _HPA_CHANGE_PR_URL_PATTERN = re.compile(
     r"https://github\.com/mmtalk-app/"
     r"(?:mmb-x|mmb-hospital-admin-server|mmb-hospital-admin-client)/pull/[0-9]+/?"
 )
+
+
+_SENSITIVE_SOURCE_PARAMETER_EXACT_NAMES = frozenset(
+    {"auth", "key", "sig"}
+)
+_SENSITIVE_SOURCE_PARAMETER_MARKERS = (
+    "accesskey",
+    "apikey",
+    "authorization",
+    "credential",
+    "secret",
+    "signature",
+    "token",
+)
+
+
+def context_limits(route_group: AssistantRouteGroup | None) -> tuple[int, int]:
+    # 스레드 학습이 포함된 operations는 더 긴 문맥을 허용한다.
+    if route_group == "operations":
+        return MAX_OPERATION_CONTEXT_ENTRIES, MAX_OPERATION_CONTEXT_CHARS
+    return MAX_CONTEXT_ENTRIES, MAX_CONTEXT_CHARS
+
+
+def is_valid_log_date(value: str) -> bool:
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
+
+
+def is_valid_context_timestamp(value: str) -> bool:
+    # ISO 시각 외에 슬랙의 메시지 타임스탬프도 문맥 생성 시각으로 허용한다.
+    if len(value) > 64:
+        return False
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return bool(re.fullmatch(SLACK_MESSAGE_TS_PATTERN, value))
+    return True
+
+
+def validate_slack_audit_permalink(
+    value: str,
+    *,
+    channel_id: str,
+    message_ts: str,
+    thread_ts: str,
+) -> str:
+    """감사 기록의 링크가 지정한 슬랙 채널, 메시지, 스레드와 일치하는지 확인한다."""
+
+    normalized = value.strip()
+    if not normalized or len(normalized) > 2_048:
+        raise ValueError("Slack permalink is invalid")
+    try:
+        parsed = urlsplit(normalized)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Slack permalink is invalid") from exc
+    hostname = str(parsed.hostname or "").casefold()
+    matched_path = re.fullmatch(
+        rf"/archives/({re.escape(channel_id)})/p(\d+)/?",
+        parsed.path,
+    )
+    if (
+        parsed.scheme != "https"
+        or not hostname.endswith(".slack.com")
+        or parsed.username is not None
+        or parsed.password is not None
+        or port not in {None, 443}
+        or matched_path is None
+        or matched_path.group(2) != message_ts.replace(".", "")
+        or parsed.fragment
+    ):
+        raise ValueError("Slack permalink is invalid")
+
+    query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    query_keys = [key for key, _item in query_pairs]
+    if (
+        len(query_keys) != len(set(query_keys))
+        or any(key not in {"thread_ts", "cid"} for key in query_keys)
+    ):
+        raise ValueError("Slack permalink query is invalid")
+    query = dict(query_pairs)
+    if query.get("cid", channel_id) != channel_id:
+        raise ValueError("Slack permalink channel is invalid")
+    if query.get("thread_ts", thread_ts) != thread_ts:
+        raise ValueError("Slack permalink thread is invalid")
+    return normalized
+
+
+def is_safe_private_link_uri(value: object) -> bool:
+    # 요청자에게만 보내는 다운로드 링크는 서명 쿼리를 보존한다.
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > MAX_PRIVATE_LINK_URI_CHARS
+        or any(
+            character.isspace() or ord(character) < 32
+            for character in value
+        )
+        or any(character in value for character in "<>|")
+    ):
+        return False
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return False
+    return bool(
+        parsed.scheme.lower() == "https"
+        and parsed.hostname
+        and parsed.username is None
+        and parsed.password is None
+    )
+
+
+def is_safe_source_uri(value: object) -> bool:
+    # 대화에 표시할 출처에서 서명과 인증 정보가 포함된 주소를 제외한다.
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 2_048
+        or "\r" in value
+        or "\n" in value
+    ):
+        return False
+    parsed = urlsplit(value)
+    return bool(
+        parsed.scheme.lower() == "https"
+        and parsed.hostname
+        and parsed.username is None
+        and parsed.password is None
+        and not _contains_sensitive_source_parameter(parsed.query)
+        and not _contains_sensitive_source_parameter(parsed.fragment)
+    )
+
+
+def _contains_sensitive_source_parameter(raw_parameters: str) -> bool:
+    # 일반 앵커 뒤에 쿼리 형태의 인증 정보가 붙는 경우도 검사한다.
+    candidates = [raw_parameters]
+    if "?" in raw_parameters:
+        candidates.append(raw_parameters.split("?", 1)[1])
+
+    for candidate in candidates:
+        for key, _value in parse_qsl(candidate, keep_blank_values=True):
+            normalized_key = re.sub(r"[^a-z0-9]", "", key.strip().lower())
+            if (
+                normalized_key in _SENSITIVE_SOURCE_PARAMETER_EXACT_NAMES
+                or any(
+                    marker in normalized_key
+                    for marker in _SENSITIVE_SOURCE_PARAMETER_MARKERS
+                )
+            ):
+                return True
+    return False
 
 
 def is_hpa_change_pr_url(url: str) -> bool:
@@ -287,9 +480,7 @@ def _normalize_trusted_mda_recovery_scope(
     room_name = " ".join(
         str(raw_scope.get("roomName") or "").split()
     ).strip()
-    try:
-        datetime.strptime(log_date, "%Y-%m-%d")
-    except ValueError:
+    if not is_valid_log_date(log_date):
         return None
     if not _BARCODE_PATTERN.fullmatch(barcode):
         return None
@@ -383,6 +574,11 @@ __all__ = [
     "AGENT_ROUTE_GROUPS",
     "BARCODE_RECORDING_INVESTIGATION_ROUTE",
     "DEVICE_DIAGNOSTIC_FOLLOWUP_PROBE_ACTION",
+    "DEVICE_FILE_DOWNLOAD_BARCODE_REQUIRED_ROUTE",
+    "DEVICE_FILE_DOWNLOAD_DELIVERY_ACTION",
+    "DEVICE_FILE_DOWNLOAD_ROUTE",
+    "DEVICE_FILE_LOOKUP_ROUTE",
+    "DEVICE_FILE_RECOVERY_ROUTE",
     "DEVICE_HEALTH_ALERT_ACK_REQUEST_ID_PREFIX",
     "DEVICE_HEALTH_ALERT_MARK_DONE_ACTION",
     "DEVICE_HEALTH_ALERT_MARK_DONE_ROUTE",
@@ -393,24 +589,41 @@ __all__ = [
     "DEVICE_HEALTH_ALERT_UI_RECEIPT_ROUTE",
     "DEVICE_HEALTH_ALERT_VOICE_ACTION",
     "DEVICE_HEALTH_ALERT_VOICE_ROUTE",
-    "DEVICE_FILE_DOWNLOAD_BARCODE_REQUIRED_ROUTE",
-    "DEVICE_FILE_DOWNLOAD_DELIVERY_ACTION",
-    "DEVICE_FILE_DOWNLOAD_ROUTE",
-    "DEVICE_FILE_LOOKUP_ROUTE",
-    "DEVICE_FILE_RECOVERY_ROUTE",
     "DEVICE_LOG_UPLOAD_ROUTE",
     "DEVICE_OPERATION_DELIVERY_ACTION",
     "DEVICE_SCANNER_ABI_PATCH_ROUTE",
     "HPA_CHANGE_POLICY_ALLOWED_CHANNEL_IDS",
+    "IDENTIFIER_PATTERN",
+    "LOCALE_PATTERN",
+    "MAX_CONTEXT_CHARS",
+    "MAX_CONTEXT_ENTRIES",
+    "MAX_MESSAGE_CHARS",
+    "MAX_OPERATION_CONTEXT_CHARS",
+    "MAX_OPERATION_CONTEXT_ENTRIES",
+    "MAX_PRIVATE_LINK_URI_CHARS",
+    "MAX_QUESTION_CHARS",
+    "MAX_RESPONSE_BYTES",
+    "MAX_RESPONSE_MESSAGES",
+    "MAX_RESPONSE_SOURCES",
+    "SAFE_ERROR_TYPE_PATTERN",
+    "SLACK_CHANNEL_ID_PATTERN",
+    "SLACK_MESSAGE_TS_PATTERN",
+    "TRUSTED_MDA_RECOVERY_SCOPE_METADATA_KEY",
+    "AssistantRouteGroup",
     "HpaChangePollResult",
     "HpaChangePollState",
-    "TRUSTED_MDA_RECOVERY_SCOPE_METADATA_KEY",
     "_extract_company_notion_search_query",
     "_is_device_scanner_abi_patch_intent",
     "_looks_like_company_notion_search",
     "build_trusted_mda_recovery_scope_metadata",
     "company_operation_route_names",
+    "context_limits",
     "is_hpa_change_pr_url",
+    "is_safe_private_link_uri",
+    "is_safe_source_uri",
+    "is_valid_context_timestamp",
+    "is_valid_log_date",
     "needs_device_file_operation_context",
     "resolve_device_file_operation_scope",
+    "validate_slack_audit_permalink",
 ]

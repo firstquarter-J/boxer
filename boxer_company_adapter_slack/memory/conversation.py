@@ -218,7 +218,10 @@ class SlackConversationMemory:
         # 후보 확보는 딱 한 번만 하고 검증 실패는 기억 없는 기존 답변으로 닫는다.
         try:
             manage = parse_memory_command(request.question) is not None
-            entries = _serialize_context_entries(request.context_entries, max_entries=100 if manage else 12, max_chars=12_000 if manage else 5_000, max_entry_chars=12_000 if manage else 5_000)
+            # 기억 조회와 본 요청은 같은 문맥으로 검증한다. 관리 명령만 작업 한도를 쓴다.
+            entries = _serialize_context_entries(
+                request.context_entries, route_group="operations" if manage else "freeform"
+            )
             result = self.api.call(_PREFIX + "/retrievals", {
                 "tenantId": request.tenant_id, "actorId": request.actor_id,
                 "channel": "slack", "conversationId": request.conversation_id,
