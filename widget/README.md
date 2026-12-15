@@ -1,28 +1,19 @@
 # Boxer Widget
 
-Public browser widget SDK and service-hosted SPA package for Boxer.
+서비스에서 iframe SDK와 채팅 화면을 호스팅한다. 서버 연결과 관리자 화면 빌드 순서는 [Web Chat Alpha](../README.md#web-chat-alpha)를 참고한다.
 
-## Deployment Boundary
+## 설치와 빌드
 
-- 실제 서비스는 npm 패키지의 `dist/sdk`와 `dist/widget`을 설치·호스팅한다.
-- widget은 `boxerWebUrl`로 지정한 Boxer Web의 `/api/widget/*`, `/ws/widget`과 통신한다.
-- Boxer Web은 widget이나 SDK를 호스팅하지 않는다.
-- 같은 UI workspace에서 생성되는 `dist/admin`은 npm 패키지에 포함하지 않고 Boxer Web 배포물에만 넣는다.
-
-## Install And Build
+저장소 루트에서 실행한다.
 
 ```bash
-pnpm --prefix widget install
+pnpm --prefix widget install --frozen-lockfile
 pnpm --prefix widget build
 ```
 
-빌드 결과:
+npm 패키지에는 `dist/sdk`와 `dist/widget`만 포함한다. `dist/admin`은 Boxer Web이 `/admin/`에서 제공하는 관리자 화면으로 서버에 별도로 배포한다.
 
-- `dist/sdk`: 서비스 코드에서 불러오는 iframe SDK
-- `dist/widget`: 서비스가 정적 경로에 호스팅할 widget UI
-- `dist/admin`: Boxer Web이 `/admin`에서 제공할 관리자 UI
-
-widget 로컬 미리보기:
+로컬 미리보기는 별도 터미널에서 실행한다.
 
 ```bash
 pnpm --prefix widget dev
@@ -30,7 +21,7 @@ pnpm --prefix widget dev
 
 `http://127.0.0.1:4173/?boxerWebUrl=http://127.0.0.1:8000`으로 접속하면 로컬 Boxer Web과 연결된다.
 
-## Public SDK
+## 공개 SDK
 
 서비스는 `dist/widget`을 `/boxer-widget/` 같은 정적 경로로 복사한 뒤 SDK를 실행한다.
 
@@ -40,10 +31,6 @@ import { boot } from "boxer-widget";
 const controller = boot({
   widgetUrl: "/boxer-widget/",
   boxerWebUrl: "https://boxer-web.example.com",
-  autoOpen: true,
-  context: {
-    language: "en",
-  },
 });
 
 controller.identify({ id: "user-1", email: "user@example.com" });
@@ -51,20 +38,11 @@ controller.setContext({ language: "ko", tags: ["faq"], metadata: { locale: "ko-K
 controller.open();
 ```
 
-공개 메서드:
+`boot`가 반환하는 컨트롤러에서 `open`, `close`, `identify`, `setContext`, `destroy`를 사용할 수 있다.
 
-- `boot`
-- `open`
-- `close`
-- `identify`
-- `setContext`
-- `destroy`
+## 실행 환경
 
-## Runtime Contract
-
-- widget iframe과 정적 파일의 소유자는 widget을 설치한 서비스다.
-- Boxer Web URL은 widget 파일의 URL과 별도로 `boxerWebUrl`에 명시한다.
-- widget은 browser `localStorage`에 `sessionId`와 `language`를 저장한다.
-- 첫 진입 언어는 브라우저 locale을 기준으로 `EN/KO` 중 하나를 선택한다.
-- widget HTTP 요청은 관리자 cookie를 전송하지 않는다.
-- SDK와 iframe 사이의 `postMessage`는 실제 widget origin으로 제한한다.
+- `boxerWebUrl`에 지정한 서버의 `/api/widget/config`와 `/ws/widget`에 연결한다. 서버의 `BOXER_WEB_WIDGET_ALLOWED_ORIGINS`에는 위젯을 제공하는 출처를 설정한다.
+- 위젯은 브라우저의 `localStorage`에 세션 ID와 언어를 저장한다. 저장된 언어가 없으면 브라우저 설정을 기준으로 영어와 한국어 중 하나를 선택한다.
+- 위젯 설정을 가져오는 HTTP 요청에는 관리자 쿠키를 보내지 않는다.
+- SDK는 위젯의 출처를 확인해 iframe과 `postMessage`로 통신한다.
