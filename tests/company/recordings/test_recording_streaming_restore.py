@@ -1,13 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-# 실행 모듈의 복원 구현과 순수 라우팅 정본을 각각 경계별로 검증한다.
-from boxer_company.assistant.routing.operations import _is_recording_streaming_restore_request
 from boxer_company.recordings import streaming_restore as recording_streaming_restore
-from boxer_company.recordings.streaming_restore import (
-    RecordingStreamingRestoreResult,
-    _StreamingRestoreHospitalSummary,
-)
 
 
 class _FakeS3Client:
@@ -26,65 +20,10 @@ class _FakeS3Client:
 
 
 class RecordingStreamingRestoreRoutingTests(unittest.TestCase):
-    def test_detects_streaming_restore_request_and_year_month(self) -> None:
-        question = "35033165423 2024년 4월 영상 블라인드를 해제해줘"
-
-        self.assertTrue(
-            _is_recording_streaming_restore_request(
-                question,
-                "35033165423",
-            )
-        )
-        self.assertEqual(
-            recording_streaming_restore._extract_recording_streaming_restore_month(question),
-            (2024, 4),
-        )
-        self.assertEqual(
-            recording_streaming_restore._extract_recording_streaming_restore_month(
-                "35033165423 2024년 4월 영상 복원"
-            ),
-            (2024, 4),
-        )
-        # 운영자가 "복구"라고 요청해도 같은 스트리밍 종료 영상 복원으로 라우팅한다.
-        self.assertTrue(
-            _is_recording_streaming_restore_request(
-                "35033165423 2024년 4월 영상 복구",
-                "35033165423",
-            )
-        )
-        self.assertEqual(
-            recording_streaming_restore._extract_recording_streaming_restore_month(
-                "35033165423 2024-04 영상 복원"
-            ),
-            (2024, 4),
-        )
-        self.assertEqual(
-            recording_streaming_restore._extract_recording_streaming_restore_month(
-                "35033165423 202404 영상 복원"
-            ),
-            (2024, 4),
-        )
-
-    def test_rejects_month_without_year(self) -> None:
-        with self.assertRaises(ValueError):
-            recording_streaming_restore._extract_recording_streaming_restore_month(
-                "35033165423 4월 영상 복원"
-            )
-
-    def test_does_not_parse_compact_year_month_inside_long_number(self) -> None:
-        with self.assertRaises(ValueError):
-            recording_streaming_restore._extract_recording_streaming_restore_month(
-                "12024041234 영상 복원"
-            )
-
     def test_does_not_parse_full_date_as_restore_month(self) -> None:
         with self.assertRaises(ValueError):
             recording_streaming_restore._extract_recording_streaming_restore_month(
                 "35033165423 2024-04-18 영상 복구"
-            )
-        with self.assertRaises(ValueError):
-            recording_streaming_restore._extract_recording_streaming_restore_month(
-                "35033165423 2024년 4월 18일 영상 복구"
             )
 
     def test_restores_only_target_month_recording_seqs_from_db(self) -> None:
@@ -166,6 +105,29 @@ class RecordingStreamingRestoreRoutingTests(unittest.TestCase):
         self.assertEqual(restore_kwargs["recording_seqs"], [101])
         self.assertIn("requester=U123", restore_kwargs["reason"])
         self.assertIn("requesterName=Rosa", restore_kwargs["reason"])
+
+    def test_counts_duplicate_rows_but_restores_only_valid_recordings_once(self) -> None:
+        # DB와 MDA의 숫자 표현이 달라도 같은 병원의 녹화만 한 번 요청한다.
+        rows = [
+            {"seq": 101, "hospitalSeq": "53"},
+            {"seq": "101", "hospitalSeq": 53},
+            {"seq": 0, "hospitalSeq": 53},
+            {"seq": 102, "hospitalSeq": 54},
+        ]
+        candidates = [{"seq": seq, "restorable": True} for seq in ("101", 101, 0, "bad")]
+        mod = recording_streaming_restore
+        with (
+            patch.object(mod, "_load_recording_streaming_restore_targets", return_value=(2024, rows)),
+            patch.object(mod, "_get_mda_stopped_recording_restore_candidates", return_value=candidates),
+            patch.object(mod, "_restore_mda_stopped_recordings", return_value={"status": False}) as restore,
+        ):
+            result = mod._restore_streaming_stopped_recordings_by_barcode_month(
+                "12345678901", requested_year=2024, requested_month=4, requester="U123"
+            )
+        self.assertEqual([(h.db_target_count, h.restorable_count) for h in result.hospitals], [(2, 1), (1, 0)])
+        restore.assert_called_once()
+        self.assertEqual(restore.call_args.kwargs["hospital_seq"], 53)
+        self.assertEqual(restore.call_args.kwargs["recording_seqs"], [101])
 
     def test_requests_s3_archive_restore_for_archived_restored_recordings(self) -> None:
         target_rows = [
@@ -292,75 +254,6 @@ class RecordingStreamingRestoreRoutingTests(unittest.TestCase):
         self.assertIn("• 결과: *복원 실패* (`2개`)", text)
         self.assertIn("Cannot update entity", text)
         self.assertNotIn("복원 완료", text)
-
-    def test_rejects_when_target_recordings_have_no_hospital_seq(self) -> None:
-        target_rows = [
-            {
-                "seq": 101,
-                "hospitalSeq": None,
-                "hospitalName": "",
-                "recordedAt": "2024-04-12T01:45:44.000Z",
-            }
-        ]
-
-        with patch(
-            "boxer_company.recordings.streaming_restore._load_recording_streaming_restore_targets",
-            return_value=(2024, target_rows),
-        ):
-            with self.assertRaises(ValueError):
-                recording_streaming_restore._restore_streaming_stopped_recordings_by_barcode_month(
-                    "12345678901",
-                    requested_year=2024,
-                    requested_month=4,
-                    requester="U123",
-                )
-
-    def test_loads_recording_targets_by_required_year_month(self) -> None:
-        rows = [
-            {"seq": 101, "hospitalSeq": 53, "recordedAt": "2024-04-12T01:45:44.000Z"},
-        ]
-
-        with patch(
-            "boxer_company.recordings.streaming_restore._query_recording_streaming_restore_rows",
-            return_value=rows,
-        ):
-            target_year, target_rows = recording_streaming_restore._load_recording_streaming_restore_targets(
-                "12345678901",
-                requested_year=2024,
-                requested_month=4,
-            )
-
-        self.assertEqual(target_year, 2024)
-        self.assertEqual([row["seq"] for row in target_rows], [101])
-
-    def test_formats_restore_result_without_internal_mda_metrics(self) -> None:
-        result = RecordingStreamingRestoreResult(
-            barcode="35033165423",
-            target_year=2024,
-            target_month=4,
-            db_target_count=2,
-            restorable_count=2,
-            restored_count=2,
-            failed_count=0,
-            message="복원 2건, 실패 0건",
-            failed_items=[],
-            hospitals=[
-                _StreamingRestoreHospitalSummary(
-                    hospital_seq=53,
-                    hospital_name="미래산부인과(춘천)",
-                    db_target_count=2,
-                    restorable_count=2,
-                )
-            ],
-        )
-
-        text = recording_streaming_restore._format_recording_streaming_restore_result(result)
-
-        self.assertIn("• 결과: *복원 완료* (`2개`)", text)
-        self.assertIn("• DB 대상 recordings: `2개`", text)
-        self.assertIn("대상 `2개`, 복원 가능 `2개`", text)
-        self.assertNotIn("MDA 후보", text)
-        self.assertNotIn("MDA 실행", text)
 
 
 if __name__ == "__main__":

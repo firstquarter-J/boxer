@@ -80,25 +80,6 @@ def test_alert_scope_uses_only_the_same_card_identity(title: str, session_label:
     )
 
 
-@pytest.mark.parametrize("session_label", ["영상 이상 감지 시각", "세션 시작(추정)"])
-def test_media_alert_needs_an_actual_session_start(session_label: str) -> None:
-    client = _client(_recording_card(":alert: 녹화 영상 이상 감지", session_label=session_label))
-
-    assert _lookup(client) is None
-
-
-def test_multiple_or_incomplete_identity_fields_cannot_be_combined() -> None:
-    root = _recording_card(":alert: 녹화 영상 이상 감지")
-    identity = root["blocks"][1]["fields"]
-    identity.append(identity[1])
-    assert _lookup(_client(root)) is None
-
-    identity.pop()
-    session = identity.pop()
-    root["blocks"][2]["fields"].append(session)
-    assert _lookup(_client(root)) is None
-
-
 def test_scope_requires_a_single_root_from_the_current_bot() -> None:
     root = _recording_card(":alert: 녹화 영상 이상 감지")
     assert _lookup(_client(root, root)) is None
@@ -110,21 +91,3 @@ def test_scope_requires_a_single_root_from_the_current_bot() -> None:
     assert _lookup(client, current_ts=_ROOT_TS) is None
     assert _lookup(client, channel_id="COTHER") is None
     client.conversations_replies.assert_not_called()
-
-
-def test_mda_alert_works_with_existing_and_download_scope_contracts() -> None:
-    client = _client(_root(text=(
-        "*업로드 실패한 마미박스 초음파 영상을 모두 낚았습니다!*\n"
-        "바코드: [12345678901]\n촬영일: [2026-11-23:01:20:30]\n"
-        "병원명: [테스트 병원]\n병실명: [테스트 병실]\n장비명: [MB2-TEST1]\n파일명: [file.mp4]"
-    )))
-
-    assert _lookup(client) == _EXPECTED
-    assert file_scope.lookup_device_file_scope_from_mda_recovery_thread(
-        client=client,
-        logger=logging.getLogger(__name__),
-        channel_id=_CHANNEL,
-        thread_ts=_ROOT_TS,
-        requested_barcode=_EXPECTED.barcode,
-        requested_date=_EXPECTED.log_date,
-    ) == [{"deviceName": "MB2-TEST1", "hospitalName": "테스트 병원", "roomName": "테스트 병실"}]

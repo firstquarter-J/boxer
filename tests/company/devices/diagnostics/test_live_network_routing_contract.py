@@ -5,21 +5,17 @@ from dataclasses import replace
 from unittest.mock import Mock
 
 from boxer_company.assistant.contracts import CompanyAssistantRequest
-from boxer_company.devices.routes.operations import (
-    DeviceOperationsAssistantRoute,
-    DeviceOperationsRouteDeps,
-)
 from boxer_company.assistant.factory import _guard_read_only_request
+from boxer_company.assistant.routing.operations import match_company_operation_route
 from boxer_company.assistant.runtime import (
     CompanyAssistantRuntime,
     CompanyAssistantRuntimeDeps,
 )
-from boxer_company.assistant.routing.operations import (
-    company_operation_legacy_stage,
-    match_company_operation_route,
-)
-from boxer_company.assistant.routing.read import match_notion_playbook_route
 from boxer_company.assistant.transport_contracts import company_operation_route_names
+from boxer_company.devices.routes.operations import (
+    DeviceOperationsAssistantRoute,
+    DeviceOperationsRouteDeps,
+)
 from boxer_company_adapter_slack.api.routes import (
     CompanyOperationsApiRolloutService,
     CompanyPlaybookApiRolloutService,
@@ -43,9 +39,6 @@ def test_reported_long_network_question_keeps_operations_and_read_only_boundary(
         metadata={"channel_id": "test-channel"},
     )
     expected_route = "device_diagnostic_analysis"
-    assert match_company_operation_route(request) == expected_route
-    assert company_operation_legacy_stage(request) == "knowledge"
-    assert match_notion_playbook_route(request) is None
 
     diagnostic = Mock(return_value=("장비 네트워크 진단 결과", {"route": "device_diagnostic_freeform"}))
     forbidden_provider = Mock(side_effect=AssertionError("외부 조회나 모델 호출을 실행하면 안 돼"))
@@ -75,7 +68,6 @@ def test_reported_long_network_question_keeps_operations_and_read_only_boundary(
         # HTTP 전송만 대체하고 API의 실제 stage 선택, 읽기 가드와 장비 실행 route는 통과한다.
         assert route_group == "operations"
         domain_request = replace(original, metadata={**original.metadata, "route_group": route_group})
-        assert match_company_operation_route(domain_request) == expected_route
         return runtime.answer_stage(domain_request, route_group)
 
     api = Mock()

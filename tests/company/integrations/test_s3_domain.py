@@ -59,14 +59,13 @@ class S3DeviceLogLookupTests(unittest.TestCase):
                 "boxer_company.integrations.s3."
                 "cs.BOXER_COMPANY_API_S3_HEAD_403_AS_MISSING",
                 False,
-            ),
+            ),self.assertRaises(ClientError)
         ):
-            with self.assertRaises(ClientError):
-                _fetch_s3_device_log_lines(
-                    _ForbiddenHeadClient(),
-                    "MB2-T00001",
-                    "2026-08-05",
-                )
+            _fetch_s3_device_log_lines(
+                _ForbiddenHeadClient(),
+                "MB2-T00001",
+                "2026-08-05",
+            )
 
 
 if __name__ == "__main__":
