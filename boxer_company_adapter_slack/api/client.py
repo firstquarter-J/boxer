@@ -1,25 +1,22 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
 import ipaddress
 import json
 import logging
 import math
 import os
-from pathlib import Path
 import re
 import secrets
 import time
-from typing import Any, Callable, Literal, Mapping
-from urllib.parse import parse_qsl, urlsplit
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Mapping, get_args
+from urllib.parse import urlsplit
 
 import requests
 
-from boxer_company.config.deployment import get_deployment_profile, load_deployment_profile
-
-from boxer_company.memory.commands import parse_memory_command
-
+from boxer_company.assistant import transport_contracts as transport
 from boxer_company.assistant.contracts import (
     AssistantLink,
     AssistantMessage,
@@ -31,19 +28,18 @@ from boxer_company.assistant.file_contracts import (
     MAX_FILE_RESPONSE_BYTES,
     deserialize_report_files,
 )
-from boxer_company.assistant.transport_contracts import AGENT_ROUTE_GROUPS
+from boxer_company.config.deployment import (
+    get_deployment_profile,
+    load_deployment_profile,
+)
+from boxer_company.memory.commands import parse_memory_command
 from boxer_company_adapter_slack.api.session import CompanyApiSessions
-
 
 _REQUEST_ID_PATTERN = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"
 )
-_IDENTIFIER_PATTERN = re.compile(
-    r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,255}$"
-)
-_LOCALE_PATTERN = re.compile(
-    r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$"
-)
+_IDENTIFIER_PATTERN = re.compile(transport.IDENTIFIER_PATTERN)
+_LOCALE_PATTERN = re.compile(transport.LOCALE_PATTERN)
 _TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9._~+/=-]{32,512}$")
 _TRACEPARENT_PATTERN = re.compile(
     r"^(?P<version>[0-9a-f]{2})-"
@@ -52,24 +48,10 @@ _TRACEPARENT_PATTERN = re.compile(
     r"(?P<flags>[0-9a-f]{2})$"
 )
 _TURN_PATH = "/internal/v1/assistant/turns"
-_MAX_CONTEXT_ENTRIES = 12
-_MAX_CONTEXT_CHARS = 5_000
-_MAX_OPERATION_CONTEXT_ENTRIES = 100
-_MAX_OPERATION_CONTEXT_CHARS = 12_000
-_MAX_QUESTION_CHARS = 40_000
-_MAX_RESPONSE_BYTES = 1_048_576
-_MAX_RESPONSE_MESSAGES = 8
-_MAX_RESPONSE_SOURCES = 20
-_MAX_PRIVATE_LINK_URI_CHARS = 16_384
-_MAX_MESSAGE_CHARS = 30_000
 _NDJSON_MEDIA_TYPE = "application/x-ndjson"
-_SLACK_CHANNEL_ID_PATTERN = re.compile(r"^[CDG][A-Z0-9]{1,20}$")
-_SLACK_MESSAGE_TS_PATTERN = re.compile(
-    r"^\d{1,20}(?:\.\d{1,9})?$"
-)
-_SAFE_ERROR_TYPE_PATTERN = re.compile(
-    r"^[A-Za-z][A-Za-z0-9_.]{0,159}$"
-)
+_SLACK_CHANNEL_ID_PATTERN = re.compile(transport.SLACK_CHANNEL_ID_PATTERN)
+_SLACK_MESSAGE_TS_PATTERN = re.compile(transport.SLACK_MESSAGE_TS_PATTERN)
+_SAFE_ERROR_TYPE_PATTERN = re.compile(transport.SAFE_ERROR_TYPE_PATTERN)
 _STREAM_RESULT_KEYS = ("type", "result")
 _STREAM_HEARTBEAT_KEYS = ("type", "requestId")
 _STREAM_ERROR_KEYS = ("type", "problem")
@@ -218,50 +200,7 @@ _DEVICE_OPERATION_DELIVERY_KEYS = frozenset(
     }
 )
 _SOURCE_KEYS = frozenset({"sourceId", "title", "uri", "score"})
-_SENSITIVE_SOURCE_PARAMETER_EXACT_NAMES = frozenset(
-    {"auth", "key", "sig"}
-)
-_SENSITIVE_SOURCE_PARAMETER_MARKERS = (
-    "accesskey",
-    "apikey",
-    "authorization",
-    "credential",
-    "secret",
-    "signature",
-    "token",
-)
-_RouteGroup = Literal[
-    "notion",
-    "device",
-    "failure",
-    "log",
-    "structured",
-    "barcode",
-    "knowledge",
-    "natural_language_read",
-    "freeform",
-    "health",
-    "fun",
-    "device_detail",
-    "operations",
-]
-_ROUTE_GROUPS = frozenset(
-    {
-        "notion",
-        "device",
-        "failure",
-        "log",
-        "structured",
-        "barcode",
-        "knowledge",
-        "natural_language_read",
-        "freeform",
-        "health",
-        "fun",
-        "device_detail",
-        "operations",
-    }
-)
+_ROUTE_GROUPS = frozenset(get_args(transport.AssistantRouteGroup))
 COMPANY_AUTOMATION_CYCLES = frozenset(
     {
         "weekly_recordings",
@@ -455,7 +394,7 @@ class CompanyAssistantApiClient:
         self,
         request: CompanyAssistantRequest,
         *,
-        route_group: _RouteGroup | None = None,
+        route_group: transport.AssistantRouteGroup | None = None,
     ) -> CompanyAssistantResult:
         if (
             (route_group in {"freeform", "fun"} or (route_group == "operations" and parse_memory_command(request.question) is not None))
@@ -621,7 +560,7 @@ class CompanyAssistantApiClient:
         self,
         request: CompanyAssistantRequest,
         *,
-        route_group: _RouteGroup | None = None,
+        route_group: transport.AssistantRouteGroup | None = None,
         on_partial_result: Callable[[CompanyAssistantResult], None],
     ) -> CompanyAssistantResult:
         """부분 결과를 즉시 소비하고 terminal final 하나만 반환한다."""
@@ -1113,7 +1052,7 @@ def _bounded_int_setting(
 def _validate_request(
     request: CompanyAssistantRequest,
     *,
-    route_group: _RouteGroup | None,
+    route_group: transport.AssistantRouteGroup | None,
 ) -> str:
     request_id = str(request.request_id or "").strip()
     if (
@@ -1139,7 +1078,7 @@ def _validate_request(
         )
     question = str(request.question or "").strip()
     if (
-        len(question) > _MAX_QUESTION_CHARS
+        len(question) > transport.MAX_QUESTION_CHARS
         or (not question and route_group != "freeform")
     ):
         raise CompanyApiContractError(
@@ -1152,7 +1091,7 @@ def _validate_request(
 def _serialize_request(
     request: CompanyAssistantRequest,
     *,
-    route_group: _RouteGroup | None = None,
+    route_group: transport.AssistantRouteGroup | None = None,
 ) -> dict[str, Any]:
     if route_group is not None and route_group not in _ROUTE_GROUPS:
         raise CompanyApiContractError(
@@ -1168,23 +1107,7 @@ def _serialize_request(
         "locale": str(request.locale).strip(),
         "contextEntries": _serialize_context_entries(
             request.context_entries,
-            max_entries=(
-                _MAX_OPERATION_CONTEXT_ENTRIES
-                if route_group == "operations"
-                else _MAX_CONTEXT_ENTRIES
-            ),
-            max_chars=(
-                _MAX_OPERATION_CONTEXT_CHARS
-                if route_group == "operations"
-                else _MAX_CONTEXT_CHARS
-            ),
-            max_entry_chars=(
-                _MAX_OPERATION_CONTEXT_CHARS
-                if route_group == "operations"
-                # Slack loader가 이미 최신 전체 5k window를 만들었다. 단일
-                # entry를 다시 4k로 잘라 tail 문맥을 잃지 않는다.
-                else _MAX_CONTEXT_CHARS
-            ),
+            route_group=route_group,
         ),
     }
     scope = _serialize_scope(request.metadata)
@@ -1197,8 +1120,8 @@ def _serialize_request(
     if agent_route is not None:
         if (
             not isinstance(agent_route, str)
-            or agent_route not in AGENT_ROUTE_GROUPS
-            or AGENT_ROUTE_GROUPS[agent_route] != route_group
+            or agent_route not in transport.AGENT_ROUTE_GROUPS
+            or transport.AGENT_ROUTE_GROUPS[agent_route] != route_group
             or request.metadata.get("operation_action") is not None
         ):
             raise CompanyApiContractError(
@@ -1226,7 +1149,7 @@ def _serialize_request(
         if (
             route_group != "fun"
             or not isinstance(raw_fun_context, str)
-            or len(raw_fun_context) > _MAX_CONTEXT_CHARS
+            or len(raw_fun_context) > transport.MAX_CONTEXT_CHARS
         ):
             raise CompanyApiContractError(
                 "company_api_fun_context_invalid",
@@ -1647,7 +1570,7 @@ def _validate_download_delivery_manifest(
         and isinstance(value.get("barcode"), str)
         and re.fullmatch(r"\d{11}", value["barcode"])
         and isinstance(value.get("logDate"), str)
-        and _is_valid_log_date(value["logDate"])
+        and transport.is_valid_log_date(value["logDate"])
         and type(value.get("usedExpandedScope")) is bool
         and isinstance(raw_records, list)
         and bool(raw_records)
@@ -1699,14 +1622,6 @@ def _safe_download_file_name(value: Any) -> bool:
         and "/" not in value
         and "\\" not in value
     )
-
-
-def _is_valid_log_date(value: str) -> bool:
-    try:
-        datetime.strptime(value, "%Y-%m-%d")
-    except ValueError:
-        return False
-    return True
 
 
 def _serialize_security_review_action(
@@ -1788,12 +1703,10 @@ def _optional_operation_text(value: Any, maximum: int) -> str | None:
 def _serialize_context_entries(
     entries: tuple[Mapping[str, Any], ...],
     *,
-    max_entries: int,
-    max_chars: int,
-    max_entry_chars: int,
+    route_group: transport.AssistantRouteGroup | None,
 ) -> list[dict[str, Any]]:
     selected: list[dict[str, Any]] = []
-    remaining_chars = max_chars
+    max_entries, remaining_chars = transport.context_limits(route_group)
     for entry in reversed(entries):
         if len(selected) >= max_entries or remaining_chars <= 0:
             break
@@ -1805,9 +1718,8 @@ def _serialize_context_entries(
         text = str(entry.get("text") or "").strip()
         if not text:
             continue
-        # operations는 개별 메시지를 4k에서 잘라 학습 원문을
-        # 훼손하지 않고, 최신 문맥 전체 12k budget만 적용한다.
-        text = text[: min(max_entry_chars, remaining_chars)]
+        # 최신 메시지부터 전체 한도 안에서 남은 문맥을 보존한다.
+        text = text[:remaining_chars]
         serialized: dict[str, Any] = {
             "kind": "message",
             "source": "slack",
@@ -1817,22 +1729,12 @@ def _serialize_context_entries(
         if author_id and _IDENTIFIER_PATTERN.fullmatch(author_id):
             serialized["authorId"] = author_id
         created_at = str(entry.get("created_at") or "").strip()
-        if created_at and _is_valid_created_at(created_at):
+        if created_at and transport.is_valid_context_timestamp(created_at):
             serialized["createdAt"] = created_at
         selected.append(serialized)
         remaining_chars -= len(text)
     selected.reverse()
     return selected
-
-
-def _is_valid_created_at(value: str) -> bool:
-    if len(value) > 64:
-        return False
-    try:
-        datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return bool(re.fullmatch(r"\d{1,20}(?:\.\d{1,9})?", value))
-    return True
 
 
 def _normalize_first_replied_at_utc(
@@ -1871,44 +1773,15 @@ def _validated_slack_audit_permalink(
     thread_ts: str,
     request_id: str,
 ) -> str:
-    normalized = str(value or "").strip()
     try:
-        parsed = urlsplit(normalized)
-        port = parsed.port
+        return transport.validate_slack_audit_permalink(
+            str(value or ""), channel_id=channel_id, message_ts=message_ts, thread_ts=thread_ts,
+        )
     except ValueError as exc:
         raise CompanyApiContractError(
             "company_api_audit_context_invalid",
             request_id=request_id,
         ) from exc
-    hostname = str(parsed.hostname or "").casefold()
-    matched_path = re.fullmatch(
-        rf"/archives/({re.escape(channel_id)})/p(\d+)/?",
-        parsed.path,
-    )
-    query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
-    query_keys = [key for key, _item in query_pairs]
-    query = dict(query_pairs)
-    if (
-        not normalized
-        or len(normalized) > 2_048
-        or parsed.scheme != "https"
-        or not hostname.endswith(".slack.com")
-        or parsed.username is not None
-        or parsed.password is not None
-        or port not in {None, 443}
-        or matched_path is None
-        or matched_path.group(2) != message_ts.replace(".", "")
-        or parsed.fragment
-        or len(query_keys) != len(set(query_keys))
-        or any(key not in {"thread_ts", "cid"} for key in query_keys)
-        or query.get("cid", channel_id) != channel_id
-        or query.get("thread_ts", thread_ts) != thread_ts
-    ):
-        raise CompanyApiContractError(
-            "company_api_audit_context_invalid",
-            request_id=request_id,
-        )
-    return normalized
 
 
 def _serialize_audit_context(
@@ -2286,7 +2159,7 @@ def _deserialize_progress_stream(
                 code="stream_frame_invalid",
             )
         total_bytes += len(raw_line) + 1
-        if total_bytes > _MAX_RESPONSE_BYTES:
+        if total_bytes > transport.MAX_RESPONSE_BYTES:
             raise _progress_ambiguous_error(
                 request_id,
                 code="stream_too_large",
@@ -2387,7 +2260,7 @@ def _load_json_object(
     response: Any,
     *,
     expected_media_type: str,
-    maximum_bytes: int = _MAX_RESPONSE_BYTES,
+    maximum_bytes: int = transport.MAX_RESPONSE_BYTES,
 ) -> dict[str, Any]:
     content_type = _response_media_type(response)
     if content_type != expected_media_type:
@@ -2450,7 +2323,7 @@ def _deserialize_result(
         maximum_bytes=MAX_FILE_RESPONSE_BYTES,
     )
     # 파일이 없는 기존 응답은 계속 1MiB로 제한한다.
-    if "files" not in payload and len(getattr(response, "content", b"")) > _MAX_RESPONSE_BYTES:
+    if "files" not in payload and len(getattr(response, "content", b"")) > transport.MAX_RESPONSE_BYTES:
         raise CompanyApiContractError("company_api_response_too_large", request_id=request_id)
     return _deserialize_result_payload(payload, request_id)
 
@@ -2475,8 +2348,8 @@ def _deserialize_result_payload(
         )
         or not isinstance(payload.get("messages"), list)
         or not isinstance(payload.get("sources"), list)
-        or not 1 <= len(payload["messages"]) <= _MAX_RESPONSE_MESSAGES
-        or len(payload["sources"]) > _MAX_RESPONSE_SOURCES
+        or not 1 <= len(payload["messages"]) <= transport.MAX_RESPONSE_MESSAGES
+        or len(payload["sources"]) > transport.MAX_RESPONSE_SOURCES
     ):
         raise CompanyApiContractError(
             "company_api_response_schema_invalid",
@@ -2506,7 +2379,7 @@ def _deserialize_result_payload(
     if files:
         # base64가 있어도 본문·출처는 기존 예산을 넘길 수 없다.
         body_payload = {key: value for key, value in payload.items() if key != "files"}
-        if len(json.dumps(body_payload, ensure_ascii=False, separators=(",", ":")).encode()) > _MAX_RESPONSE_BYTES:
+        if len(json.dumps(body_payload, ensure_ascii=False, separators=(",", ":")).encode()) > transport.MAX_RESPONSE_BYTES:
             raise CompanyApiContractError("company_api_response_too_large", request_id=request_id)
     return CompanyAssistantResult(
         route=payload["route"],
@@ -2615,7 +2488,7 @@ def _deserialize_operation_result(
             or not _safe_text(value.get("groupId"), maximum=256)
             or not isinstance(value.get("messageId"), str)
             or len(value["messageId"]) > 256
-            or not _is_valid_created_at(str(value.get("acceptedAt") or ""))
+            or not transport.is_valid_context_timestamp(str(value.get("acceptedAt") or ""))
         ):
             raise CompanyApiContractError(
                 "company_api_operation_result_invalid",
@@ -2663,7 +2536,7 @@ def _validate_device_file_download_delivery_result(
         # 개행 금지 검증을 적용하지 않는다.
         and isinstance(failure_notice, str)
         and bool(failure_notice.strip())
-        and len(failure_notice) <= _MAX_MESSAGE_CHARS
+        and len(failure_notice) <= transport.MAX_MESSAGE_CHARS
         and type(value.get("linkCount")) is int
         and value["linkCount"] >= 1
         and isinstance(raw_links, list)
@@ -2876,7 +2749,7 @@ def _deserialize_message(
         not in {_MESSAGE_KEYS, _MESSAGE_WITH_PRIVATE_LINKS_KEYS}
         or not isinstance(value.get("body"), str)
         or not str(value["body"]).strip()
-        or len(value["body"]) > _MAX_MESSAGE_CHARS
+        or len(value["body"]) > transport.MAX_MESSAGE_CHARS
         or value.get("deliveryScope")
         not in {"conversation", "requester"}
         or type(value.get("mentionActor")) is not bool
@@ -2928,7 +2801,7 @@ def _deserialize_private_link(
         not isinstance(value, dict)
         or frozenset(value) != _PRIVATE_LINK_KEYS
         or not _is_safe_private_link_label(value.get("label"))
-        or not _is_safe_private_link_uri(value.get("uri"))
+        or not transport.is_safe_private_link_uri(value.get("uri"))
     ):
         raise CompanyApiContractError(
             "company_api_message_schema_invalid",
@@ -2946,7 +2819,7 @@ def _deserialize_source(
         or frozenset(value) != _SOURCE_KEYS
         or not _safe_text(value.get("sourceId"), maximum=512)
         or not _safe_text(value.get("title"), maximum=2_000)
-        or not _is_safe_source_uri(value.get("uri"))
+        or not transport.is_safe_source_uri(value.get("uri"))
     ):
         raise CompanyApiContractError(
             "company_api_source_schema_invalid",
@@ -2987,73 +2860,6 @@ def _is_safe_private_link_label(value: Any) -> bool:
         and len(value) <= 255
         and not any(ord(character) < 32 for character in value)
     )
-
-
-def _is_safe_private_link_uri(value: Any) -> bool:
-    # requester DM 전용 presigned URL은 서명 query를 제거하지 않고 보존한다.
-    if (
-        not isinstance(value, str)
-        or not value
-        or len(value) > _MAX_PRIVATE_LINK_URI_CHARS
-        or any(
-            character.isspace() or ord(character) < 32
-            for character in value
-        )
-        or any(character in value for character in "<>|")
-    ):
-        return False
-    try:
-        parsed = urlsplit(value)
-    except ValueError:
-        return False
-    return bool(
-        parsed.scheme.lower() == "https"
-        and parsed.hostname
-        and parsed.username is None
-        and parsed.password is None
-    )
-
-
-def _is_safe_source_uri(value: Any) -> bool:
-    if (
-        not isinstance(value, str)
-        or not value
-        or len(value) > 2_048
-        or "\r" in value
-        or "\n" in value
-    ):
-        return False
-    parsed = urlsplit(value)
-    return bool(
-        parsed.scheme.lower() == "https"
-        and parsed.hostname
-        and parsed.username is None
-        and parsed.password is None
-        and not _contains_sensitive_source_parameter(parsed.query)
-        and not _contains_sensitive_source_parameter(parsed.fragment)
-    )
-
-
-def _contains_sensitive_source_parameter(raw: str) -> bool:
-    candidates = [raw]
-    if "?" in raw:
-        candidates.append(raw.split("?", 1)[1])
-    for candidate in candidates:
-        for key, _value in parse_qsl(candidate, keep_blank_values=True):
-            normalized = re.sub(
-                r"[^a-z0-9]",
-                "",
-                key.strip().lower(),
-            )
-            if (
-                normalized in _SENSITIVE_SOURCE_PARAMETER_EXACT_NAMES
-                or any(
-                    marker in normalized
-                    for marker in _SENSITIVE_SOURCE_PARAMETER_MARKERS
-                )
-            ):
-                return True
-    return False
 
 
 __all__ = [

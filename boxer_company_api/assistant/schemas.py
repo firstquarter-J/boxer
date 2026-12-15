@@ -1,13 +1,14 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import json
 import math
 import re
-from typing import Any, Literal
-from urllib.parse import parse_qsl, urlsplit
+from datetime import datetime, timezone
+from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -16,12 +17,11 @@ from pydantic import (
     model_validator,
 )
 
-from boxer_company_api.memory.schemas import MemoryCaptureOutput, MemoryContextInput
-
 from boxer.context.entries import (
     ContextEntry,
     ContextEntrySource,
 )
+from boxer_company.assistant import transport_contracts as transport
 from boxer_company.assistant.contracts import (
     CompanyAssistantRequest,
     CompanyAssistantResult,
@@ -32,42 +32,9 @@ from boxer_company.assistant.file_contracts import (
     XLSX_MEDIA_TYPE,
     serialize_report_files,
 )
-from boxer_company.assistant.transport_contracts import AGENT_ROUTE_GROUPS
+from boxer_company_api.memory.schemas import MemoryCaptureOutput, MemoryContextInput
 
-
-_IDENTIFIER_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,255}$"
-_LOCALE_PATTERN = r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$"
-_MAX_CONTEXT_ENTRIES = 12
-_MAX_CONTEXT_CHARS = 5_000
-_MAX_OPERATION_CONTEXT_ENTRIES = 100
-_MAX_OPERATION_CONTEXT_CHARS = 12_000
-_MAX_CONTEXT_ENTRY_CHARS = _MAX_CONTEXT_CHARS
-_MAX_QUESTION_CHARS = 40_000
-_MAX_RESPONSE_MESSAGES = 8
-_MAX_RESPONSE_SOURCES = 20
-_MAX_PRIVATE_LINK_URI_CHARS = 16_384
-_MAX_MESSAGE_CHARS = 30_000
-_MAX_RESPONSE_BYTES = 1_048_576
 _TRUNCATED_MARKER = "...(truncated)"
-_SLACK_CHANNEL_ID_PATTERN = r"^[CDG][A-Z0-9]{1,20}$"
-_SLACK_MESSAGE_TS_PATTERN = r"^\d{1,20}(?:\.\d{1,9})?$"
-_SAFE_ERROR_TYPE_PATTERN = r"^[A-Za-z][A-Za-z0-9_.]{0,159}$"
-_SENSITIVE_SOURCE_PARAMETER_EXACT_NAMES = frozenset(
-    {
-        "auth",
-        "key",
-        "sig",
-    }
-)
-_SENSITIVE_SOURCE_PARAMETER_MARKERS = (
-    "accesskey",
-    "apikey",
-    "authorization",
-    "credential",
-    "secret",
-    "signature",
-    "token",
-)
 
 
 class _StrictInputModel(BaseModel):
@@ -81,14 +48,14 @@ class ContextEntryInput(_StrictInputModel):
         default=None,
         min_length=1,
         max_length=256,
-        pattern=_IDENTIFIER_PATTERN,
+        pattern=transport.IDENTIFIER_PATTERN,
     )
     # operations의 thread learning은 기존 단일 5k+ 메시지를
     # 잘라서는 안 된다. routeGroup별 실제 상한은 turn validator가
     # 아래에서 전체 budget과 함께 검증한다.
     text: str = Field(
         min_length=1,
-        max_length=_MAX_OPERATION_CONTEXT_CHARS,
+        max_length=transport.MAX_OPERATION_CONTEXT_CHARS,
     )
     createdAt: str | None = Field(
         default=None,
@@ -113,14 +80,8 @@ class ContextEntryInput(_StrictInputModel):
         if value is None:
             return None
         normalized = value.strip()
-        try:
-            datetime.fromisoformat(normalized.replace("Z", "+00:00"))
-        except ValueError as exc:
-            # Slack ts도 ContextEntry의 정규화된 생성시각 표현으로 사용한다.
-            if not re.fullmatch(r"\d{1,20}(?:\.\d{1,9})?", normalized):
-                raise ValueError(
-                    "createdAt must be an ISO-8601 timestamp or channel timestamp"
-                ) from exc
+        if not transport.is_valid_context_timestamp(normalized):
+            raise ValueError("createdAt must be an ISO-8601 timestamp or channel timestamp")
         return normalized
 
     def to_context_entry(self) -> ContextEntry:
@@ -136,11 +97,20 @@ class ContextEntryInput(_StrictInputModel):
         return entry
 
 
+def _validate_log_date(value: str) -> str:
+    if not transport.is_valid_log_date(value):
+        raise ValueError("logDate must be a valid date")
+    return value
+
+
+_LogDate = Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$"), AfterValidator(_validate_log_date)]
+
+
 class TrustedMdaRecoveryScopeInput(_StrictInputModel):
     """Slack adapter가 현재 bot의 복구 알림 root에서 검증한 exact scope다."""
 
     barcode: str = Field(pattern=r"^\d{11}$")
-    logDate: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    logDate: _LogDate
     deviceName: str = Field(
         min_length=3,
         max_length=64,
@@ -148,15 +118,6 @@ class TrustedMdaRecoveryScopeInput(_StrictInputModel):
     )
     hospitalName: str = Field(min_length=1, max_length=200)
     roomName: str = Field(min_length=1, max_length=200)
-
-    @field_validator("logDate")
-    @classmethod
-    def _validate_log_date(cls, value: str) -> str:
-        try:
-            datetime.strptime(value, "%Y-%m-%d")
-        except ValueError as exc:
-            raise ValueError("logDate must be a valid date") from exc
-        return value
 
     @field_validator("hospitalName", "roomName")
     @classmethod
@@ -200,7 +161,7 @@ class AssistantTurnScopeInput(_StrictInputModel):
         default=None,
         min_length=1,
         max_length=256,
-        pattern=_IDENTIFIER_PATTERN,
+        pattern=transport.IDENTIFIER_PATTERN,
     )
     followupKind: Literal[
         "recording_failure",
@@ -289,61 +250,14 @@ class AssistantTurnScopeInput(_StrictInputModel):
         return metadata
 
 
-def _validate_slack_permalink(
-    value: str,
-    *,
-    channel_id: str,
-    message_ts: str,
-    thread_ts: str,
-) -> str:
-    """Slack permalink가 exact channel/message/thread 범위를 가리키는지 본다."""
-
-    normalized = value.strip()
-    try:
-        parsed = urlsplit(normalized)
-        port = parsed.port
-    except ValueError as exc:
-        raise ValueError("Slack permalink is invalid") from exc
-    hostname = str(parsed.hostname or "").casefold()
-    matched_path = re.fullmatch(
-        rf"/archives/({re.escape(channel_id)})/p(\d+)/?",
-        parsed.path,
-    )
-    if (
-        parsed.scheme != "https"
-        or not hostname.endswith(".slack.com")
-        or parsed.username is not None
-        or parsed.password is not None
-        or port not in {None, 443}
-        or matched_path is None
-        or matched_path.group(2) != message_ts.replace(".", "")
-        or parsed.fragment
-    ):
-        raise ValueError("Slack permalink is invalid")
-
-    query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
-    query_keys = [key for key, _item in query_pairs]
-    if (
-        len(query_keys) != len(set(query_keys))
-        or any(key not in {"thread_ts", "cid"} for key in query_keys)
-    ):
-        raise ValueError("Slack permalink query is invalid")
-    query = dict(query_pairs)
-    if query.get("cid", channel_id) != channel_id:
-        raise ValueError("Slack permalink channel is invalid")
-    if query.get("thread_ts", thread_ts) != thread_ts:
-        raise ValueError("Slack permalink thread is invalid")
-    return normalized
-
-
 class AssistantTurnAuditContextInput(_StrictInputModel):
     """Slack만 확정할 수 있는 request-log identity와 permalink다."""
 
     eventType: Literal["app_mention"]
     userName: str | None = Field(default=None, min_length=1, max_length=160)
-    channelId: str = Field(pattern=_SLACK_CHANNEL_ID_PATTERN)
-    messageId: str = Field(pattern=_SLACK_MESSAGE_TS_PATTERN)
-    threadId: str = Field(pattern=_SLACK_MESSAGE_TS_PATTERN)
+    channelId: str = Field(pattern=transport.SLACK_CHANNEL_ID_PATTERN)
+    messageId: str = Field(pattern=transport.SLACK_MESSAGE_TS_PATTERN)
+    threadId: str = Field(pattern=transport.SLACK_MESSAGE_TS_PATTERN)
     isThreadRoot: bool = Field(strict=True)
     permalink: str | None = Field(default=None, min_length=1, max_length=2_048)
     threadPermalink: str | None = Field(
@@ -367,14 +281,14 @@ class AssistantTurnAuditContextInput(_StrictInputModel):
         if self.isThreadRoot != (self.messageId == self.threadId):
             raise ValueError("audit root scope is inconsistent")
         if self.permalink is not None:
-            self.permalink = _validate_slack_permalink(
+            self.permalink = transport.validate_slack_audit_permalink(
                 self.permalink,
                 channel_id=self.channelId,
                 message_ts=self.messageId,
                 thread_ts=self.threadId,
             )
         if self.threadPermalink is not None:
-            self.threadPermalink = _validate_slack_permalink(
+            self.threadPermalink = transport.validate_slack_audit_permalink(
                 self.threadPermalink,
                 channel_id=self.channelId,
                 message_ts=self.threadId,
@@ -397,7 +311,7 @@ class RequestLogDeliveryActionInput(_StrictInputModel):
     )
     errorType: str | None = Field(
         default=None,
-        pattern=_SAFE_ERROR_TYPE_PATTERN,
+        pattern=transport.SAFE_ERROR_TYPE_PATTERN,
     )
 
     @model_validator(mode="after")
@@ -483,20 +397,11 @@ class DeviceFileDownloadDeliveryRecordInput(_StrictInputModel):
 
 class DeviceFileDownloadDeliveryManifestInput(_StrictInputModel):
     barcode: str = Field(pattern=r"^\d{11}$")
-    logDate: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    logDate: _LogDate
     usedExpandedScope: bool
     records: list[DeviceFileDownloadDeliveryRecordInput] = Field(
         min_length=1
     )
-
-    @field_validator("logDate")
-    @classmethod
-    def _validate_log_date(cls, value: str) -> str:
-        try:
-            datetime.strptime(value, "%Y-%m-%d")
-        except ValueError as exc:
-            raise ValueError("logDate must be a valid date") from exc
-        return value
 
     def to_metadata(self) -> dict[str, Any]:
         return {
@@ -781,7 +686,7 @@ class SecurityReviewTargetInput(_StrictInputModel):
     userId: str = Field(
         min_length=1,
         max_length=256,
-        pattern=_IDENTIFIER_PATTERN,
+        pattern=transport.IDENTIFIER_PATTERN,
     )
     botId: str = Field(
         default="",
@@ -859,47 +764,33 @@ class AssistantTurnInput(_StrictInputModel):
     tenantId: str = Field(
         min_length=1,
         max_length=256,
-        pattern=_IDENTIFIER_PATTERN,
+        pattern=transport.IDENTIFIER_PATTERN,
     )
     actorId: str | None = Field(
         default=None,
         min_length=1,
         max_length=256,
-        pattern=_IDENTIFIER_PATTERN,
+        pattern=transport.IDENTIFIER_PATTERN,
     )
     channel: Literal["slack", "web", "api"]
     conversationId: str = Field(
         min_length=1,
         max_length=256,
-        pattern=_IDENTIFIER_PATTERN,
+        pattern=transport.IDENTIFIER_PATTERN,
     )
-    question: str = Field(max_length=_MAX_QUESTION_CHARS)
+    question: str = Field(max_length=transport.MAX_QUESTION_CHARS)
     locale: str = Field(
         min_length=2,
         max_length=35,
-        pattern=_LOCALE_PATTERN,
+        pattern=transport.LOCALE_PATTERN,
     )
     contextEntries: list[ContextEntryInput] = Field(
         default_factory=list,
-        max_length=_MAX_OPERATION_CONTEXT_ENTRIES,
+        max_length=transport.MAX_OPERATION_CONTEXT_ENTRIES,
     )
     scope: AssistantTurnScopeInput | None = None
     auditContext: AssistantTurnAuditContextInput | None = None
-    routeGroup: Literal[
-        "notion",
-        "device",
-        "device_detail",
-        "failure",
-        "log",
-        "structured",
-        "barcode",
-        "knowledge",
-        "natural_language_read",
-        "freeform",
-        "health",
-        "fun",
-        "operations",
-    ] | None = None
+    routeGroup: transport.AssistantRouteGroup | None = None
     # 기존 API는 미지원 필드를 거부한다. 조사와 실시간 진단이 같은
     # operations 그룹을 쓰므로 새 요청은 반드시 별도 표식을 보낸다.
     agentRoute: Literal["agent_read", "barcode_recording_investigation"] | None = None
@@ -915,7 +806,7 @@ class AssistantTurnInput(_StrictInputModel):
     ) = None
     # 사람 team-fun은 Slack이 이미 최신 5k window로 렌더한 문자열을
     # 그대로 넘긴다. 일반 context entry와 별도의 typed 필드로 유지한다.
-    funContext: str | None = Field(default=None, max_length=_MAX_CONTEXT_CHARS)
+    funContext: str | None = Field(default=None, max_length=transport.MAX_CONTEXT_CHARS)
     memoryContext: MemoryContextInput | None = None
 
     @model_validator(mode="after")
@@ -947,27 +838,10 @@ class AssistantTurnInput(_StrictInputModel):
 
     @model_validator(mode="after")
     def _validate_context_budget(self) -> "AssistantTurnInput":
-        max_entries = (
-            _MAX_OPERATION_CONTEXT_ENTRIES
-            if self.routeGroup == "operations"
-            else _MAX_CONTEXT_ENTRIES
-        )
-        max_chars = (
-            _MAX_OPERATION_CONTEXT_CHARS
-            if self.routeGroup == "operations"
-            else _MAX_CONTEXT_CHARS
-        )
+        max_entries, max_chars = transport.context_limits(self.routeGroup)
         if (
             len(self.contextEntries) > max_entries
-            or sum(len(entry.text) for entry in self.contextEntries)
-            > max_chars
-            or (
-                self.routeGroup != "operations"
-                and any(
-                    len(entry.text) > _MAX_CONTEXT_ENTRY_CHARS
-                    for entry in self.contextEntries
-                )
-            )
+            or sum(len(entry.text) for entry in self.contextEntries) > max_chars
         ):
             raise ValueError("contextEntries exceed the text budget")
         return self
@@ -976,7 +850,7 @@ class AssistantTurnInput(_StrictInputModel):
     def _validate_operation_action_scope(self) -> "AssistantTurnInput":
         if self.agentRoute is not None and (
             self.channel != "slack"
-            or self.routeGroup != AGENT_ROUTE_GROUPS[self.agentRoute]
+            or self.routeGroup != transport.AGENT_ROUTE_GROUPS[self.agentRoute]
             or self.operationAction is not None
             or self.memoryContext is not None
             or (self.routeGroup == "operations" and self.auditContext is None)
@@ -1065,12 +939,12 @@ class AssistantLinkOutput(BaseModel):
     label: str = Field(min_length=1, max_length=255)
     uri: str = Field(
         min_length=1,
-        max_length=_MAX_PRIVATE_LINK_URI_CHARS,
+        max_length=transport.MAX_PRIVATE_LINK_URI_CHARS,
     )
 
 
 class AssistantMessageOutput(BaseModel):
-    body: str = Field(min_length=1, max_length=_MAX_MESSAGE_CHARS)
+    body: str = Field(min_length=1, max_length=transport.MAX_MESSAGE_CHARS)
     deliveryScope: Literal["conversation", "requester"]
     mentionActor: bool
     format: Literal["commonmark"]
@@ -1152,7 +1026,7 @@ class DeviceHealthAlertAcknowledgementOutput(_StrictInputModel):
     actorUserId: str = Field(
         min_length=1,
         max_length=256,
-        pattern=_IDENTIFIER_PATTERN,
+        pattern=transport.IDENTIFIER_PATTERN,
     )
     acknowledgedAt: str = Field(min_length=1, max_length=64)
     target: SmsDeliveryTargetOutput
@@ -1235,7 +1109,7 @@ class DeviceFileDownloadDeliveryOutput(_StrictInputModel):
 
     kind: Literal["device_file_download_delivery"]
     status: Literal["pending"]
-    failureNotice: str = Field(min_length=1, max_length=_MAX_MESSAGE_CHARS)
+    failureNotice: str = Field(min_length=1, max_length=transport.MAX_MESSAGE_CHARS)
     linkCount: int = Field(ge=1)
     links: list[DeviceFileDownloadLinkContextOutput]
     delivery: DeviceFileDownloadDeliveryManifestInput
@@ -1278,10 +1152,10 @@ class AssistantTurnOutput(BaseModel):
     ]
     messages: list[AssistantMessageOutput] = Field(
         min_length=1,
-        max_length=_MAX_RESPONSE_MESSAGES
+        max_length=transport.MAX_RESPONSE_MESSAGES
     )
     sources: list[SourceReferenceOutput] = Field(
-        max_length=_MAX_RESPONSE_SOURCES
+        max_length=transport.MAX_RESPONSE_SOURCES
     )
     usedLlm: bool
     memoryCapture: MemoryCaptureOutput | None = None
@@ -1354,7 +1228,7 @@ def serialize_result(
         return _dump_turn_output(payload)
 
     sources: list[SourceReferenceOutput] = []
-    for source in result.sources[:_MAX_RESPONSE_SOURCES]:
+    for source in result.sources[:transport.MAX_RESPONSE_SOURCES]:
         safe_uri = _safe_source_uri(str(source.uri))
         safe_source_id = _safe_source_text(
             source.source_id,
@@ -1421,11 +1295,11 @@ def _serialize_messages(
             body = body.replace(private_uri, "[비공개 링크 생략]")
         if not body.strip():
             continue
-        for offset in range(0, len(body), _MAX_MESSAGE_CHARS):
-            if len(chunks) >= _MAX_RESPONSE_MESSAGES:
+        for offset in range(0, len(body), transport.MAX_MESSAGE_CHARS):
+            if len(chunks) >= transport.MAX_RESPONSE_MESSAGES:
                 was_truncated = True
                 break
-            chunk = body[offset : offset + _MAX_MESSAGE_CHARS]
+            chunk = body[offset : offset + transport.MAX_MESSAGE_CHARS]
             chunks.append(
                 AssistantMessageOutput(
                     body=chunk,
@@ -1443,11 +1317,11 @@ def _serialize_messages(
                     ),
                 )
             )
-        if len(chunks) >= _MAX_RESPONSE_MESSAGES:
+        if len(chunks) >= transport.MAX_RESPONSE_MESSAGES:
             # 현재 본문의 잔여분이나 뒤 메시지가 있으면 마지막 조각에
             # 잘림을 명시해 조용한 데이터 손실을 피한다.
             was_truncated = was_truncated or (
-                offset + _MAX_MESSAGE_CHARS < len(body)
+                offset + transport.MAX_MESSAGE_CHARS < len(body)
             )
             if message_index < len(messages) - 1:
                 was_truncated = True
@@ -1455,7 +1329,7 @@ def _serialize_messages(
 
     if was_truncated and chunks:
         last = chunks[-1]
-        marker_budget = _MAX_MESSAGE_CHARS - len(_TRUNCATED_MARKER)
+        marker_budget = transport.MAX_MESSAGE_CHARS - len(_TRUNCATED_MARKER)
         chunks[-1] = last.model_copy(
             update={
                 "body": last.body[:marker_budget] + _TRUNCATED_MARKER
@@ -1488,30 +1362,8 @@ def _safe_private_link_label(value: object) -> str | None:
 
 
 def _safe_private_link_uri(value: object) -> str | None:
-    # source와 달리 requester-only 다운로드 링크는 서명 query를 보존한다.
     normalized = str(value or "").strip()
-    if (
-        not normalized
-        or len(normalized) > _MAX_PRIVATE_LINK_URI_CHARS
-        or any(
-            character.isspace() or ord(character) < 32
-            for character in normalized
-        )
-        or any(character in normalized for character in "<>|")
-    ):
-        return None
-    try:
-        parsed = urlsplit(normalized)
-    except ValueError:
-        return None
-    if not (
-        parsed.scheme.lower() == "https"
-        and parsed.hostname
-        and parsed.username is None
-        and parsed.password is None
-    ):
-        return None
-    return normalized
+    return normalized if transport.is_safe_private_link_uri(normalized) else None
 
 
 def _dump_turn_output(payload: AssistantTurnOutput) -> dict[str, Any]:
@@ -1539,7 +1391,7 @@ def _fit_response_byte_budget(
     messages = list(payload.messages)
     fitted = payload
     while (
-        _serialized_response_size(fitted) > _MAX_RESPONSE_BYTES
+        _serialized_response_size(fitted) > transport.MAX_RESPONSE_BYTES
         and len(messages) > 1
     ):
         # 뒤쪽 transport chunk부터 제거하고 마지막 보존 chunk에 잘림을
@@ -1548,7 +1400,7 @@ def _fit_response_byte_budget(
         messages[-1] = _with_truncated_marker(messages[-1])
         fitted = payload.model_copy(update={"messages": messages})
 
-    if _serialized_response_size(fitted) <= _MAX_RESPONSE_BYTES:
+    if _serialized_response_size(fitted) <= transport.MAX_RESPONSE_BYTES:
         return fitted
 
     # source 최대 계약만으로도 1MiB보다 작으므로 마지막 한 메시지만
@@ -1556,7 +1408,7 @@ def _fit_response_byte_budget(
     last = messages[-1]
     raw_body = _without_truncated_marker(last.body)
     low = 0
-    high = min(len(raw_body), _MAX_MESSAGE_CHARS - len(_TRUNCATED_MARKER))
+    high = min(len(raw_body), transport.MAX_MESSAGE_CHARS - len(_TRUNCATED_MARKER))
     best = _TRUNCATED_MARKER
     while low <= high:
         midpoint = (low + high) // 2
@@ -1568,7 +1420,7 @@ def _fit_response_byte_budget(
         candidate = payload.model_copy(
             update={"messages": candidate_messages}
         )
-        if _serialized_response_size(candidate) <= _MAX_RESPONSE_BYTES:
+        if _serialized_response_size(candidate) <= transport.MAX_RESPONSE_BYTES:
             best = candidate_body
             low = midpoint + 1
         else:
@@ -1581,7 +1433,7 @@ def _with_truncated_marker(
     message: AssistantMessageOutput,
 ) -> AssistantMessageOutput:
     body = _without_truncated_marker(message.body)
-    marker_budget = _MAX_MESSAGE_CHARS - len(_TRUNCATED_MARKER)
+    marker_budget = transport.MAX_MESSAGE_CHARS - len(_TRUNCATED_MARKER)
     return message.model_copy(
         update={
             "body": body[:marker_budget] + _TRUNCATED_MARKER
@@ -1624,53 +1476,7 @@ def _safe_source_text(
 
 def _safe_source_uri(uri: str) -> str | None:
     normalized = (uri or "").strip()
-    if (
-        not normalized
-        or len(normalized) > 2_048
-        or "\r" in normalized
-        or "\n" in normalized
-    ):
-        return None
-    parsed = urlsplit(normalized)
-    if not (
-        parsed.scheme.lower() == "https"
-        and parsed.hostname
-        and parsed.username is None
-        and parsed.password is None
-        and not _contains_sensitive_source_parameter(parsed.query)
-        and not _contains_sensitive_source_parameter(parsed.fragment)
-    ):
-        return None
-    return normalized
-
-
-def _contains_sensitive_source_parameter(raw_parameters: str) -> bool:
-    """서명 URL과 OAuth fragment가 근거 링크로 되돌아가지 않게 막는다."""
-
-    candidates = [raw_parameters]
-    if "?" in raw_parameters:
-        # 일반 anchor 뒤에 query 형식의 OAuth fragment가 붙는 경우도 검사한다.
-        candidates.append(raw_parameters.split("?", 1)[1])
-
-    for candidate in candidates:
-        for key, _value in parse_qsl(
-            candidate,
-            keep_blank_values=True,
-        ):
-            normalized_key = re.sub(
-                r"[^a-z0-9]",
-                "",
-                key.strip().lower(),
-            )
-            if (
-                normalized_key in _SENSITIVE_SOURCE_PARAMETER_EXACT_NAMES
-                or any(
-                    marker in normalized_key
-                    for marker in _SENSITIVE_SOURCE_PARAMETER_MARKERS
-                )
-            ):
-                return True
-    return False
+    return normalized if transport.is_safe_source_uri(normalized) else None
 
 
 def _safe_score(value: object) -> float | None:
