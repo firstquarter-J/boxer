@@ -4,6 +4,7 @@ from copy import deepcopy
 from dataclasses import dataclass as dataclass
 from datetime import datetime
 import logging
+import math
 import re
 from typing import Any, Literal, Mapping, Sequence
 
@@ -34,6 +35,7 @@ from boxer_company.automation.device_round import (
     _describe_daily_device_round_agent_retry,
     _format_daily_device_round_report,
 )
+from boxer_company.common.formatting import _positive_int as _coerce_positive_int
 from boxer_company.config.deployment import validate_daily_device_round_options
 from boxer_company.devices.health.monitor_cycle import (
     DeviceHealthMonitorCycleDeps,
@@ -1085,11 +1087,8 @@ def _safe_presentation_version(value: Any) -> str:
 
 
 def _coerce_nonnegative_int(value: Any) -> int:
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return 0
-    return max(0, number)
+    # 집계에는 식별자와 달리 유효한 양수가 없을 때 0을 쓴다.
+    return _coerce_positive_int(value) or 0
 
 
 def _coerce_nonnegative_number(value: Any) -> int | float | None:
@@ -1099,17 +1098,9 @@ def _coerce_nonnegative_number(value: Any) -> int | float | None:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    if number < 0 or number != number or number in {float("inf"), float("-inf")}:
+    if number < 0 or not math.isfinite(number):
         return None
     return int(number) if number.is_integer() else number
-
-
-def _coerce_positive_int(value: Any) -> int | None:
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return None
-    return number if number > 0 else None
 
 
 def _coerce_positive_int_list(value: Any) -> list[int]:

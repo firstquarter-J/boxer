@@ -10,6 +10,15 @@ def _display_value(value: Any, default: str = "없음") -> str:
     return text or default
 
 
+def _positive_int(value: Any) -> int | None:
+    # 장비 순회, 알림과 전달 결과에서 0 이하의 식별자는 값이 없는 것으로 처리한다.
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
 def _format_datetime(value: Any) -> str:
     if isinstance(value, datetime):
         return value.strftime("%Y-%m-%d %H:%M:%S")

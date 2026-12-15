@@ -165,7 +165,6 @@ class ValidationInvestigation:
         self._updated: datetime | None = None
         self._pink_without_exception = False
         self._checked_sync = False
-        self.has_evidence = False
         self._clarification = ""
         self.resolved_date: str | None = None
 
@@ -175,6 +174,7 @@ class ValidationInvestigation:
 
     @property
     def has_scan_evidence(self) -> bool:
+        # 서버 등록 이력이나 동기화 기록만으로는 해당 스캔의 판정을 확인할 수 없다.
         return self._scan_evidence is not None
 
     @property
@@ -269,7 +269,6 @@ class ValidationInvestigation:
 
     def _restriction(self) -> str:
         row, exception = _load_restriction_history(self._barcode)
-        self.has_evidence = True
         parts = ["서버 제한 목록(KST)"]
         if row:
             kind = _normalize_special_barcode_type(row.get("type"))
@@ -371,7 +370,6 @@ class ValidationInvestigation:
 
     def _scan(self, target: datetime) -> str:
         result, failure, started = self._observation
-        self.has_evidence = True
         parts = [f"녹화 DB(KST) {target:%Y-%m-%d %H:%M:%S}."]
         if not result:
             return " ".join(parts + ["같은 시각의 장비 스캔 판정을 확인할 수 없어."])
@@ -416,9 +414,7 @@ class ValidationInvestigation:
             )
             if changed:
                 parts.append(changed.describe())
-        if before or after or self._sync:
-            self.has_evidence = True
-            self._checked_sync = True
+        self._checked_sync = bool(before or after or self._sync)
         parts.extend(event + "." for event in self._sync[-3:])
         if not self._sync:
             parts.append("조회 범위에 증분 요청과 결과 기록이 없어 실행 여부는 미확인.")
