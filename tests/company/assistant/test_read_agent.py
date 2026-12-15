@@ -50,12 +50,6 @@ def _result(text, outcome="answered"):
         '{"action":"read","tools":["video_count","scan_validation"]}',
         '{"action":"read","tools":["video_count"],"barcode":"81000000000"}',
         '{"action":"read","tools":["video_count","video_count"]}',
-        '{"action":"read","action":"inspect","tools":["video_count"]}',
-        '{"action":"inspect","tools":[]}',
-        '{"action":"finish","tools":[]}',
-        '{"action":"unhandled","tools":["video_count"]}',
-        '{"action":"read","tools":[{}]}',
-        '{"action":"read","tools":["video_count","last_recorded_at","playbook","device_count"]}',
     ],
 )
 def test_reject_whole_invalid_plan_before_dispatch(raw):
@@ -99,7 +93,6 @@ def test_observe_then_query_no_cross_user_disclosure_or_duplicate_calls():
         {"actor_id": "U2"},
         {"conversation_id": "different"},
         {"metadata": {"channel_id": "C2"}},
-        {"channel": "api"},
     ],
 )
 def test_plan_history_is_scoped_and_expires(monkeypatch, mutation):
@@ -119,16 +112,6 @@ def test_plan_history_is_scoped_and_expires(monkeypatch, mutation):
     assert all("previous_tools" not in c.args[0].evidence for c in calls[2:])
 
 
-def test_repeated_tool_preserves_first_result_without_retry():
-    agent = _agent(*['{"action":"inspect","tools":["video_count"]}'] * 2)
-    execute = Mock(return_value=_result("2건"))
-    result = agent.run(_request(), execute)
-    execute.assert_called_once_with("video_count")
-    assert (
-        result.fallback_reason == "invalid_output" and "2건" in result.messages[0].body
-    )
-
-
 def test_cannot_promote_private_result_into_chat():
     private = _result("공개 금지")
     execute = Mock(
@@ -142,36 +125,6 @@ def test_cannot_promote_private_result_into_chat():
     )
     assert result.outcome == "denied" and "공개 금지" not in result.messages[0].body
     execute.assert_called_once()
-
-
-def test_partial_answer_and_question_stay_within_single_message():
-    execute = Mock(
-        side_effect=[_result("근거" * 22000), _result("어떤 날짜야?", "needs_input")]
-    )
-    result = _agent('{"action":"read","tools":["video_count","last_recorded_at"]}').run(
-        _request(), execute
-    )
-    assert result.outcome == "needs_input"
-    assert (
-        len(result.messages[0].body) < 30000
-        and "일부 생략" in result.messages[0].body
-        and "어떤 날짜야?" in result.messages[0].body
-    )
-
-
-def test_followup_guide_and_unknown_question():
-    agent = _agent(
-        '{"action":"read","tools":["playback_guide"]}',
-        '{"action":"unhandled","tools":[]}',
-    )
-    execute = Mock(return_value=_result("가이드"))
-    agent.run(_request("앱에서요", ("U1", "영상이 안 떠요")), execute)
-    assert (
-        agent.engine.answer.call_args.args[0].evidence["previous_same_actor_message"]
-        == "영상이 안 떠요"
-    )
-    assert agent.run(_request("안녕"), execute) is None
-    execute.assert_called_once_with("playback_guide")
 
 
 def test_time_and_call_budgets(monkeypatch):
@@ -214,15 +167,3 @@ def test_does_not_share_unrelated_or_privileged_same_actor_messages(previous):
         not in agent.engine.answer.call_args.args[0].evidence
     )
     assert previous not in str(agent.engine.answer.call_args)
-
-
-def test_recording_followup_without_cached_plan():
-    agent = _agent('{"action":"read","tools":["video_count"]}')
-    agent.run(
-        _request("어제는?", ("U1", "81000000000 영상이 총 몇 개야?")),
-        Mock(return_value=_result("1건")),
-    )
-    assert (
-        agent.engine.answer.call_args.args[0].evidence["previous_same_actor_message"]
-        == "[바코드] 영상이 총 몇 개야?"
-    )

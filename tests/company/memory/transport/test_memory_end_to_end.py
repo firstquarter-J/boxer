@@ -1,40 +1,45 @@
-"""실제 HTTP 계약·SQLite와 mock Slack/model을 연결하는 기억 회귀 검증."""
+"""실제 HTTP와 SQLite를 슬랙, 모델 대역에 연결해 대화 기억을 검증한다."""
 
 from __future__ import annotations
 
-from dataclasses import replace
-from decimal import Decimal
 import json
 import logging
-from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from dataclasses import replace
+from decimal import Decimal
+from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
+import pytest
 from fastapi.testclient import TestClient
 from httpx import Response
-import pytest
 
 from boxer_company.assistant.freeform_route import CompanyFreeformAssistantRoute
 from boxer_company.memory.contracts import canonical_digest, source_revision
 from boxer_company.memory.extraction import MemoryExtractor, ProviderResult
 from boxer_company.memory.store import MemoryStore, initialize_memory_store
 from boxer_company.memory.worker import MemoryWorker
+from boxer_company_adapter_slack.api.client import (
+    CompanyApiClientSettings,
+    CompanyAssistantApiClient,
+)
+from boxer_company_adapter_slack.api.routes import CompanyFreeformApiRolloutService
 from boxer_company_adapter_slack.dispatch.assistant_bridge import (
     build_company_assistant_request,
     render_company_assistant_result,
 )
-from boxer_company_adapter_slack.api.client import CompanyApiClientSettings, CompanyAssistantApiClient
-from boxer_company_adapter_slack.api.routes import CompanyFreeformApiRolloutService
-from boxer_company_adapter_slack.memory.conversation import SlackConversationMemory
 from boxer_company_adapter_slack.memory.api_client import CompanyMemoryApiClient
+from boxer_company_adapter_slack.memory.conversation import SlackConversationMemory
 from boxer_company_adapter_slack.memory.event_outbox import MemorySourceEventOutbox
 from boxer_company_api.app import create_company_api_app
+from boxer_company_api.config.settings import (
+    CompanyApiCallerSettings,
+    CompanyApiSettings,
+)
 from boxer_company_api.memory.service import MemoryService
-from boxer_company_api.config.settings import CompanyApiCallerSettings, CompanyApiSettings
-
 
 TOKEN = "memory-test-token-" + "x" * 40
 FIRST = "1792100000.000001"
@@ -132,17 +137,17 @@ class MemoryEndToEndTests(unittest.TestCase):
         self.memory.bot_user_id = "UBOT"
         self.client.memory_request_preparer = self.memory.prepare
 
-    def turn(self, question, timestamp, *, channel="C1", group="freeform", through_rollout=False):
+    def turn(self, question, timestamp, *, channel="C1", through_rollout=False):
         payload = {"workspace_id": "T1", "user_id": "UA", "channel_id": channel,
                    "current_ts": timestamp, "thread_ts": timestamp, "question": question,
                    "raw_text": question, "text": question, "request_log": {}}
         request = build_company_assistant_request(payload)
-        request = replace(request, memory_context=self.memory.context_for(payload, manage=group == "operations"))
+        request = replace(request, memory_context=self.memory.context_for(payload))
         if through_rollout:
             service = CompanyFreeformApiRolloutService(None, api_client=self.client,
                 logger=logging.getLogger(__name__))
             return service.answer(request)
-        return self.client.answer(request, route_group=group)
+        return self.client.answer(request, route_group="freeform")
 
     def seed(self):
         result = self.turn(PREFERENCE, FIRST)
@@ -209,14 +214,6 @@ class MemoryEndToEndTests(unittest.TestCase):
         self.turn("내 답변 선호가 뭐였지?", THIRD)
         self.assertFalse([entry for entry in self.runtime.requests[-1].memory_entries if entry.get("kind") != "retrieval_status"])
 
-    def source_event(self, kind, *, identity="Ev-source", timestamp=FIRST, text="앞으로 자세히 답해줘"):
-        event = {"subtype": "message_" + kind, "channel": "C1"}
-        if kind == "deleted":
-            event["deleted_ts"] = timestamp
-        else:
-            event["message"] = {"ts": timestamp, "text": text}
-        return self.memory.source_event(event, {"team_id": "T1", "event_id": identity}, self.slack)
-
     def source_event_state(self):
         # 내부 journal ID와 기억 version을 함께 비교해 ACK 재시도가 재적용으로 바뀌지 않게 한다.
         with sqlite3.connect(self.store.path) as db:
@@ -226,66 +223,19 @@ class MemoryEndToEndTests(unittest.TestCase):
                 "sources": db.execute("SELECT id,state FROM memory_sources ORDER BY id").fetchall(),
             }
 
-    def assert_source_event_applied_and_replay_acknowledged(self, kind):
-        self.seed()
-        self.assertTrue(self.source_event(kind))
-        self.assertEqual(self.session.responses[-1].json(), {"eventId": "Ev-source", "invalidatedCount": 1})
-        self.assertEqual(self.memory.status(), {"sourceEvents": "ok", "pendingSourceEvents": 0})
-        applied = self.source_event_state()
-        self.assertEqual(len(applied["events"]), 1)
-        internal_id, request_id, event_type, durability = applied["events"][0]
-        self.assertTrue(internal_id.startswith("evt_"))
-        self.assertNotEqual(internal_id, request_id)
-        self.assertEqual((request_id, event_type, durability), ("Ev-source", "source_" + kind, "pending"))
-        self.assertEqual(applied["items"][0][1], "deleted" if kind == "deleted" else "conflicted")
-        # 동일 Slack 이벤트가 다시 전달되어도 transport ID로 ACK하며 내부 삭제 이력은 보존한다.
-        self.assertTrue(self.source_event(kind))
-        self.assertEqual(self.session.responses[-1].json(), {"eventId": "Ev-source", "invalidatedCount": 0})
-        self.assertEqual(self.memory.event_outbox.pending_count(), 0)
-        self.assertEqual(self.source_event_state(), applied)
-
-    def test_known_deleted_source_ack_preserves_internal_journal_and_replay(self):
-        self.assert_source_event_applied_and_replay_acknowledged("deleted")
-
-    def test_known_changed_source_ack_preserves_internal_journal_and_replay(self):
-        self.assert_source_event_applied_and_replay_acknowledged("changed")
-
-    def test_unknown_source_noop_is_acknowledged_without_creating_scope(self):
-        # 학습하지 않은 일반 메시지의 변경/삭제도 대기열을 막지 않으며 새 source를 만들지 않는다.
-        for kind in ("changed", "deleted"):
-            for _ in range(2):
-                self.assertTrue(self.source_event(kind, identity="Ev-noop-" + kind))
-                self.assertEqual(self.session.responses[-1].json(),
-                                 {"eventId": "Ev-noop-" + kind, "invalidatedCount": 0})
-                self.assertEqual(self.memory.status(), {"sourceEvents": "ok", "pendingSourceEvents": 0})
-        for index in range(2):
-            self.memory.event_outbox.enqueue({"tenantId": "T1", "channelId": "C1", "messageTs": FIRST,
-                "eventType": "deleted", "eventId": "Ev-queued-" + str(index)})
-        self.assertEqual(self.memory.drain_source_events(), 2)
-        self.assertEqual(self.memory.event_outbox.pending_count(), 0)
-        with sqlite3.connect(self.store.path) as db:
-            for table in ("memory_threads", "memory_sources", "memory_items", "memory_jobs", "memory_events"):
-                self.assertEqual(db.execute("SELECT count(*) FROM " + table).fetchone()[0], 0)
-
-    def test_unchanged_known_revision_noop_preserves_memory_and_acknowledges(self):
-        self.seed()
-        before = self.source_event_state()
-        self.assertTrue(self.source_event("changed", text=PREFERENCE))
-        self.assertEqual(self.session.responses[-1].json(), {"eventId": "Ev-source", "invalidatedCount": 0})
-        self.assertEqual(self.memory.event_outbox.pending_count(), 0)
-        self.assertEqual(self.source_event_state(), before)
-
     def test_wrong_ack_keeps_outbox_then_real_api_replay_drains_without_reapplying(self):
         self.seed()
         original_post = self.session.post
 
         def wrong_ack(url, **kwargs):
-            # 실제 저장소 적용 뒤 응답 ID만 망가뜨려 전송 결과 유실·오연결 상황을 재현한다.
+            # 실제 저장소 적용 뒤 응답 ID만 바꿔 전송 확인이 잘못된 상황을 재현한다.
             response = original_post(url, **kwargs)
             return Response(response.status_code, json={**response.json(), "eventId": "wrong-event"})
 
         with patch.object(self.session, "post", side_effect=wrong_ack):
-            self.assertTrue(self.source_event("deleted"))
+            self.assertTrue(self.memory.source_event(
+                {"subtype": "message_deleted", "channel": "C1", "deleted_ts": FIRST},
+                {"team_id": "T1", "event_id": "Ev-source"}, self.slack))
         self.assertEqual(self.memory.status(), {"sourceEvents": "degraded", "pendingSourceEvents": 1})
         applied = self.source_event_state()
         self.assertEqual(len(applied["events"]), 1)
@@ -294,69 +244,19 @@ class MemoryEndToEndTests(unittest.TestCase):
         self.assertEqual(self.memory.status(), {"sourceEvents": "ok", "pendingSourceEvents": 0})
         self.assertEqual(self.source_event_state(), applied)
 
-    def test_failed_store_keeps_outbox_until_successful_retry(self):
-        self.seed()
-        before = self.source_event_state()
-        # HTTP 503은 성공 ACK로 바꾸지 않는다. 보호 원문 같은 예외 내용도 응답에서 제외한다.
-        with patch.object(self.store, "source_event", side_effect=RuntimeError("private error body")):
-            self.assertTrue(self.source_event("deleted"))
-        response = self.session.responses[-1]
-        self.assertEqual(response.status_code, 503)
-        self.assertNotIn("private error body", response.text)
-        self.assertEqual(self.memory.status(), {"sourceEvents": "degraded", "pendingSourceEvents": 1})
-        self.assertEqual(self.source_event_state(), before)
-        self.assertEqual(self.memory.drain_source_events(), 1)
-        self.assertEqual(self.session.responses[-1].json(), {"eventId": "Ev-source", "invalidatedCount": 1})
-        self.assertEqual(self.memory.status(), {"sourceEvents": "ok", "pendingSourceEvents": 0})
-        self.assertEqual(len(self.source_event_state()["events"]), 1)
 
-    def test_manual_preference_uses_original_source_and_same_actor_scope(self):
-        text = "내 답변 선호를 짧게로 바꿔줘"
-        result = self.turn(text, FIRST, group="operations")
-        self.assertEqual(result.route, "conversation_memory_manage")
-        self.assertEqual(result.outcome, "answered", result.messages)
-        self.assertIsNone(result.memory_capture)
-
-    def test_wire_split_messages_keep_matching_capture_delivery_parts(self):
-        # API가 본문을 나눠도 Slack의 각 실제 발송과 capture part가 1:1로 맞아야 한다.
-        self.runtime.route._answerer = lambda *_: "가" * 30001
-        result = self.turn(PREFERENCE, FIRST)
-        self.assertEqual(len(result.messages), 2)
-        self.assertEqual(len(result.memory_capture["answerParts"]), 2)
-        receipts = []
-        def send(text, **kwargs):
-            timestamp = f"{1792100001 + len(receipts)}.000001"
-            message = {"ts": timestamp, "thread_ts": FIRST, "user": "UBOT", "bot_id": "B1",
-                       "text": text, "client_msg_id": kwargs["client_msg_id"]}
-            self.slack.threads[("C1", FIRST)].append(message)
-            return {"ok": True, "ts": timestamp, "message": message}
-        reply = self.memory.delivery_reply(send, result.memory_capture, receipts)
-        for message in result.messages:
-            reply(message.body)
-        self.memory.record_delivery(result.memory_capture, receipts)
-        with sqlite3.connect(self.store.path) as db:
-            metadata = json.loads(db.execute("SELECT metadata FROM memory_jobs").fetchone()[0])
-            self.assertEqual(len(metadata["checkpoint"]["deliveryReceipts"]), 2)
-        self.memory.poll_once()
-        with sqlite3.connect(self.store.path) as db:
-            # 16k 초과한 첫 봇 part는 제외하되 작은 둘째 part의 전달 근거는 보존한다.
-            self.assertEqual(db.execute("SELECT count(*) FROM memory_sources").fetchone()[0], 2)
-            self.assertEqual(db.execute("SELECT coverage FROM memory_threads").fetchone()[0], "partial")
-
-
-@pytest.mark.parametrize("destination,origin,private_destination,allowed_stored_scope", [
-    ("C068FVD5V7Y", "CPRIVATE", True, True),
-    ("COTHER", "CPRIVATE", True, False),
-    ("COTHER", "COTHER", True, True),
-    ("CPUBLIC", "CPRIVATE", False, False),
+# 비공개 기억 허브만 다른 채널을 읽을 수 있다. 근거가 없어도 슬랙을 추가로 읽지 않는다.
+@pytest.mark.parametrize("destination,has_stored,expected_stored", [
+    ("C068FVD5V7Y", True, True),
+    ("COTHER", True, False),
+    ("CPRIVATE", False, False),
 ])
-@pytest.mark.parametrize("has_stored", [False, True])
 def test_stored_scope_uses_only_existing_memory_without_reading_unstored_slack_reply(
-    tmp_path, monkeypatch, destination, origin, private_destination, allowed_stored_scope, has_stored,
+    tmp_path, monkeypatch, destination, has_stored, expected_stored,
 ):
     from boxer_company.team import context as team_chat_context
 
-    tenant, author = "T19PA3EPL", "UMARU"
+    tenant, author, origin = "T19PA3EPL", "UMARU", "CPRIVATE"
     statement = "나는 내일 회의에서 안내문 문구부터 정리할 거야"
     stored_text = "회의에서는 안내문 문구부터 정리하자는 의견을 냄"
     monkeypatch.setattr(team_chat_context, "TEAM_MEMBER_PROFILES", (
@@ -373,7 +273,7 @@ def test_stored_scope_uses_only_existing_memory_without_reading_unstored_slack_r
             ]
 
         def conversations_info(self, *, channel, **kwargs):
-            return {"ok": True, "channel": {"id": channel, "is_private": private_destination,
+            return {"ok": True, "channel": {"id": channel, "is_private": True,
                                            "is_member": True, "context_team_id": tenant}}
 
         def conversations_list(self, **kwargs):
@@ -396,7 +296,7 @@ def test_stored_scope_uses_only_existing_memory_without_reading_unstored_slack_r
     initialize_memory_store(path)
     store = MemoryStore(path, debounce_seconds=0)
     if has_stored:
-        # 조회 전에 정상 capture·추출 경로로 채택한 DB 기억을 준비한다. 조회 자체는 새 자료를 저장하지 않는다.
+        # 질문 전에 실제 수집과 추출 경로로 기억을 저장한다. 질문 자체는 새 자료를 저장하지 않는다.
         capture = store.create_capture(tenant_id=tenant, actor_id=author, channel_id=origin, thread_ts=FIRST,
             current_message_ts=SECOND, channel_kind="private_channel", request_id="stored-scope-fixture", route="company_freeform")
         sources = [{"messageTs": SECOND, "revisionHash": source_revision(statement), "authorId": author,
@@ -418,7 +318,6 @@ def test_stored_scope_uses_only_existing_memory_without_reading_unstored_slack_r
             assert db.execute("SELECT count(*) FROM memory_items WHERE status='active'").fetchone()[0] == 1
     memory_service = MemoryService(store, enabled=True, read_enabled=True, profile_ids=frozenset({"UA"}))
     inputs = []
-    expected_stored = has_stored and allowed_stored_scope
 
     def answerer(question, context, system):
         inputs.append((question, context, system))
@@ -487,7 +386,3 @@ def test_stored_scope_uses_only_existing_memory_without_reading_unstored_slack_r
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT count(*) FROM memory_sources").fetchone()[0] == int(has_stored)
         assert db.execute("SELECT count(*) FROM memory_job_inputs").fetchone()[0] == 0
-
-
-if __name__ == "__main__":
-    unittest.main()

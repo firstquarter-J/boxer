@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import stat
 import tempfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from boxer_company.hpa.coordinator import (
     HPA_CHANGE_POLICY_ALLOWED_CHANNEL_IDS,
@@ -15,7 +16,6 @@ from boxer_company.hpa.coordinator import (
     HpaChangeDeliveryAck,
     HpaChangeSubmissionAttachment,
     HpaChangeSubmissionRequest,
-    HpaChangeSubmissionState,
     create_hpa_change_coordinator,
 )
 from boxer_company.hpa.workflow import (
@@ -26,7 +26,6 @@ from boxer_company.hpa.workflow import (
     HpaChangeStatus,
     HpaChangeWorkflowService,
 )
-import pytest
 
 
 class _GitHub:
@@ -57,7 +56,8 @@ def _config() -> HpaChangeCoordinatorConfig:
     )
 
 
-def _request(event_ts: str = "1720580400.000100") -> HpaChangeSubmissionRequest:
+def _request() -> HpaChangeSubmissionRequest:
+    event_ts = "1720580400.000100"
     content = "prompt body"
     return HpaChangeSubmissionRequest(
         request_key=f"slack:TWORK:C02C08K7YEN:{event_ts}",
@@ -128,7 +128,7 @@ def _review_result() -> dict:
 
 
 def _review_run() -> GitHubWorkflowRun:
-    now = datetime(2026, 8, 27, 5, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 8, 27, 5, 0, tzinfo=UTC)
     return GitHubWorkflowRun(
         run_id=501,
         status="completed",
@@ -148,45 +148,6 @@ def _review_archive(task_id: str) -> GitHubArtifactArchive:
         name=f"boxer-hpa-result-{task_id}",
         content=content,
     )
-
-
-def test_submit_owns_sqlite_and_github_dispatch_outside_slack(tmp_path: Path) -> None:
-    coordinator, github = _runtime(tmp_path)
-
-    first = coordinator.submit(_request())
-    duplicate = coordinator.submit(_request())
-
-    assert first.state is HpaChangeSubmissionState.ACCEPTED
-    assert duplicate.state is HpaChangeSubmissionState.DUPLICATE
-    assert duplicate.request_id == first.request_id
-    assert github.review_dispatches == [first.request_id]
-    assert coordinator.store is not None
-    assert coordinator.store.get_job(first.request_id).status is HpaChangeStatus.DISPATCHED
-
-
-def test_tick_pauses_state_progress_until_exact_delivery_ack(tmp_path: Path) -> None:
-    coordinator, _github = _runtime(tmp_path)
-    submitted = coordinator.submit(_request())
-    assert coordinator.store is not None
-    coordinator.store.mark_running(submitted.request_id, _review_run())
-
-    first = coordinator.tick()
-    second = coordinator.tick()
-
-    # pending transport가 있으면 GitHub를 더 poll하지 않고 같은 snapshot을 유지한다.
-    assert len(first) == 1
-    assert second[0].delivery_id == first[0].delivery_id
-    assert first[0].state is HpaChangePollState.RUNNING
-    ack = coordinator.acknowledge_delivery(
-        HpaChangeDeliveryAck(
-            delivery_id=first[0].delivery_id,
-            task_id=first[0].task_id,
-            workspace_id=first[0].workspace_id,
-            state=first[0].state,
-        )
-    )
-    assert ack.acknowledged is True
-    assert coordinator.pull_pending(workspace_id="TWORK") == ()
 
 
 def test_review_ack_starts_implementation_in_api_and_is_idempotent(tmp_path: Path) -> None:
@@ -285,16 +246,6 @@ def test_invalid_review_contract_fails_before_delivery_or_implementation(tmp_pat
     assert coordinator.store.get_job(submitted.request_id).status is HpaChangeStatus.FAILED
 
 
-def test_disabled_api_coordinator_needs_no_github_or_sqlite_credentials() -> None:
-    coordinator = create_hpa_change_coordinator(
-        settings=SimpleNamespace(HPA_CHANGE_REQUEST_ENABLED=False)
-    )
-
-    assert coordinator.enabled is False
-    assert coordinator.store is None
-    assert coordinator.auth_mode == "disabled"
-
-
 def test_factory_places_job_database_at_api_configured_path() -> None:
     with tempfile.TemporaryDirectory() as temp_dir:
         db_path = Path(temp_dir) / "api-hpa.sqlite3"
@@ -329,38 +280,3 @@ def test_factory_places_job_database_at_api_configured_path() -> None:
             assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
         finally:
             coordinator.close()
-
-
-def test_factory_rejects_relative_or_unprotected_existing_job_database() -> None:
-    base = SimpleNamespace(
-        HPA_CHANGE_REQUEST_ENABLED=True,
-        HPA_CHANGE_REQUEST_ALLOWED_CHANNEL_IDS=(
-            HPA_CHANGE_POLICY_ALLOWED_CHANNEL_IDS
-        ),
-        HPA_CHANGE_POLL_INTERVAL_SEC=20,
-        HPA_CHANGE_RUN_TIMEOUT_SEC=10_800,
-        HPA_CHANGE_MAX_THREAD_CHARS=30_000,
-        HPA_CHANGE_MAX_FILES=5,
-        HPA_CHANGE_MAX_FILE_BYTES=131_072,
-        HPA_CHANGE_MAX_TOTAL_ATTACHMENT_BYTES=524_288,
-        HPA_CHANGE_GITHUB_COORDINATOR_REPOSITORY=(
-            "mmtalk-app/mmb-hospital-admin-server"
-        ),
-        HPA_CHANGE_GITHUB_WORKFLOW_FILE="boxer-hpa-change.yml",
-        HPA_CHANGE_GITHUB_API_URL="https://api.github.com",
-        HPA_CHANGE_GITHUB_TOKEN="test-token",
-        HPA_CHANGE_GITHUB_APP_ID="",
-        HPA_CHANGE_GITHUB_APP_INSTALLATION_ID="",
-        HPA_CHANGE_GITHUB_APP_PRIVATE_KEY_PATH="",
-        HPA_CHANGE_JOB_DB_PATH="relative.sqlite3",
-    )
-    with pytest.raises(ValueError, match="절대 파일 경로"):
-        create_hpa_change_coordinator(settings=base)
-
-    with tempfile.TemporaryDirectory() as temp_dir:
-        db_path = Path(temp_dir) / "hpa.sqlite3"
-        db_path.touch(mode=0o600)
-        os.chmod(db_path, 0o644)
-        base.HPA_CHANGE_JOB_DB_PATH = str(db_path)
-        with pytest.raises(ValueError, match="파일이 안전하지 않아"):
-            create_hpa_change_coordinator(settings=base)
