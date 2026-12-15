@@ -1,12 +1,12 @@
 
-from boxer_company.config.deployment import get_deployment_profile, get_local_zone, get_timezone_label, localize_wall_datetime
+from boxer_company.config.deployment import get_deployment_profile, get_timezone_label, localize_wall_datetime
 from boxer_company.assistant.routing.common import (
     _current_local_date,
 )
 import re
 import shlex
 import socket
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from typing import Any
 
 try:
@@ -22,6 +22,7 @@ from boxer_company.integrations.box_db import (
     _load_recordings_rows_on_date_by_barcode,
     _lookup_device_contexts_by_barcode,
     _lookup_device_contexts_by_hospital_seqs,
+    _to_local_datetime,
 )
 from boxer_company.integrations.mda import (
     _is_mda_graphql_configured,
@@ -366,11 +367,7 @@ def _extract_motion_events_with_line_no(lines: list[str]) -> list[dict[str, Any]
             event_type = "motion_start"
             label = "모션 감지 시작"
             motion_counter_active = True
-        elif "motion detection passed" in lowered:
-            event_type = "motion_trigger"
-            label = "모션 감지 성공(녹화 전환)"
-            motion_counter_active = False
-        elif (
+        elif "motion detection passed" in lowered or (
             "motion detected for" in lowered
             and "stopping detection to start recording" in lowered
         ):
@@ -1259,10 +1256,7 @@ def _should_merge_same_barcode_rescan(
     if _duplicate_scan_was_ignored(lines, duplicate_line_no):
         return True
 
-    if _session_has_progress_signals_between(lines, start_line_no, duplicate_line_no):
-        return False
-
-    return True
+    return not _session_has_progress_signals_between(lines, start_line_no, duplicate_line_no)
 
 
 def _extract_recording_sessions(
@@ -3096,27 +3090,9 @@ def _line_in_any_session(line_no: int, sessions: list[dict[str, Any]]) -> bool:
 
 
 def _to_local_date(value: object) -> date | None:
-    if not isinstance(value, datetime):
-        return None
-
     # 로그 날짜와 DB UTC 시각은 같은 배포 시간대로 연결한다.
-    local_tz = get_local_zone()
-
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(local_tz).date()
-
-
-def _to_local_datetime(value: object) -> datetime | None:
-    if not isinstance(value, datetime):
-        return None
-
-    # 로그 날짜와 DB UTC 시각은 같은 배포 시간대로 연결한다.
-    local_tz = get_local_zone()
-
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(local_tz)
+    local_dt = _to_local_datetime(value)
+    return local_dt.date() if local_dt else None
 
 
 def _build_phase2_scope_request_message(
