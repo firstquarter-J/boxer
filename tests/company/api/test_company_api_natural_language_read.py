@@ -222,6 +222,27 @@ class NaturalLanguageReadApiTests(unittest.TestCase):
         model.assert_not_called()
         self.loader.assert_not_called()
 
+    def test_recovery_guide_is_not_a_recovery_operation_even_with_a_barcode(self):
+        with (
+            patch("boxer.answering.AnswerEngine.answer") as model,
+            patch("boxer_company.knowledge.playbook_route._select_notion_references",
+                  return_value=[]) as guide,
+            self.make_client() as client,
+        ):
+            context = [self.context(f"{self.BARCODE} 영상 몇 개야?")]
+            for question in ("복구 방법은?", f"{self.BARCODE} 어제 영상 복구하는 법",
+                             f"{self.BARCODE} 2026년 5월 영상 복원 절차는?"):
+                response = self.post(client, question, routeGroup="knowledge", contextEntries=context)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["route"], "notion_playbook_qa")
+            # 읽기 권한만 준 호출자는 스레드의 바코드로도 실행 권한을 우회할 수 없다.
+            for group in ("knowledge", self.RAW_ROUTE):
+                response = self.post(client, "복구해 줘", routeGroup=group, contextEntries=context)
+                self.assertEqual(response.status_code, 403)
+            self.assertEqual(guide.call_count, 3)
+        model.assert_not_called()
+        self.loader.assert_not_called()
+
     def test_true_unmatched_and_bad_provider_output_have_distinct_outcomes(self):
         with (
             patch(

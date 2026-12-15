@@ -54,6 +54,7 @@ from boxer_company.assistant.routing.devices import (
 )
 from boxer_company.assistant.routing.files import (
     _is_recording_streaming_restore_request,
+    is_recording_recovery_guide,
 )
 from boxer_company.assistant.routing.knowledge import (
     _request_context_text,
@@ -869,7 +870,7 @@ def match_barcode_query_route(
         return "barcode_pink_classification_reason"
     if _is_barcode_validation_status_request(question, barcode):
         return "barcode_validation_status"
-    if _is_recording_streaming_restore_request(question, barcode):
+    if is_recording_recovery_guide(question) or _is_recording_streaming_restore_request(question, barcode):
         return None
     if _is_barcode_video_count_request(question, barcode):
         return "barcode_video_count"
@@ -1193,7 +1194,7 @@ def _build_structured_query_match(
     question = request.question
     # 사례 속 병원과 날짜는 조회 조건이 아니다. 사용 정책은 날짜 parser보다
     # 먼저 문서 경로에 양보해 연월이나 항목 번호가 형식 오류를 만들지 않게 한다.
-    if looks_like_barcode_policy_question(question):
+    if looks_like_barcode_policy_question(question) or is_recording_recovery_guide(question):
         return None
     barcode = resolve_assistant_request_scope(request).barcode
     if _is_recording_streaming_restore_request(question, barcode):

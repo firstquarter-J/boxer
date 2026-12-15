@@ -17,6 +17,7 @@ from boxer_company.assistant.routing.devices import (
     _extract_device_name_for_diagnostic_freeform,
     _has_device_diagnostic_network_hint,
 )
+from boxer_company.assistant.routing.files import is_recording_recovery_guide
 from boxer_company.team.aliases import matches_team_member_alias
 
 _NOTION_QUESTION_TOKENS = (
@@ -418,7 +419,7 @@ def looks_like_notion_playbook_question(question: str) -> bool:
     text = (question or "").strip()
     if not text or _looks_like_thread_answer_instruction(text):
         return False
-    return looks_like_barcode_policy_question(text) or any(
+    return is_recording_recovery_guide(text) or looks_like_barcode_policy_question(text) or any(
         token in text for token in _NOTION_QUESTION_TOKENS
     )
 
