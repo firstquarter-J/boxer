@@ -9,7 +9,7 @@ import re
 from typing import Any, Callable, Mapping, Sequence
 
 from boxer.core import settings as core_settings
-from boxer_company.common.formatting import _display_value
+from boxer_company.common.formatting import _display_value, _positive_int
 from boxer.retrieval.connectors.db import _create_db_connection
 from boxer_company.config import settings as company_settings
 from boxer_company.devices.routes.alert_action import (
@@ -1448,7 +1448,7 @@ def _collect_alert_updates(
         if fingerprint not in current and last_alerted and now - last_alerted < reminder:
             next_alerts[fingerprint] = previous
 
-    for fingerprint, item in current.items():
+    for fingerprint in current:
         previous = previous_alerts.get(fingerprint, {})
         last_alerted = _parse_datetime(previous.get("lastAlertedAt"))
         pending = previous_pending.get(fingerprint, {})
@@ -1458,16 +1458,11 @@ def _collect_alert_updates(
         should_deliver = delivery_enabled and (reminder_due or (not last_alerted and confirmed))
         if should_deliver:
             alertable.add(fingerprint)
+        if should_deliver or last_alerted:
+            # 재알림 대기 중에도 마지막 관측 시각과 횟수만 갱신한다.
             next_alerts[fingerprint] = {
                 "firstAlertedAt": str(previous.get("firstAlertedAt") or now_text),
-                "lastAlertedAt": now_text,
-                "lastSeenAt": now_text,
-                "count": max(0, int(previous.get("count") or 0)) + 1,
-            }
-        elif last_alerted:
-            next_alerts[fingerprint] = {
-                "firstAlertedAt": str(previous.get("firstAlertedAt") or now_text),
-                "lastAlertedAt": str(previous.get("lastAlertedAt") or ""),
+                "lastAlertedAt": now_text if should_deliver else str(previous.get("lastAlertedAt") or ""),
                 "lastSeenAt": now_text,
                 "count": max(0, int(previous.get("count") or 0)) + 1,
             }
@@ -2547,14 +2542,6 @@ def _parse_datetime(value: Any) -> datetime | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return _coerce_daily_device_round_now(parsed)
-
-
-def _positive_int(value: Any) -> int | None:
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return None
-    return number if number > 0 else None
 
 
 def _text(value: Any) -> str:
