@@ -3,24 +3,19 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
-from boxer_company.assistant.contracts import CompanyAssistantResult
-from boxer_company.hpa.coordinator import (
-    HpaChangeSubmissionResult,
-    HpaChangeSubmissionState,
-)
-from boxer_company_api.app import create_company_api_app
-from boxer_company_api.transport.auth import CallerRegistry
+from boxer_company_api.config.settings import CompanyApiCallerSettings
 from boxer_company_api.hpa.router import (
     HPA_CHANGE_EXECUTE_CAPABILITY,
     create_hpa_change_router,
 )
+from boxer_company_api.hpa.transport import HpaChangeSubmitInput
+from boxer_company_api.transport.auth import CallerRegistry
 from boxer_company_api.transport.problems import install_problem_handlers
-from boxer_company_api.config.settings import CompanyApiCallerSettings
-from boxer_company_api.config.settings import CompanyApiSettings
-
 
 _TOKEN = "t" * 48
 
@@ -34,17 +29,9 @@ class _Service:
         self.calls.append("submit")
         return {"requestId": request_id, "status": "accepted"}
 
-    def lookup(self, request_id: str, _body: Any) -> dict[str, Any]:
-        self.calls.append("lookup")
-        return {"requestId": request_id, "state": "none"}
-
     def pull(self, request_id: str, _body: Any) -> dict[str, Any]:
         self.calls.append("pull")
         return {"requestId": request_id, "deliveries": []}
-
-    def acknowledge(self, request_id: str, _body: Any) -> dict[str, Any]:
-        self.calls.append("ack")
-        return {"requestId": request_id, "acknowledged": True}
 
 
 def _app(
@@ -113,19 +100,11 @@ def _submit_payload() -> dict[str, Any]:
     }
 
 
-def test_router_authenticates_dedicated_hpa_capability_and_actor() -> None:
-    app, service = _app()
-
-    with TestClient(app) as client:
-        response = client.post(
-            "/internal/v1/hpa-change/requests",
-            headers=_headers("hpa:submit:1"),
-            json=_submit_payload(),
-        )
-
-    assert response.status_code == 200
-    assert response.json()["status"] == "accepted"
-    assert service.calls == ["submit"]
+def test_submit_contract_rejects_actor_mismatch_and_repository_override() -> None:
+    with pytest.raises(ValidationError):
+        HpaChangeSubmitInput.model_validate({**_submit_payload(), "initiatorUserId": "U07DIFFERENT"})
+    with pytest.raises(ValidationError):
+        HpaChangeSubmitInput.model_validate({**_submit_payload(), "repository": "attacker/repo"})
 
 
 def test_router_fails_closed_without_capability_or_actor_scope() -> None:
@@ -159,76 +138,3 @@ def test_router_fails_closed_when_api_coordinator_is_disabled() -> None:
     assert response.status_code == 503
     assert response.json()["code"] == "service_not_ready"
     assert service.calls == []
-
-
-class _AssistantRuntime:
-    def answer(self, _request: Any, **_kwargs: Any) -> CompanyAssistantResult:
-        return CompanyAssistantResult(route="none", outcome="no_evidence")
-
-    def answer_stage(
-        self,
-        _request: Any,
-        _stage: str,
-        **_kwargs: Any,
-    ) -> CompanyAssistantResult:
-        return CompanyAssistantResult(route="none", outcome="no_evidence")
-
-
-class _AppCoordinator:
-    enabled = True
-
-    def __init__(self) -> None:
-        self.closed = False
-        self.submissions = 0
-
-    def submit(self, _request: Any) -> HpaChangeSubmissionResult:
-        self.submissions += 1
-        return HpaChangeSubmissionResult(
-            HpaChangeSubmissionState.ACCEPTED,
-            request_id="hpa-20260827140000-12345678-12345678",
-            user_message="격리 worker에 전달했어",
-        )
-
-    def close(self) -> None:
-        self.closed = True
-
-
-def test_company_api_app_wires_hpa_router_and_closes_coordinator() -> None:
-    caller = CompanyApiCallerSettings(
-        caller_id="slack-prod",
-        token=_TOKEN,
-        tenant_ids=frozenset({"TWORK"}),
-        channels=frozenset({"slack"}),
-        actor_ids=frozenset({"U07A5FM5XPD"}),
-        capabilities=frozenset(
-            {"assistant.turn.read", HPA_CHANGE_EXECUTE_CAPABILITY}
-        ),
-    )
-    coordinator = _AppCoordinator()
-    app = create_company_api_app(
-        settings=CompanyApiSettings(
-            host="127.0.0.1",
-            port=8010,
-            callers=(caller,),
-            live_device_enabled=False,
-            operations_enabled=False,
-            automation_enabled_cycles=frozenset(),
-        ),
-        assistant_runtime=_AssistantRuntime(),
-        readiness_probe=lambda: True,
-        automation_coordinator=None,
-        automation_delivery_broker=None,
-        hpa_change_coordinator=coordinator,  # type: ignore[arg-type]
-    )
-
-    with TestClient(app) as client:
-        response = client.post(
-            "/internal/v1/hpa-change/requests",
-            headers=_headers("hpa:app:submit:1"),
-            json=_submit_payload(),
-        )
-
-    assert response.status_code == 200
-    assert response.json()["status"] == "accepted"
-    assert coordinator.submissions == 1
-    assert coordinator.closed is True

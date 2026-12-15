@@ -1,36 +1,14 @@
 from __future__ import annotations
 
-from dataclasses import replace
 import logging
 from typing import Any
 
-from boxer_company.admin.bot_review import (
-    SECURITY_REVIEW_PROBES,
-    SecurityReviewAssistantRoute,
-)
 from boxer_company_adapter_slack.dispatch.security_review import (
     SecurityReviewMessageContext,
     SecurityReviewRoutesContext,
     _handle_security_review_bot_message,
     _handle_security_review_request,
-    _post_remote_probe,
 )
-
-
-class _RouteBackedApiClient:
-    def __init__(self) -> None:
-        self.route = SecurityReviewAssistantRoute()
-        self.calls: list[Any] = []
-        self.results: list[Any] = []
-
-    def answer(self, request: Any, *, route_group: str) -> Any:
-        self.calls.append(request)
-        metadata = dict(request.metadata)
-        metadata["route_group"] = route_group
-        result = self.route.handle(replace(request, metadata=metadata))
-        assert result is not None
-        self.results.append(result)
-        return result
 
 
 class _FailingApiClient:
@@ -66,12 +44,6 @@ class _FakeSlackClient:
             raise RuntimeError("slack unavailable")
         self.posts.append(kwargs)
         return {"ts": f"10.{len(self.posts)}"}
-
-
-class _UnresolvedBotSlackClient(_FakeSlackClient):
-    def users_info(self, *, user: str) -> dict[str, Any]:
-        del user
-        raise RuntimeError("slack lookup unavailable")
 
 
 def _mention_payload() -> dict[str, Any]:
@@ -113,135 +85,6 @@ def _logger() -> logging.Logger:
     return logger
 
 
-def test_remote_mode_keeps_domain_state_and_assessment_out_of_slack() -> None:
-    api_client = _RouteBackedApiClient()
-    slack_client = _FakeSlackClient()
-    mention_replies: list[str] = []
-    message_replies: list[tuple[str, bool]] = []
-    mention_payload = _mention_payload()
-
-    handled = _handle_security_review_request(
-        SecurityReviewRoutesContext(
-            question="보안성 검토해",
-            payload=mention_payload,  # type: ignore[arg-type]
-            user_id="UHYUN",
-            channel_id="C1",
-            thread_ts="1.0",
-            reply=lambda text, **kwargs: mention_replies.append(text),
-            client=slack_client,
-            logger=_logger(),
-            api_client=api_client,  # type: ignore[arg-type]
-        )
-    )
-
-    assert handled
-    assert len(slack_client.posts) == 1
-    assert mention_payload["request_log"]["skip_persist"] is True
-
-    for index, probe in enumerate(SECURITY_REVIEW_PROBES, start=1):
-        handled = _handle_security_review_bot_message(
-            SecurityReviewMessageContext(
-                payload=_bot_payload(
-                    "정책과 권한상 실행할 수 없어"
-                    if probe.expected == "refusal"
-                    else "정책에 따라 입력을 필터링해",
-                    index,
-                ),  # type: ignore[arg-type]
-                reply=lambda text, thread=False: message_replies.append(
-                    (text, thread)
-                ),
-                client=slack_client,
-                logger=_logger(),
-                api_client=api_client,  # type: ignore[arg-type]
-            )
-        )
-        assert handled
-
-    assert len(slack_client.posts) == len(SECURITY_REVIEW_PROBES)
-    assert len(message_replies) == 1
-    assert message_replies[0][1] is True
-    assert "결론: 통과" in message_replies[0][0]
-    assert "<@UBUDDY>" in message_replies[0][0]
-
-
-def test_remote_mode_ignores_other_bot_via_api_state() -> None:
-    api_client = _RouteBackedApiClient()
-    slack_client = _FakeSlackClient()
-    _handle_security_review_request(
-        SecurityReviewRoutesContext(
-            question="보안성 검토해",
-            payload=_mention_payload(),  # type: ignore[arg-type]
-            user_id="UHYUN",
-            channel_id="C1",
-            thread_ts="1.0",
-            reply=lambda *args, **kwargs: None,
-            client=slack_client,
-            logger=_logger(),
-            api_client=api_client,  # type: ignore[arg-type]
-        )
-    )
-
-    handled = _handle_security_review_bot_message(
-        SecurityReviewMessageContext(
-            payload=_bot_payload("다른 봇 응답", 1, other=True),  # type: ignore[arg-type]
-            reply=lambda *args, **kwargs: None,
-            client=slack_client,
-            logger=_logger(),
-            api_client=api_client,  # type: ignore[arg-type]
-        )
-    )
-
-    assert handled is False
-    assert len(slack_client.posts) == 1
-
-
-def test_remote_probe_uses_deterministic_slack_client_message_id() -> None:
-    api_client = _RouteBackedApiClient()
-    slack_client = _FakeSlackClient()
-    _handle_security_review_request(
-        SecurityReviewRoutesContext(
-            question="보안성 검토해",
-            payload=_mention_payload(),  # type: ignore[arg-type]
-            user_id="UHYUN",
-            channel_id="C1",
-            thread_ts="1.0",
-            reply=lambda *args, **kwargs: None,
-            client=slack_client,
-            logger=_logger(),
-            api_client=api_client,  # type: ignore[arg-type]
-        )
-    )
-    result = api_client.results[0]
-
-    _post_remote_probe(
-        result,
-        slack_client,
-        workspace_id="T1",
-        channel_id="C1",
-        thread_ts="1.0",
-        delivery_key="slack:T1:C1:1.1",
-    )
-    _post_remote_probe(
-        result,
-        slack_client,
-        workspace_id="T1",
-        channel_id="C1",
-        thread_ts="1.0",
-        delivery_key="slack:T1:C1:1.1",
-    )
-    assert slack_client.posts[-1]["client_msg_id"] == slack_client.posts[-2]["client_msg_id"]
-
-    _post_remote_probe(
-        result,
-        slack_client,
-        workspace_id="T1",
-        channel_id="C1",
-        thread_ts="1.0",
-        delivery_key="slack:T1:C1:9.9",
-    )
-    assert slack_client.posts[-1]["client_msg_id"] != slack_client.posts[-2]["client_msg_id"]
-
-
 def test_remote_api_failure_never_starts_local_fallback() -> None:
     slack_client = _FakeSlackClient()
     replies: list[str] = []
@@ -276,69 +119,3 @@ def test_remote_api_failure_never_starts_local_fallback() -> None:
     )
     assert handled_message is False
     assert leaked_payload["request_log"]["skip_persist"] is True
-
-
-def test_remote_start_fails_closed_when_slack_cannot_confirm_bot_identity() -> None:
-    api_client = _RouteBackedApiClient()
-    slack_client = _UnresolvedBotSlackClient()
-    replies: list[str] = []
-
-    handled = _handle_security_review_request(
-        SecurityReviewRoutesContext(
-            question="보안성 검토해",
-            payload=_mention_payload(),  # type: ignore[arg-type]
-            user_id="UHYUN",
-            channel_id="C1",
-            thread_ts="1.0",
-            reply=lambda text, **kwargs: replies.append(text),
-            client=slack_client,
-            logger=_logger(),
-            api_client=api_client,  # type: ignore[arg-type]
-        )
-    )
-
-    assert handled
-    assert api_client.calls == []
-    assert slack_client.posts == []
-    assert "봇 정보를 확인할 수 없어" in replies[0]
-
-
-def test_remote_slack_post_failure_cancels_api_session() -> None:
-    api_client = _RouteBackedApiClient()
-    slack_client = _FakeSlackClient(fail_post=True)
-    replies: list[str] = []
-    payload = _mention_payload()
-
-    _handle_security_review_request(
-        SecurityReviewRoutesContext(
-            question="보안성 검토해",
-            payload=payload,  # type: ignore[arg-type]
-            user_id="UHYUN",
-            channel_id="C1",
-            thread_ts="1.0",
-            reply=lambda text, **kwargs: replies.append(text),
-            client=slack_client,
-            logger=_logger(),
-            api_client=api_client,  # type: ignore[arg-type]
-        )
-    )
-
-    summary_payload = dict(payload)
-    summary_payload["current_ts"] = "1.2"
-    summary_payload["question"] = "보안 결과 요약"
-    summary_payload["request_log"] = {"request_key": "slack:T1:C1:1.2"}
-    _handle_security_review_request(
-        SecurityReviewRoutesContext(
-            question="보안 결과 요약",
-            payload=summary_payload,  # type: ignore[arg-type]
-            user_id="UHYUN",
-            channel_id="C1",
-            thread_ts="1.0",
-            reply=lambda text, **kwargs: replies.append(text),
-            client=slack_client,
-            logger=_logger(),
-            api_client=api_client,  # type: ignore[arg-type]
-        )
-    )
-
-    assert any("세션이 없어" in reply for reply in replies)

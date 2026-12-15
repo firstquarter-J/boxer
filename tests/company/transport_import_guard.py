@@ -2,7 +2,6 @@
 
 import sys
 
-
 _EXECUTION_MODULES = (
     "anthropic",
     "boto3",

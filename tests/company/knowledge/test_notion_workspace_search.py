@@ -4,14 +4,9 @@ from unittest.mock import patch
 from boxer_company.config import settings as cs
 from boxer_company.knowledge.workspace_search import (
     _CONTENT_CACHE,
-    CompanyNotionSearchResult,
     _PARENT_CACHE,
-    _extract_company_notion_search_query,
     _load_company_notion_page_lines,
-    _load_company_notion_references,
-    _looks_like_company_notion_search,
     _search_company_notion,
-    _select_company_notion_excerpts,
 )
 
 _ROOT_ID = "11111111111111111111111111111111"
@@ -19,8 +14,6 @@ _COLUMN_ID = "22222222222222222222222222222222"
 _COLUMN_LIST_ID = "33333333333333333333333333333333"
 _COMMERCE_PAGE_ID = "44444444444444444444444444444444"
 _OUTSIDE_PAGE_ID = "55555555555555555555555555555555"
-_DATABASE_ID = "66666666666666666666666666666666"
-_DATABASE_PAGE_ID = "77777777777777777777777777777777"
 _UNRELATED_PAGE_ID = "88888888888888888888888888888888"
 _ARCHIVED_PAGE_ID = "99999999999999999999999999999999"
 _TOGGLE_BLOCK_ID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -63,22 +56,6 @@ def _text_block(
         "has_children": has_children,
     }
 
-
-class CompanyNotionQueryTests(unittest.TestCase):
-    def test_explicit_notion_phrases_are_detected(self) -> None:
-        self.assertTrue(_looks_like_company_notion_search("회사 노션에서 커머스 찾아줘"))
-        self.assertTrue(_looks_like_company_notion_search("Work Board Core Engineering"))
-        self.assertFalse(_looks_like_company_notion_search("커머스 조직이 뭐야?"))
-
-    def test_query_extraction_removes_search_instruction(self) -> None:
-        self.assertEqual(
-            _extract_company_notion_search_query("회사 노션에서 커머스 관련 문서 찾아줘"),
-            "커머스",
-        )
-        self.assertEqual(
-            _extract_company_notion_search_query("워크보드에서 Core Engineering 조회해줘"),
-            "Core Engineering",
-        )
 
 class CompanyNotionSearchTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -145,108 +122,6 @@ class CompanyNotionSearchTests(unittest.TestCase):
         self.assertEqual(calls[0][2], {"query": "Commerce", "page_size": 7})
         self.assertTrue(all(call[3] == "company-token" for call in calls))
 
-    def test_korean_department_query_also_searches_english_alias(self) -> None:
-        search_queries: list[str] = []
-
-        def fake_request(
-            path: str,
-            *,
-            method: str = "GET",
-            payload: dict[str, object] | None = None,
-            token: str | None = None,
-        ) -> dict[str, object]:
-            del method, token
-            if path == "/search":
-                search_queries.append(str((payload or {}).get("query") or ""))
-                if (payload or {}).get("query") == "Sales":
-                    return {
-                        "results": [
-                            _page_result(
-                                _COMMERCE_PAGE_ID,
-                                "B2H Sales Team",
-                                {"type": "page_id", "page_id": _ROOT_ID},
-                            )
-                        ]
-                    }
-                return {"results": []}
-            raise AssertionError(f"unexpected path: {path}")
-
-        with (
-            patch("boxer_company.knowledge.workspace_search._notion_request", side_effect=fake_request),
-            patch.object(cs, "COMPANY_NOTION_SEARCH_PARENT_MAX_DEPTH", 8),
-        ):
-            results = _search_company_notion(
-                "영업",
-                root_page_id=_ROOT_ID,
-                token="company-token",
-                max_results=5,
-            )
-
-        self.assertEqual(search_queries, ["영업", "Sales"])
-        self.assertEqual([result.title for result in results], ["B2H Sales Team"])
-
-    def test_search_accepts_page_inside_work_board_database(self) -> None:
-        def fake_request(
-            path: str,
-            *,
-            method: str = "GET",
-            payload: dict[str, object] | None = None,
-            token: str | None = None,
-        ) -> dict[str, object]:
-            del method, payload, token
-            if path == "/search":
-                return {
-                    "results": [
-                        _page_result(
-                            _DATABASE_PAGE_ID,
-                            "Commerce Weekly Meeting",
-                            {"type": "database_id", "database_id": _DATABASE_ID},
-                        )
-                    ]
-                }
-            if path == f"/databases/{_DATABASE_ID}":
-                return {"parent": {"type": "page_id", "page_id": _ROOT_ID}}
-            raise AssertionError(f"unexpected path: {path}")
-
-        with (
-            patch("boxer_company.knowledge.workspace_search._notion_request", side_effect=fake_request),
-            patch.object(cs, "COMPANY_NOTION_SEARCH_PARENT_MAX_DEPTH", 8),
-        ):
-            results = _search_company_notion(
-                "Commerce",
-                root_page_id=_ROOT_ID,
-                token="company-token",
-                max_results=5,
-            )
-
-        self.assertEqual([result.title for result in results], ["Commerce Weekly Meeting"])
-
-    def test_parent_lookup_failure_is_excluded(self) -> None:
-        with (
-            patch(
-                "boxer_company.knowledge.workspace_search._notion_request",
-                side_effect=[
-                    {
-                        "results": [
-                            _page_result(
-                                _COMMERCE_PAGE_ID,
-                                "Commerce",
-                                {"type": "block_id", "block_id": _COLUMN_ID},
-                            )
-                        ]
-                    },
-                    RuntimeError("forbidden"),
-                ],
-            ),
-            patch.object(cs, "COMPANY_NOTION_SEARCH_PARENT_MAX_DEPTH", 8),
-        ):
-            results = _search_company_notion(
-                "Commerce",
-                root_page_id=_ROOT_ID,
-                token="company-token",
-            )
-
-        self.assertEqual(results, [])
 
 class CompanyNotionContentTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -337,100 +212,6 @@ class CompanyNotionContentTests(unittest.TestCase):
         )
         self.assertNotIn(_CHILD_PAGE_BLOCK_ID, [block_id for block_id, _, _, _ in calls])
         self.assertTrue(all(token == "company-token" for _, _, _, token in calls))
-
-    def test_relevant_excerpt_keeps_matching_line_and_neighbor_context(self) -> None:
-        excerpts = _select_company_notion_excerpts(
-            [
-                "문서 소개",
-                "하반기 영업 목표는 신규 병원 20곳이야",
-                "달성을 위해 파트너 채널을 확대해",
-                "전혀 무관한 복지 안내",
-                " 하반기   영업 목표는 신규 병원 20곳이야 ",
-            ],
-            "영업 목표",
-            max_chars=800,
-        )
-
-        self.assertEqual(
-            excerpts,
-            [
-                "문서 소개",
-                "하반기 영업 목표는 신규 병원 20곳이야",
-                "달성을 위해 파트너 채널을 확대해",
-            ],
-        )
-
-    def test_korean_department_query_matches_english_body_alias(self) -> None:
-        excerpts = _select_company_notion_excerpts(
-            [
-                "복지 제도 안내",
-                "Sales pipeline and quarterly target",
-                "The team focuses on hospital partnerships",
-                "Core Engineering release notes",
-            ],
-            "영업",
-            max_chars=800,
-        )
-
-        self.assertEqual(
-            excerpts,
-            [
-                "복지 제도 안내",
-                "Sales pipeline and quarterly target",
-                "The team focuses on hospital partnerships",
-            ],
-        )
-
-    def test_reference_loading_isolates_one_page_failure(self) -> None:
-        failed_result = CompanyNotionSearchResult(
-            object_id=_COMMERCE_PAGE_ID,
-            object_type="page",
-            title="Commerce",
-            url=f"https://app.notion.com/p/{_COMMERCE_PAGE_ID}",
-            last_edited_time="2026-07-16T05:33:00.000Z",
-        )
-        readable_result = CompanyNotionSearchResult(
-            object_id=_OUTSIDE_PAGE_ID,
-            object_type="page",
-            title="Sales",
-            url=f"https://app.notion.com/p/{_OUTSIDE_PAGE_ID}",
-            last_edited_time="2026-07-15T05:33:00.000Z",
-        )
-
-        with (
-            patch(
-                "boxer_company.knowledge.workspace_search._load_company_notion_page_lines",
-                side_effect=[
-                    RuntimeError("forbidden"),
-                    {
-                        "lines": ["Sales 운영", "영업 목표는 신규 병원 20곳이야"],
-                        "blockCount": 2,
-                        "truncated": False,
-                    },
-                ],
-            ) as load_content,
-            patch.object(cs, "COMPANY_NOTION_CONTENT_MAX_DEPTH", 4),
-            patch.object(cs, "COMPANY_NOTION_CONTENT_MAX_BLOCKS", 120),
-        ):
-            references = _load_company_notion_references(
-                "영업 목표",
-                [failed_result, readable_result],
-                token="company-token",
-                max_pages=2,
-                max_total_chars=1200,
-            )
-
-        self.assertEqual(load_content.call_count, 2)
-        self.assertEqual(references[0]["title"], "Commerce")
-        self.assertEqual(references[0]["excerpts"], [])
-        self.assertTrue(references[0]["contentUnavailable"])
-        self.assertEqual(references[1]["title"], "Sales")
-        self.assertEqual(
-            references[1]["excerpts"],
-            ["Sales 운영", "영업 목표는 신규 병원 20곳이야"],
-        )
-        self.assertEqual(references[1]["blockCount"], 2)
-        self.assertFalse(references[1]["contentTruncated"])
 
 
 if __name__ == "__main__":

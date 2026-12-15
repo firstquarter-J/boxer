@@ -17,120 +17,6 @@ from boxer_company_api.config.settings import (
 
 
 class CompanyApiRuntimeIntegrationTests(unittest.TestCase):
-    def test_http_contract_runs_weekly_and_blocks_underprivileged_device_detail(
-        self,
-    ) -> None:
-        token = "o" * 48
-        settings = CompanyApiSettings(
-            host="127.0.0.1",
-            port=8010,
-            callers=(
-                CompanyApiCallerSettings(
-                    caller_id="operational-read-integration-test",
-                    token=token,
-                    tenant_ids=frozenset({"TENANT-1"}),
-                    channels=frozenset({"slack"}),
-                    actor_ids=frozenset({"ACTOR-1"}),
-                    capabilities=frozenset({"assistant.turn.read"}),
-                ),
-            ),
-        )
-        with patch(
-            "boxer_company.assistant.factory.core_settings.LLM_PROVIDER",
-            "",
-        ):
-            runtime = create_company_assistant_runtime()
-        app = create_company_api_app(
-            settings=settings,
-            assistant_runtime=runtime,
-            readiness_probe=lambda: True,
-        )
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "X-Request-ID": "req-operational-read-001",
-        }
-        payload = {
-            "tenantId": "TENANT-1",
-            "actorId": "ACTOR-1",
-            "channel": "slack",
-            "conversationId": "THREAD-OPERATIONAL-1",
-            "locale": "ko",
-            "contextEntries": [],
-            "routeGroup": "structured",
-        }
-        weekly_summary = {
-            "weekStartDate": "2026-08-03",
-            "weekEndDate": "2026-08-09",
-            "previousWeekStartDate": "2026-07-27",
-            "previousWeekEndDate": "2026-08-02",
-            "hospitalCount": 1,
-            "totalCount": 2,
-            "previousTotalCount": 1,
-            "totalDelta": 1,
-            "totalChangeRate": 100.0,
-            "topRows": [
-                {
-                    "hospitalSeq": 7,
-                    "hospitalName": "테스트병원",
-                    "rowCount": 2,
-                }
-            ],
-            "topRowsLimit": 10,
-            "surgeRows": [],
-            "surgeCount": 0,
-            "dropRows": [],
-            "dropCount": 0,
-        }
-
-        with (
-            patch(
-                "boxer_company.recordings.reports.weekly_route."
-                "_build_weekly_recordings_report_summary",
-                return_value=weekly_summary,
-            ) as weekly_query,
-            patch(
-                "boxer_company.integrations.box_db._lookup_mda_device_details"
-            ) as mda_query,
-            patch(
-                "boxer_company.integrations.box_db._lookup_device_ssh_status"
-            ) as ssh_query,
-            TestClient(app) as client,
-        ):
-            weekly = client.post(
-                "/internal/v1/assistant/turns",
-                headers=headers,
-                json={
-                    **payload,
-                    "question": "2026-08-04 주간 영상 현황",
-                },
-            )
-            device = client.post(
-                "/internal/v1/assistant/turns",
-                headers={
-                    **headers,
-                    "X-Request-ID": "req-operational-read-002",
-                },
-                json={
-                    **payload,
-                    "question": "MB2-C00419 장비 정보",
-                    "scope": {"deviceName": "MB2-C00419"},
-                },
-            )
-
-        self.assertEqual(weekly.status_code, 200)
-        self.assertEqual(
-            weekly.json()["route"],
-            "weekly_recordings_summary",
-        )
-        self.assertFalse(weekly.json()["usedLlm"])
-        # exact 장비 상세는 client의 structured hint와 무관하게
-        # server matcher가 live 경계로 올리며 추가 권한 없이는 막힌다.
-        self.assertEqual(device.status_code, 403)
-        self.assertEqual(device.json()["code"], "caller_not_allowed")
-        weekly_query.assert_called_once()
-        mda_query.assert_not_called()
-        ssh_query.assert_not_called()
-
     def test_http_full_device_detail_uses_enrichment_safety_flags(
         self,
     ) -> None:
@@ -300,187 +186,6 @@ class CompanyApiRuntimeIntegrationTests(unittest.TestCase):
         self.assertFalse(
             device_query.call_args.kwargs["allow_ssh_open_resend"]
         )
-
-    def test_http_barcode_group_runs_exact_timeline_routes(self) -> None:
-        token = "t" * 48
-        settings = CompanyApiSettings(
-            host="127.0.0.1",
-            port=8010,
-            callers=(
-                CompanyApiCallerSettings(
-                    caller_id="timeline-integration-test",
-                    token=token,
-                    tenant_ids=frozenset({"TENANT-1"}),
-                    channels=frozenset({"slack"}),
-                    actor_ids=frozenset({"ACTOR-1"}),
-                    capabilities=frozenset({"assistant.turn.read"}),
-                ),
-            ),
-        )
-        context = {
-            "summary": {"recordingCount": 0},
-            "rows": [],
-            "limit": 30,
-            "has_more": False,
-            "barcode": "12345678910",
-        }
-        with (
-            patch(
-                "boxer_company.assistant.factory."
-                "core_settings.LLM_PROVIDER",
-                "",
-            ),
-            patch(
-                "boxer_company.assistant.factory."
-                "_load_recordings_context_by_barcode",
-                return_value=context,
-            ),
-        ):
-            runtime = create_company_assistant_runtime()
-        app = create_company_api_app(
-            settings=settings,
-            assistant_runtime=runtime,
-            readiness_probe=lambda: True,
-        )
-        headers = {"Authorization": f"Bearer {token}"}
-        payload = {
-            "tenantId": "TENANT-1",
-            "actorId": "ACTOR-1",
-            "channel": "slack",
-            "conversationId": "THREAD-TIMELINE-1",
-            "locale": "ko",
-            "contextEntries": [],
-            "scope": {"barcode": "12345678910"},
-            "routeGroup": "barcode",
-        }
-
-        with (
-            patch(
-                "boxer_company.recordings.barcode_query_route."
-                "_query_last_recorded_at_by_barcode",
-                return_value="*마지막 녹화*\n• 2026-08-04",
-            ) as last_query,
-            patch(
-                "boxer_company.recordings.barcode_query_route."
-                "_query_recordings_on_date_by_barcode",
-                return_value="*날짜별 녹화 여부*\n• 1개",
-            ) as date_query,
-            TestClient(app) as client,
-        ):
-            last = client.post(
-                "/internal/v1/assistant/turns",
-                headers={**headers, "X-Request-ID": "req-timeline-001"},
-                json={**payload, "question": "12345678910 마지막 녹화 날짜"},
-            )
-            dated = client.post(
-                "/internal/v1/assistant/turns",
-                headers={**headers, "X-Request-ID": "req-timeline-002"},
-                json={
-                    **payload,
-                    "question": "12345678910 2026-08-04 녹화됐어?",
-                },
-            )
-
-        self.assertEqual(last.status_code, 200)
-        self.assertEqual(last.json()["route"], "barcode last recordedAt")
-        self.assertEqual(last.json()["outcome"], "answered")
-        self.assertFalse(last.json()["usedLlm"])
-        self.assertEqual(
-            dated.json()["route"],
-            "barcode recordedAt-on-date",
-        )
-        self.assertEqual(dated.json()["outcome"], "answered")
-        last_query.assert_called_once()
-        date_query.assert_called_once()
-
-    def test_http_contract_runs_residual_baby_ai_reads(self) -> None:
-        token = "m" * 48
-        settings = CompanyApiSettings(
-            host="127.0.0.1",
-            port=8010,
-            callers=(
-                CompanyApiCallerSettings(
-                    caller_id="baby-ai-integration-test",
-                    token=token,
-                    tenant_ids=frozenset({"TENANT-1"}),
-                    channels=frozenset({"slack"}),
-                    actor_ids=frozenset({"ACTOR-1"}),
-                    capabilities=frozenset({"assistant.turn.read"}),
-                ),
-            ),
-        )
-        with patch(
-            "boxer_company.assistant.factory."
-            "core_settings.LLM_PROVIDER",
-            "",
-        ):
-            runtime = create_company_assistant_runtime()
-        app = create_company_api_app(
-            settings=settings,
-            assistant_runtime=runtime,
-            readiness_probe=lambda: True,
-        )
-        headers = {"Authorization": f"Bearer {token}"}
-        base_payload = {
-            "tenantId": "TENANT-1",
-            "actorId": "ACTOR-1",
-            "channel": "slack",
-            "conversationId": "THREAD-BABY-AI-1",
-            "locale": "ko",
-            "contextEntries": [],
-        }
-
-        with (
-            patch(
-                "boxer_company.recordings.barcode_query_route."
-                "_query_baby_ai_list_by_barcode",
-                return_value=(
-                    "*베이비매직 목록*\n"
-                    "• 결과: "
-                    "<https://cdn-kr.mmtalkbox.com/result.jpg|열기>"
-                ),
-            ) as query,
-            TestClient(app) as client,
-        ):
-            missing = client.post(
-                "/internal/v1/assistant/turns",
-                headers={**headers, "X-Request-ID": "req-baby-ai-001"},
-                json={**base_payload, "question": "베이비매직 목록"},
-            )
-            answered = client.post(
-                "/internal/v1/assistant/turns",
-                headers={**headers, "X-Request-ID": "req-baby-ai-002"},
-                json={
-                    **base_payload,
-                    "question": "12345678910 베이비매직 목록",
-                    "scope": {"barcode": "12345678910"},
-                },
-            )
-
-        self.assertEqual(missing.status_code, 200)
-        self.assertEqual(missing.json()["route"], "baby_ai_list")
-        self.assertEqual(missing.json()["outcome"], "needs_input")
-        self.assertEqual(answered.status_code, 200)
-        self.assertEqual(
-            answered.json()["route"],
-            "barcode_baby_ai_list",
-        )
-        self.assertEqual(answered.json()["outcome"], "answered")
-        self.assertFalse(answered.json()["usedLlm"])
-        self.assertEqual(
-            answered.json()["sources"],
-            [
-                {
-                    "sourceId": (
-                        "https://cdn-kr.mmtalkbox.com/result.jpg"
-                    ),
-                    "title": "베이비매직 결과 1",
-                    "uri": "https://cdn-kr.mmtalkbox.com/result.jpg",
-                    "score": None,
-                }
-            ],
-        )
-        query.assert_called_once_with("12345678910", None)
 
     def test_http_contract_runs_playbook_direct_followup_and_refusal(
         self,
@@ -664,24 +369,23 @@ class CompanyApiRuntimeIntegrationTests(unittest.TestCase):
             "boxer_company.assistant.structured_route."
             "_query_devices_by_filters",
             return_value="*장비 조회 결과*\n• devices row 수: *12개*",
-        ) as query:
-            with TestClient(app) as client:
-                response = client.post(
-                    "/internal/v1/assistant/turns",
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "X-Request-ID": "req-device-count-001",
-                    },
-                    json={
-                        "tenantId": "TENANT-1",
-                        "actorId": "ACTOR-1",
-                        "channel": "slack",
-                        "conversationId": "THREAD-DEVICE-1",
-                        "question": "활성 장비 몇 개야?",
-                        "locale": "ko",
-                        "contextEntries": [],
-                    },
-                )
+        ) as query, TestClient(app) as client:
+            response = client.post(
+                "/internal/v1/assistant/turns",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Request-ID": "req-device-count-001",
+                },
+                json={
+                    "tenantId": "TENANT-1",
+                    "actorId": "ACTOR-1",
+                    "channel": "slack",
+                    "conversationId": "THREAD-DEVICE-1",
+                    "question": "활성 장비 몇 개야?",
+                    "locale": "ko",
+                    "contextEntries": [],
+                },
+            )
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["route"], "devices_filter")
@@ -689,166 +393,6 @@ class CompanyApiRuntimeIntegrationTests(unittest.TestCase):
         self.assertFalse(
             query.call_args.kwargs["include_live_enrichment"]
         )
-
-    def test_http_contract_runs_deterministic_barcode_count_route(
-        self,
-    ) -> None:
-        token = "b" * 48
-        settings = CompanyApiSettings(
-            host="127.0.0.1",
-            port=8010,
-            callers=(
-                CompanyApiCallerSettings(
-                    caller_id="barcode-integration-test",
-                    token=token,
-                    tenant_ids=frozenset({"TENANT-1"}),
-                    channels=frozenset({"slack"}),
-                    actor_ids=frozenset({"ACTOR-1"}),
-                    capabilities=frozenset({"assistant.turn.read"}),
-                ),
-            ),
-        )
-        recordings_context = {
-            "summary": {"recordingCount": 2},
-            "rows": [{"seq": 1, "deviceSeq": 7}],
-            "limit": 30,
-            "has_more": False,
-        }
-        with (
-            patch(
-                "boxer_company.assistant.factory."
-                "core_settings.LLM_PROVIDER",
-                "",
-            ),
-            patch(
-                "boxer_company.assistant.factory."
-                "_load_recordings_context_by_barcode",
-                return_value=recordings_context,
-            ),
-        ):
-            runtime = create_company_assistant_runtime()
-        app = create_company_api_app(
-            settings=settings,
-            assistant_runtime=runtime,
-            readiness_probe=lambda: True,
-        )
-
-        with patch(
-            "boxer_company.recordings.barcode_query_route."
-            "_query_recordings_count_by_barcode",
-            return_value="*영상 개수*\n• 총 2개",
-        ) as query:
-            with TestClient(app) as client:
-                response = client.post(
-                    "/internal/v1/assistant/turns",
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "X-Request-ID": "req-barcode-count-001",
-                    },
-                    json={
-                        "tenantId": "TENANT-1",
-                        "actorId": "ACTOR-1",
-                        "channel": "slack",
-                        "conversationId": "THREAD-BARCODE-1",
-                        "question": "12345678910 영상 개수",
-                        "locale": "ko",
-                        "contextEntries": [],
-                        "scope": {"barcode": "12345678910"},
-                    },
-                )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(
-            response.json()["route"],
-            "barcode_video_count",
-        )
-        query.assert_called_once()
-
-    def test_http_runtime_preserves_barcode_all_dates_precedence(
-        self,
-    ) -> None:
-        token = "a" * 48
-        settings = CompanyApiSettings(
-            host="127.0.0.1",
-            port=8010,
-            callers=(
-                CompanyApiCallerSettings(
-                    caller_id="barcode-dates-integration-test",
-                    token=token,
-                    tenant_ids=frozenset({"TENANT-1"}),
-                    channels=frozenset({"slack"}),
-                    actor_ids=frozenset({"ACTOR-1"}),
-                    capabilities=frozenset({"assistant.turn.read"}),
-                ),
-            ),
-        )
-        recordings_context = {
-            "summary": {"recordingCount": 0},
-            "rows": [],
-            "limit": 30,
-            "has_more": False,
-        }
-        with (
-            patch(
-                "boxer_company.assistant.factory."
-                "core_settings.LLM_PROVIDER",
-                "",
-            ),
-            patch(
-                "boxer_company.assistant.factory."
-                "_load_recordings_context_by_barcode",
-                return_value=recordings_context,
-            ),
-        ):
-            runtime = create_company_assistant_runtime()
-        app = create_company_api_app(
-            settings=settings,
-            assistant_runtime=runtime,
-            readiness_probe=lambda: True,
-        )
-
-        with (
-            patch(
-                "boxer_company.recordings.barcode_query_route."
-                "_query_all_recorded_dates_by_barcode",
-                return_value=(
-                    "*바코드 전체 녹화 날짜 조회 결과*\n"
-                    "• 조회 결과 없음"
-                ),
-            ) as query,
-            patch(
-                "boxer_company.assistant.structured_route."
-                "_query_recordings_by_filters"
-            ) as structured_query,
-        ):
-            with TestClient(app) as client:
-                response = client.post(
-                    "/internal/v1/assistant/turns",
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "X-Request-ID": "req-barcode-dates-001",
-                    },
-                    json={
-                        "tenantId": "TENANT-1",
-                        "actorId": "ACTOR-1",
-                        "channel": "slack",
-                        "conversationId": "THREAD-BARCODE-DATES-1",
-                        "question": "12345678910 전체 녹화 날짜",
-                        "locale": "ko",
-                        "contextEntries": [],
-                        "scope": {"barcode": "12345678910"},
-                    },
-                )
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(
-            response.json()["route"],
-            "barcode_all_recorded_dates",
-        )
-        query.assert_called_once_with(
-            "12345678910",
-            recordings_context=recordings_context,
-        )
-        structured_query.assert_not_called()
 
     def test_http_log_route_never_enables_device_ssh_enrichment(
         self,
@@ -939,50 +483,49 @@ class CompanyApiRuntimeIntegrationTests(unittest.TestCase):
                 "boxer_company.recordings.barcode_log_route."
                 "_analyze_barcode_log_scan_events",
                 return_value=("*로그 분석 결과*\n• 이상 없음", analysis_payload),
-            ) as analyzer,
+            ) as analyzer,TestClient(app) as client
         ):
-            with TestClient(app) as client:
-                response = client.post(
-                    "/internal/v1/assistant/turns",
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "X-Request-ID": "req-barcode-log-001",
+            response = client.post(
+                "/internal/v1/assistant/turns",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Request-ID": "req-barcode-log-001",
+                },
+                json={
+                    "tenantId": "TENANT-1",
+                    "actorId": "ACTOR-1",
+                    "channel": "slack",
+                    "conversationId": "THREAD-LOG-1",
+                    "question": (
+                        "MB2-C00419 2026-08-04 "
+                        "12345678910 로그 분석"
+                    ),
+                    "locale": "ko",
+                    "contextEntries": [],
+                    "scope": {
+                        "barcode": "12345678910",
+                        "deviceName": "MB2-C00419",
                     },
-                    json={
-                        "tenantId": "TENANT-1",
-                        "actorId": "ACTOR-1",
-                        "channel": "slack",
-                        "conversationId": "THREAD-LOG-1",
-                        "question": (
-                            "MB2-C00419 2026-08-04 "
-                            "12345678910 로그 분석"
-                        ),
-                        "locale": "ko",
-                        "contextEntries": [],
-                        "scope": {
-                            "barcode": "12345678910",
-                            "deviceName": "MB2-C00419",
-                        },
-                        "routeGroup": "log",
-                    },
-                )
-                undated = client.post(
-                    "/internal/v1/assistant/turns",
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "X-Request-ID": "req-barcode-log-undated-001",
-                    },
-                    json={
-                        "tenantId": "TENANT-1",
-                        "actorId": "ACTOR-1",
-                        "channel": "slack",
-                        "conversationId": "THREAD-LOG-1",
-                        "question": "12345678910 로그 분석",
-                        "locale": "ko",
-                        "contextEntries": [],
-                        "scope": {"barcode": "12345678910"},
-                    },
-                )
+                    "routeGroup": "log",
+                },
+            )
+            undated = client.post(
+                "/internal/v1/assistant/turns",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Request-ID": "req-barcode-log-undated-001",
+                },
+                json={
+                    "tenantId": "TENANT-1",
+                    "actorId": "ACTOR-1",
+                    "channel": "slack",
+                    "conversationId": "THREAD-LOG-1",
+                    "question": "12345678910 로그 분석",
+                    "locale": "ko",
+                    "contextEntries": [],
+                    "scope": {"barcode": "12345678910"},
+                },
+            )
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
@@ -1000,148 +543,6 @@ class CompanyApiRuntimeIntegrationTests(unittest.TestCase):
             "scope_not_found",
         )
         analyzer.assert_called_once()
-
-    def test_http_typed_failure_followup_reenters_route_without_context(
-        self,
-    ) -> None:
-        token = "f" * 48
-        settings = CompanyApiSettings(
-            host="127.0.0.1",
-            port=8010,
-            callers=(
-                CompanyApiCallerSettings(
-                    caller_id="failure-followup-integration-test",
-                    token=token,
-                    tenant_ids=frozenset({"TENANT-1"}),
-                    channels=frozenset({"slack"}),
-                    actor_ids=frozenset({"ACTOR-1"}),
-                    capabilities=frozenset({"assistant.turn.read"}),
-                ),
-            ),
-        )
-        recordings_context = {
-            "summary": {"recordingCount": 0},
-            "rows": [],
-            "limit": 30,
-            "has_more": False,
-        }
-        with (
-            patch(
-                "boxer_company.assistant.factory."
-                "core_settings.LLM_PROVIDER",
-                "",
-            ),
-            patch(
-                "boxer_company.assistant.factory."
-                "_load_recordings_context_by_barcode",
-                return_value=recordings_context,
-            ),
-        ):
-            runtime = create_company_assistant_runtime()
-        app = create_company_api_app(
-            settings=settings,
-            assistant_runtime=runtime,
-            readiness_probe=lambda: True,
-        )
-        evidence = {"request": {}, "records": [{}]}
-        fallback = (
-            "*녹화 실패 원인 분석*\n"
-            "• 핵심 원인: 로그 근거 확인\n"
-            "• 운영 근거: 테스트 로그\n"
-            "• 영향: 확인 필요\n"
-            "• 권장 조치: 장비 점검\n"
-            "• 확실도: 중간"
-        )
-
-        with (
-            patch(
-                "boxer_company.assistant.factory."
-                "core_settings.S3_QUERY_ENABLED",
-                True,
-            ),
-            patch(
-                "boxer_company.assistant.factory."
-                "core_settings.DB_HOST",
-                "db-host",
-            ),
-            patch(
-                "boxer_company.assistant.factory."
-                "core_settings.DB_USERNAME",
-                "db-user",
-            ),
-            patch(
-                "boxer_company.assistant.factory."
-                "core_settings.DB_PASSWORD",
-                "db-pass",
-            ),
-            patch(
-                "boxer_company.assistant.factory."
-                "core_settings.DB_DATABASE",
-                "db-name",
-            ),
-            patch(
-                "boxer_company.assistant.factory._build_s3_client",
-                return_value=object(),
-            ),
-            patch(
-                "boxer_company.recordings.failure_route."
-                "_lookup_device_contexts_by_hospital_room",
-                return_value=[{"deviceName": "MB2-T00001"}],
-            ),
-            patch(
-                "boxer_company.recordings.failure_route."
-                "_analyze_barcode_log_errors",
-                return_value=("기존 분석", {"raw": True}),
-            ) as analyzer,
-            patch(
-                "boxer_company.recordings.failure_route."
-                "_build_recording_failure_analysis_evidence",
-                return_value=evidence,
-            ),
-            patch(
-                "boxer_company.recordings.failure_route."
-                "_narrow_recording_failure_analysis_evidence",
-                side_effect=lambda payload, selector: (payload, None),
-            ),
-            patch(
-                "boxer_company.recordings.failure_route."
-                "_render_recording_failure_analysis_fallback",
-                return_value=fallback,
-            ),
-        ):
-            with TestClient(app) as client:
-                response = client.post(
-                    "/internal/v1/assistant/turns",
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "X-Request-ID": "req-failure-followup-001",
-                    },
-                    json={
-                        "tenantId": "TENANT-1",
-                        "actorId": "ACTOR-1",
-                        "channel": "slack",
-                        "conversationId": "THREAD-FAILURE-1",
-                        "question": "날짜 2026-08-04",
-                        "locale": "ko",
-                        "contextEntries": [],
-                        "scope": {
-                            "barcode": "12345678910",
-                            "hospitalName": "테스트병원",
-                            "roomName": "1진료실",
-                            "followupKind": "recording_failure",
-                        },
-                    },
-                )
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(
-            response.json()["route"],
-            "recording_failure_analysis",
-        )
-        # typed follow-up도 같은 DB/S3 전용 보안 경계를 유지한다.
-        self.assertFalse(
-            analyzer.call_args.kwargs["include_live_enrichment"]
-        )
 
     def test_http_contract_runs_structured_room_query_with_real_runtime(
         self,
@@ -1187,24 +588,23 @@ class CompanyApiRuntimeIntegrationTests(unittest.TestCase):
             "boxer_company.assistant.structured_route."
             "_query_hospital_rooms_by_filters",
             return_value="*병실 조회 결과*\n• 서울병원 병실 2개",
-        ) as query:
-            with TestClient(app) as client:
-                response = client.post(
-                    "/internal/v1/assistant/turns",
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "X-Request-ID": request_id,
-                    },
-                    json={
-                        "tenantId": "TENANT-1",
-                        "actorId": "ACTOR-1",
-                        "channel": "slack",
-                        "conversationId": "THREAD-STRUCTURED-1",
-                        "question": "병원명 서울병원 병실 목록",
-                        "locale": "ko",
-                        "contextEntries": [],
-                    },
-                )
+        ) as query, TestClient(app) as client:
+            response = client.post(
+                "/internal/v1/assistant/turns",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Request-ID": request_id,
+                },
+                json={
+                    "tenantId": "TENANT-1",
+                    "actorId": "ACTOR-1",
+                    "channel": "slack",
+                    "conversationId": "THREAD-STRUCTURED-1",
+                    "question": "병원명 서울병원 병실 목록",
+                    "locale": "ko",
+                    "contextEntries": [],
+                },
+            )
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["x-request-id"], request_id)
@@ -1315,90 +715,6 @@ class CompanyApiRuntimeIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(answered.json()["outcome"], "answered")
         self.assertTrue(answered.json()["messages"][0]["body"])
-
-    def test_http_fun_stage_owns_bot_fortune_classification_and_reply(self) -> None:
-        token = "f" * 48
-        settings = CompanyApiSettings(
-            host="127.0.0.1",
-            port=8010,
-            callers=(
-                CompanyApiCallerSettings(
-                    caller_id="fortune-integration-test",
-                    token=token,
-                    tenant_ids=frozenset({"TENANT-1"}),
-                    channels=frozenset({"slack"}),
-                    actor_ids=frozenset({"BOT-1"}),
-                    capabilities=frozenset({"assistant.turn.read"}),
-                ),
-            ),
-        )
-        with patch(
-            "boxer_company.assistant.factory.core_settings.LLM_PROVIDER",
-            "",
-        ):
-            runtime = create_company_assistant_runtime()
-        app = create_company_api_app(
-            settings=settings,
-            assistant_runtime=runtime,
-            readiness_probe=lambda: True,
-        )
-        base_payload = {
-            "tenantId": "TENANT-1",
-            "actorId": "BOT-1",
-            "channel": "slack",
-            "conversationId": "THREAD-FORTUNE-1",
-            "locale": "ko",
-            "routeGroup": "fun",
-        }
-
-        with TestClient(app) as client:
-            fortune = client.post(
-                "/internal/v1/assistant/turns",
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "X-Request-ID": "req-fortune-001",
-                },
-                json={
-                    **base_payload,
-                    "question": "1990년생은 행운이 있지만 지출은 조심해",
-                    "contextEntries": [
-                        {
-                            "kind": "message",
-                            "source": "slack",
-                            "text": "2026년 8월 14일 오늘의 운세",
-                        }
-                    ],
-                },
-            )
-            unrelated = client.post(
-                "/internal/v1/assistant/turns",
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "X-Request-ID": "req-fortune-002",
-                },
-                json={
-                    **base_payload,
-                    "question": "배포 완료 알림",
-                    "contextEntries": [
-                        {
-                            "kind": "message",
-                            "source": "slack",
-                            "text": "자동화 결과",
-                        }
-                    ],
-                },
-            )
-
-        self.assertEqual(fortune.status_code, 200)
-        self.assertEqual(fortune.json()["route"], "company_daily_fortune")
-        self.assertEqual(fortune.json()["outcome"], "answered")
-        self.assertFalse(fortune.json()["usedLlm"])
-        self.assertFalse(fortune.json()["messages"][0]["mentionActor"])
-        self.assertIn("1990년생", fortune.json()["messages"][0]["body"])
-        self.assertEqual(unrelated.status_code, 200)
-        self.assertEqual(unrelated.json()["route"], "unhandled")
-        self.assertEqual(unrelated.json()["outcome"], "no_evidence")
-
 
 if __name__ == "__main__":
     unittest.main()

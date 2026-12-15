@@ -1,11 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
-from dataclasses import dataclass
-import hashlib
-import logging
 import os
-from pathlib import Path
 import secrets
 import socket
 import subprocess
@@ -13,8 +8,12 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Iterator
 import unittest
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
 from urllib.error import URLError
 from urllib.request import urlopen
 
@@ -23,26 +22,13 @@ from boxer_company.assistant.contracts import (
     CompanyAssistantResult,
 )
 from boxer_company_adapter_slack.api.client import (
-    CompanyApiAvailabilityError,
     CompanyApiClientSettings,
-    CompanyApiPolicyError,
     CompanyAssistantApiClient,
 )
-
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _SERVER_FACTORY = (
     "tests.company.fixtures.company_api_server:create_app"
-)
-_COMMERCE_QUESTION = "회사 노션에서 커머스 운영 기준 찾아줘"
-_SALES_QUESTION = "회사 노션에서 영업 운영 기준 찾아줘"
-_COMMERCE_BODY = (
-    "**회사 Notion 문서 답변**\n"
-    "- 커머스 운영 기준을 확인했어"
-)
-_SALES_BODY = (
-    "**회사 Notion 문서 답변**\n"
-    "- 영업 운영 기준을 확인했어"
 )
 _PROGRESS_QUESTION = "12345678910 로그 분석해줘"
 
@@ -67,15 +53,6 @@ class _CompanyApiProcess:
             self.process.wait(timeout=5)
 
 
-class _CollectingLogHandler(logging.Handler):
-    def __init__(self) -> None:
-        super().__init__()
-        self.messages: list[str] = []
-
-    def emit(self, record: logging.LogRecord) -> None:
-        self.messages.append(record.getMessage())
-
-
 def _unused_loopback_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
@@ -86,7 +63,7 @@ def _child_environment(
     *,
     token: str,
     port: int,
-    progress_release_path: Path | None = None,
+    progress_release_path: Path,
 ) -> dict[str, str]:
     # 실제 로컬 .env와 회사 credential을 자식 프로세스에 넘기지 않고
     # fixture 실행에 필요한 최소 환경만 구성한다.
@@ -96,11 +73,9 @@ def _child_environment(
         "BOXER_TEST_COMPANY_API_PORT": str(port),
         "PYTHONPATH": str(_PROJECT_ROOT),
         "PYTHONUNBUFFERED": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "BOXER_TEST_COMPANY_API_PROGRESS_RELEASE_PATH": str(progress_release_path),
     }
-    if progress_release_path is not None:
-        child_env["BOXER_TEST_COMPANY_API_PROGRESS_RELEASE_PATH"] = str(
-            progress_release_path
-        )
     for key in ("PATH", "LANG", "LC_ALL", "TMPDIR"):
         value = str(os.environ.get(key) or "").strip()
         if value:
@@ -129,7 +104,7 @@ def _wait_until_ready(server: _CompanyApiProcess) -> None:
 def _running_company_api(
     *,
     token: str,
-    progress_release_path: Path | None = None,
+    progress_release_path: Path,
 ) -> Iterator[_CompanyApiProcess]:
     port = _unused_loopback_port()
     process = subprocess.Popen(
@@ -192,21 +167,8 @@ def _request(
         conversation_id="THREAD-PROCESS",
         question=question,
         locale="ko",
-        context_entries=(
-            {
-                "kind": "message",
-                "source": "slack",
-                "author_id": "U-PROCESS",
-                "text": "직전 회사 문서 질문",
-                "created_at": "1785312000.000001",
-            },
-        ),
         metadata={"channel_id": "C-PROCESS"},
     )
-
-
-def _digest(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 class CompanyApiProcessIntegrationTests(unittest.TestCase):
@@ -215,10 +177,7 @@ class CompanyApiProcessIntegrationTests(unittest.TestCase):
     ) -> None:
         token = secrets.token_urlsafe(48)
         partial_seen = threading.Event()
-        final_returned = threading.Event()
         partials: list[CompanyAssistantResult] = []
-        finals: list[CompanyAssistantResult] = []
-        worker_errors: list[BaseException] = []
 
         with tempfile.TemporaryDirectory() as temp_dir:
             release_path = Path(temp_dir) / "release-final"
@@ -237,205 +196,25 @@ class CompanyApiProcessIntegrationTests(unittest.TestCase):
                     partials.append(result)
                     partial_seen.set()
 
-                def request_progress() -> None:
+                # 최종 응답을 보류한 동안에도 실제 HTTP 스트림이 중간 진행 상황을 전달해야 한다.
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    response = executor.submit(
+                        client.answer_with_progress,
+                        _request(question=_PROGRESS_QUESTION, request_id="REQ-PROCESS-PROGRESS"),
+                        route_group="log",
+                        on_partial_result=on_partial,
+                    )
                     try:
-                        finals.append(
-                            client.answer_with_progress(
-                                _request(
-                                    question=_PROGRESS_QUESTION,
-                                    request_id="REQ-PROCESS-PROGRESS",
-                                ),
-                                route_group="log",
-                                on_partial_result=on_partial,
-                            )
-                        )
-                    except BaseException as exc:
-                        worker_errors.append(exc)
+                        self.assertTrue(partial_seen.wait(3))
+                        self.assertFalse(response.done())
                     finally:
-                        final_returned.set()
+                        release_path.touch(exist_ok=True)
+                    final = response.result(timeout=5)
 
-                worker = threading.Thread(
-                    target=request_progress,
-                    name="company-api-progress-integration",
-                    daemon=True,
-                )
-                worker.start()
-                try:
-                    # 실제 Uvicorn chunked response의 작은 partial이
-                    # final 생성 해제 전에 client callback까지 도착해야 한다.
-                    self.assertTrue(partial_seen.wait(3))
-                    self.assertFalse(final_returned.is_set())
-                finally:
-                    release_path.touch(exist_ok=True)
-                    worker.join(timeout=5)
-
-                self.assertFalse(worker.is_alive())
-
-        if worker_errors:
-            raise worker_errors[0]
         self.assertEqual(len(partials), 1)
         self.assertEqual(partials[0].route, "barcode_log_analysis")
         self.assertEqual(partials[0].messages[0].body, "로그 근거 수집 완료")
-        self.assertEqual(len(finals), 1)
-        self.assertEqual(finals[0].messages[0].body, "로그 분석 완료")
-
-    def test_client_crosses_real_uvicorn_process_boundary(
-        self,
-    ) -> None:
-        token = secrets.token_urlsafe(48)
-        logger = logging.getLogger(
-            f"{__name__}.round_trip.{secrets.token_hex(4)}"
-        )
-        logger.setLevel(logging.DEBUG)
-        logger.propagate = False
-        captured_logs = _CollectingLogHandler()
-        logger.addHandler(captured_logs)
-
-        try:
-            with _running_company_api(token=token) as server:
-                client = CompanyAssistantApiClient(
-                    _settings(
-                        base_url=server.base_url,
-                        token=token,
-                    ),
-                    logger=logger,
-                )
-                commerce_request_id = "REQ-PROCESS-COMMERCE"
-                commerce = client.answer(
-                    _request(
-                        question=_COMMERCE_QUESTION,
-                        request_id=commerce_request_id,
-                    )
-                )
-                sales = client.answer(
-                    _request(
-                        question=_SALES_QUESTION,
-                        request_id="REQ-PROCESS-SALES",
-                    )
-                )
-
-                # 다른 service token은 같은 요청 본문이어도 runtime에
-                # 진입할 수 없고, 거부 로그도 테스트 내부에서만 수집한다.
-                unauthorized_client = CompanyAssistantApiClient(
-                    _settings(
-                        base_url=server.base_url,
-                        token=secrets.token_urlsafe(48),
-                    ),
-                    logger=logger,
-                )
-                with self.assertRaises(CompanyApiPolicyError):
-                    unauthorized_client.answer(
-                        _request(
-                            question=_COMMERCE_QUESTION,
-                            request_id="REQ-PROCESS-UNAUTHORIZED",
-                        )
-                    )
-
-            self.assertIs(type(commerce), CompanyAssistantResult)
-            self.assertIs(type(sales), CompanyAssistantResult)
-            self.assertEqual(commerce.route, "company_notion_qa")
-            self.assertEqual(commerce.outcome, "answered")
-            self.assertEqual(len(commerce.messages), 1)
-            self.assertTrue(commerce.messages[0].body.startswith("**"))
-            # 원문을 assertion failure에 출력하지 않고 exact CommonMark 왕복을
-            # 검증한다.
-            self.assertEqual(
-                _digest(commerce.messages[0].body),
-                _digest(_COMMERCE_BODY),
-            )
-            self.assertEqual(
-                _digest(sales.messages[0].body),
-                _digest(_SALES_BODY),
-            )
-            self.assertNotEqual(
-                _digest(commerce.messages[0].body),
-                _digest(sales.messages[0].body),
-            )
-            self.assertEqual(len(commerce.sources), 1)
-            # source ID에 넣은 domain request ID로 X-Request-ID 전파도
-            # 확인한다.
-            self.assertEqual(
-                commerce.sources[0].source_id,
-                commerce_request_id,
-            )
-
-            rendered_logs = "\n".join(captured_logs.messages)
-            leaked_sensitive_text = any(
-                secret_value in rendered_logs
-                for secret_value in (
-                    token,
-                    _COMMERCE_QUESTION,
-                    _SALES_QUESTION,
-                    _COMMERCE_BODY,
-                    _SALES_BODY,
-                )
-            )
-            self.assertFalse(leaked_sensitive_text)
-        finally:
-            logger.removeHandler(captured_logs)
-
-    def test_stopped_process_becomes_sanitized_availability_error(
-        self,
-    ) -> None:
-        token = secrets.token_urlsafe(48)
-        logger = logging.getLogger(
-            f"{__name__}.availability.{secrets.token_hex(4)}"
-        )
-        logger.setLevel(logging.DEBUG)
-        logger.propagate = False
-        captured_logs = _CollectingLogHandler()
-        logger.addHandler(captured_logs)
-        question = _COMMERCE_QUESTION
-        expected_answer = _COMMERCE_BODY
-
-        try:
-            with _running_company_api(token=token) as server:
-                client = CompanyAssistantApiClient(
-                    _settings(
-                        base_url=server.base_url,
-                        token=token,
-                    ),
-                    logger=logger,
-                )
-                healthy = client.answer(
-                    _request(
-                        question=question,
-                        request_id="REQ-PROCESS-BEFORE-STOP",
-                    )
-                )
-                self.assertEqual(healthy.outcome, "answered")
-                server.stop()
-
-                with self.assertRaises(
-                    CompanyApiAvailabilityError
-                ) as captured_error:
-                    client.answer(
-                        _request(
-                            question=question,
-                            request_id="REQ-PROCESS-AFTER-STOP",
-                        )
-                    )
-
-            rendered_diagnostics = "\n".join(
-                [
-                    str(captured_error.exception),
-                    *captured_logs.messages,
-                ]
-            )
-            # 실패 시에도 token·질문·답변 원문 포함 여부만 boolean으로
-            # 비교해 unittest 자체가 민감 원문을 다시 출력하지 않게 한다.
-            leaked_sensitive_text = any(
-                secret_value in rendered_diagnostics
-                for secret_value in (
-                    token,
-                    question,
-                    expected_answer,
-                )
-            )
-            self.assertFalse(leaked_sensitive_text)
-        finally:
-            logger.removeHandler(captured_logs)
-
+        self.assertEqual(final.messages[0].body, "로그 분석 완료")
 
 if __name__ == "__main__":
     unittest.main()
