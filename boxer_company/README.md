@@ -1,35 +1,10 @@
-# Boxer Company Package
+# Boxer Company
 
-Company-specific domain package for Boxer.
+`boxer-company`는 회사 전용 질의응답 패키지다. 기본 설치로 요청과 응답 형식, 질문 분류와 전송 규칙을 사용할 수 있다. 실제 데이터 조회와 작업 실행이 필요한 환경에서는 `runtime`을 추가한다.
 
-The base install exposes provider-free DTOs and routing contracts for adapters.
-DB, S3, MDA/SSH, Redis, Google, and HPA execution dependencies are isolated in
-the `runtime` extra and are installed by `boxer_company_api`, not by the Slack
-gateway.
+| 설치 옵션 | 포함 범위 |
+| --- | --- |
+| 기본 | 요청과 응답, 라우팅, 데이터 접근 없이 수행하는 검증 |
+| `runtime` | DB, S3, Redis, SSH, 구글 인증과 엑셀 생성에 필요한 의존성 |
 
-This package contains company-only:
-
-- settings
-- prompts
-- domain routers
-- retrieval rules
-
-## 장비 스캐너 ABI 패치
-
-회사 API의 `operations` 경로는 아래 exact Slack 명령만 단일 장비
-`node-hid` ABI 패치로 분류한다.
-
-```text
-@Boxer MB2-A00037 스캐너 패치
-```
-
-- `DEVICE_SCANNER_ABI_PATCH_ENABLED=true`일 때만 실행한다.
-- 장비명 두 개, 질문형·부정형·전체 장비 요청은 실행하지 않는다.
-- MDA의 exact 장비명, agent/device 연결, `NOSESS`, 녹화·업로드 `false`를
-  확인하고 MDA가 제공한 SSH endpoint만 사용한다.
-- 패치 자산은 `boxer_company.assets`에 포함하고 고정 SHA-256을 검증한다.
-- 빌드는 앱을 켠 채 수행한다. 실제 PM2 정지 직전 MDA ping으로 갱신된
-  상태를 다시 확인해 일회성 gate를 연 경우에만 교체한다.
-- 같은 request ID, 같은 장비 동시 요청, 장비 내부 중복 실행을 각각 API
-  request guard, process-local lock, 원격 `flock`으로 차단한다.
-- 실제 Slack 메시지 검증은 수행하지 않고 API/mock 계약으로 확인한다.
+Python 3.11 이상에서 사용한다. 패키지 구성과 지원 버전은 [설치 설정](pyproject.toml)을 따른다.
