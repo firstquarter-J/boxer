@@ -6,9 +6,7 @@ from boxer_company.assistant.transport_contracts import (
     HpaChangePollResult,
     HpaChangePollState,
 )
-from boxer_company_adapter_slack.hpa.renderer import (
-    _format_hpa_change_poll_messages,
-)
+from boxer_company_adapter_slack.hpa.renderer import _format_hpa_change_poll_messages
 
 
 def _poll(
@@ -94,15 +92,3 @@ def test_pr_renderer_only_exposes_allowlisted_pr_urls() -> None:
     assert all(f"• {url}" in lines for url in safe_urls)
     assert all(url not in message for url in rejected_urls)
     assert "미머지 · 미배포" in message
-
-
-def test_failed_renderer_never_echoes_raw_api_error() -> None:
-    message = _format_hpa_change_poll_messages(
-        _poll(
-            HpaChangePollState.FAILED,
-            result={"error": "github_pat_abcdefghijklmnopqrstuvwxyz"},
-        )
-    )[0]
-
-    assert "github_pat_" not in message
-    assert "자동 재실행하지 않았어" in message

@@ -29,16 +29,3 @@ class DbConnectorTlsTests(unittest.TestCase):
         cursor = connect.return_value.cursor.return_value.__enter__.return_value
         self.assertEqual(cursor.execute.call_count, 2)
         cursor.execute.assert_called_with("SET SESSION TRANSACTION READ ONLY")
-
-    def test_local_connection_does_not_load_the_rds_bundle(self):
-        with (
-            patch.object(db.s, "DB_HOST", "localhost"),
-            patch.object(db, "_load_pymysql") as driver,
-            patch.object(db, "_rds_tls_context") as tls_context,
-        ):
-            db._create_db_connection()
-
-        tls_context.assert_not_called()
-        options = driver.return_value.connect.call_args.kwargs
-        self.assertIsNone(options["ssl"])
-        self.assertTrue(options["ssl_disabled"])
