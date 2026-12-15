@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from boxer_company.assistant.agent.investigation import BarcodeInvestigationRoute
 from boxer_company.assistant.routing.automation import DAILY_AUTO_UPDATE_ROUTE
 from boxer_company.automation.update_route import (
     DailyAutoUpdateAssistantRoute,
@@ -332,6 +333,7 @@ def build_company_operation_routes(
         DeviceHealthAlertActionRouteDeps | None
     ) = None,
     daily_auto_update_control: DailyAutoUpdateControl | None = None,
+    investigation: BarcodeInvestigationRoute | None = None,
 ) -> tuple[Any, ...]:
     """공통 API 프로세스에서만 operation 구현을 고정 순서로 조립한다."""
 
@@ -384,6 +386,8 @@ def build_company_operation_routes(
 
     return (
         exact(security_route, frozenset({SECURITY_REVIEW_ROUTE})),
+        # 인증된 operations에서만 호출한다. 일반 읽기 도구에 제한 목록을 노출하지 않는다.
+        *((exact(investigation, frozenset({investigation.name})),) if investigation else ()),
         # API-owned 설정 route도 공통 matcher와 request-ID guard를 공유한다.
         exact(
             DailyAutoUpdateAssistantRoute(daily_auto_update_control, logger=logger),

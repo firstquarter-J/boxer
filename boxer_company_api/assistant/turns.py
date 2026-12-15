@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 from typing import Any, Callable, Protocol, cast
 
 from fastapi import Request
@@ -16,9 +17,10 @@ from boxer_company.assistant.operations import (
     match_live_device_company_operation_route,
     match_mutation_capable_company_operation_route,
 )
-from boxer_company.assistant.routing.operations import match_company_operation_route
 from boxer_company.assistant.routing.read import match_structured_read_route
 from boxer_company.assistant.routing.request_failure import REQUEST_FAILURE_DIAGNOSIS_ROUTE
+from boxer_company.assistant.transport_contracts import BARCODE_RECORDING_INVESTIGATION_ROUTE
+from boxer_company.config import settings as company_settings
 from boxer_company.devices.ssh_security import company_api_device_ssh_context
 from boxer_company_api.assistant.request_log import (
     STRUCTURED_BARCODE_ROUTE_CONFLICT,
@@ -114,7 +116,15 @@ def execute_assistant_turn(
         request_id,
         effective_route_group=route_decision.route_group,
     )
-    if route_decision.client_hint_mismatch:
+    # 신구 Slack과 API가 섞일 때도 조사 요청을 실시간 operation으로
+    # 바꾸지 않는다. 표식은 서버의 자체 판정과 양방향으로 일치해야 한다.
+    agent_unavailable = turn.agentRoute is not None and not (
+        company_settings.AGENT_ENABLED and api_settings.natural_language_read_enabled
+    )
+    investigation_mismatch = (turn.agentRoute == BARCODE_RECORDING_INVESTIGATION_ROUTE) != (
+        route_decision.operation_route == BARCODE_RECORDING_INVESTIGATION_ROUTE
+    )
+    if route_decision.client_hint_mismatch or agent_unavailable or investigation_mismatch:
         if (
             turn.channel == "slack"
             and turn.scope is not None
@@ -122,7 +132,7 @@ def execute_assistant_turn(
             and turn.routeGroup == "structured"
             and route_decision.route_group == "operations"
             and match_structured_read_route(hinted_domain_request) == "recordings_filter"
-            and match_company_operation_route(hinted_domain_request)
+            and route_decision.operation_route
             in {"barcode_validation_status", "barcode_pink_classification_reason"}
         ):
             # 인증된 분류 충돌도 종료 전에 기존 감사 로그에 원문 없이 기록한다.
@@ -324,10 +334,7 @@ def execute_assistant_turn(
         # Slack가 local 저장을 닫기 전에 API가 먼저 감사 소유권을
         # 확보한다. runtime/직렬화 예외도 masked row 없이 사라지지 않고,
         # 동일 request ID replay도 pending row보다 먼저 완료되지 않는다.
-        staged_request_log_route = (
-            match_company_operation_route(domain_request)
-            or "operations"
-        )
+        staged_request_log_route = route_decision.operation_route or "operations"
         if not persist_turn(
             turn=turn,
             request_id=request_id,
@@ -364,14 +371,14 @@ def execute_assistant_turn(
                 memory_runtime.bind_verified(domain_request)
                 if (conversation_stage
                     or (turn.routeGroup == "operations"
-                        and match_company_operation_route(domain_request) == "conversation_memory_manage"))
+                        and route_decision.operation_route == "conversation_memory_manage"))
                 else domain_request
             )
             # 기간 합계는 LLM 준비 상태나 모델 입력에 의존하지 않고 API가 확정한 숫자만 쓴다.
             memory_result = None
             failure_diagnosis = (
                 turn.routeGroup == "operations"
-                and match_company_operation_route(domain_request) == REQUEST_FAILURE_DIAGNOSIS_ROUTE
+                and route_decision.operation_route == REQUEST_FAILURE_DIAGNOSIS_ROUTE
             )
             if turn.routeGroup == "operations":
                 if not failure_diagnosis:
@@ -396,10 +403,17 @@ def execute_assistant_turn(
                 elif memory_result is not None:
                     result = memory_result
                 elif turn.routeGroup == "natural_language_read":
-                    # 이 진입점만 읽기 의도 해석을 실행한다. 명시 stage 없는
-                    # 기존 요청과 저장된 대화 질문의 처리 경로는 공유하지 않는다.
+                    # 구버전 Slack은 기존 해석기 응답만 이해한다. 표식 유무는
+                    # 서버 라우팅과 권한 판정이 끝난 뒤에만 해석기 선택에 쓴다.
+                    read_request = domain_request
+                    if turn.channel == "slack" and turn.agentRoute is None:
+                        read_request = replace(
+                            domain_request,
+                            metadata={**domain_request.metadata, "legacy_natural_language_read": True},
+                        )
+                    # 명시한 읽기 단계만 해석하고 저장된 대화 질문은 제외한다.
                     result = (
-                        typed_runtime.answer_natural_language_read(domain_request)
+                        typed_runtime.answer_natural_language_read(read_request)
                         if api_settings.natural_language_read_enabled
                         and not memory_runtime.is_stored_history_request(domain_request)
                         else None

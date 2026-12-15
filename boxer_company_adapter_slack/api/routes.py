@@ -11,6 +11,11 @@ from boxer_company.assistant.contracts import (
     CompanyAssistantRequest,
     CompanyAssistantResult,
 )
+from boxer_company.assistant.transport_contracts import (
+    AGENT_READ_ROUTE,
+    BARCODE_RECORDING_INVESTIGATION_ROUTE,
+)
+from boxer_company.config import settings as cs
 from boxer_company.memory.conversation_count import parse_conversation_count_query
 from boxer_company.assistant.routing.read import (
     BARCODE_TIMELINE_ROUTES,
@@ -92,6 +97,7 @@ _ALLOWED_NATURAL_LANGUAGE_READ_ROUTES = frozenset(
         "barcode recordedAt-on-date",
         "barcode_video_count",
         "natural_language_read",
+        AGENT_READ_ROUTE,
         "notion_playbook_qa",
         "unhandled",
     }
@@ -304,6 +310,17 @@ class _CompanyApiRemoteService:
         validation = self._profile.validate_result(result)
         if not validation.accepted:
             return validation
+        if result is not None:
+            # 구버전 응답의 조회 결과가 새 질문의 답인 것처럼 표시되지 않게 한다.
+            marker = request.metadata.get("agent_route")
+            if (
+                result.route in {AGENT_READ_ROUTE, BARCODE_RECORDING_INVESTIGATION_ROUTE}
+                and marker != result.route
+            ) or (
+                marker == AGENT_READ_ROUTE
+                and result.route not in {AGENT_READ_ROUTE, "natural_language_read", "unhandled"}
+            ):
+                return _RemoteResultValidation(False, "route_mismatch")
         expected_route = self._profile.expected_route
         if (
             expected_route is not None
@@ -1181,6 +1198,8 @@ def _validate_remote_operation_result(
             return _RemoteResultValidation(False, "policy")
         return _RemoteResultValidation(False, "unexpected_route")
     assert result is not None
+    if result.route == BARCODE_RECORDING_INVESTIGATION_ROUTE:
+        return _validate_agent_message(result)
     # operations는 requester DM과 typed activity receipt를 정상 계약으로
     # 허용하고 Slack adapter가 전달 완료 뒤 exact ACK만 수행한다.
     return _RemoteResultValidation(True)
@@ -1249,6 +1268,23 @@ def _validate_remote_barcode_freeform_result(
     )
 
 
+def _validate_agent_message(result: CompanyAssistantResult) -> _RemoteResultValidation:
+    # 원인 조사는 바코드 조회 권한을 사용해도 장비 작업이나 개인 DM을 만들지 않는다.
+    if (
+        not cs.AGENT_ENABLED
+        or len(result.messages) != 1
+        or result.messages[0].delivery_scope != "conversation"
+        or not result.messages[0].body.strip()
+        or result.messages[0].private_links
+        or result.files
+        or result.sources
+        or result.operation_result is not None
+        or result.memory_capture is not None
+    ):
+        return _RemoteResultValidation(False, "unsafe_agent_result")
+    return _RemoteResultValidation(True)
+
+
 def _validate_remote_natural_language_read_result(
     result: CompanyAssistantResult | None,
 ) -> _RemoteResultValidation:
@@ -1258,6 +1294,8 @@ def _validate_remote_natural_language_read_result(
     if not validation.accepted:
         return validation
     assert result is not None
+    if result.route == AGENT_READ_ROUTE:
+        return _validate_agent_message(result)
     if (
         result.operation_result is not None
         or result.memory_capture is not None
