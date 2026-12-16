@@ -22,7 +22,9 @@ import httpx
 from boxer_company.access.membership import BaseAccessStore, LocalFileBaseAccessStore, StoreUnavailable
 
 from .auth import IdentityRejected, exchange_identity, login_url
-from .company_api import CompanyApi, Status, Turn, WebProblem
+from .company_api import (
+    FLEET_COUNTRIES, CompanyApi, CountryHospitals, FleetCountry, HospitalDetail, Status, Turn, WebProblem,
+)
 from .config import WebSettings
 from .state import CONVERSATION_TTL_SECONDS, LOGIN_TTL_SECONDS, SESSION_TTL_SECONDS
 from .state import Conversation, Sessions, WebSession
@@ -275,6 +277,35 @@ def create_app(
         if not 0 < device_seq < 2**63:
             raise WebProblem(404, "device_not_found", "장비 정보를 확인할 수 없습니다.")
         value = await app.state.company.device(session.user_id, device_seq, snapshotId)
+        await authorize(request)
+        return value
+
+    @app.get("/api/fleet-map")
+    async def fleet_map(request: Request) -> dict[str, list[CountryHospitals]]:
+        session = await authorize(request)
+        # 국가 선택은 지도 표시 범위다. 운영은 한국 원천 하나만 읽는다.
+        query_countries: tuple[FleetCountry, ...] = FLEET_COUNTRIES if settings.demo else ("kr",)
+        snapshots = await asyncio.gather(*(
+            app.state.company.hospitals(session.user_id, country) for country in query_countries
+        ))
+        await authorize(request)
+        countries = {
+            country: CountryHospitals(country=country, status="unavailable")
+            for country in FLEET_COUNTRIES
+        }
+        for value in snapshots:
+            countries[value.country] = CountryHospitals(
+                country=value.country, status="ready", asOf=value.asOf,
+                sourceErrors=value.sourceErrors, hospitals=value.hospitals,
+            )
+        return {"countries": list(countries.values())}
+
+    @app.get("/api/fleet-map/{country}/hospitals/{hospital_seq}")
+    async def map_hospital(request: Request, country: FleetCountry, hospital_seq: int) -> HospitalDetail:
+        session = await authorize(request)
+        if not 0 < hospital_seq < 2**63:
+            raise WebProblem(404, "hospital_not_found", "병원 정보를 확인할 수 없습니다.")
+        value = await app.state.company.hospital(session.user_id, country, hospital_seq)
         await authorize(request)
         return value
 

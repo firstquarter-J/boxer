@@ -270,3 +270,11 @@ dt { color: var(--subtle); font-size: 12px; }
   .diagram-detail { display: block; }
   .step-detail { margin-top: 13px; }
 }
+@media (max-width: 420px) {
+  .rail nav { width: 100%; }
+  .rail .nav-item { flex: 1; padding: 0 2px; font-size: 11px; }
+  .rail .nav-item svg { width: 13px; height: 13px; }
+}
+@media (max-width: 320px) {
+  .rail .nav-item svg { display: none; }
+}

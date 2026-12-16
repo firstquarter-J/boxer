@@ -1,0 +1,122 @@
+.fleet-map-page { --map-surface: #102d39; --map-ocean: #153642; --map-edge: #365561; --map-height: clamp(470px, 64vh, 610px); }
+.fleet-map-heading { margin-bottom: 22px; }
+.fleet-map-countries { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 11px; margin-bottom: 15px; }
+.fleet-map-country { display: grid; align-content: start; gap: 11px; min-width: 0; padding: 13px 16px 15px; text-align: left; background: var(--paper); border: 1px solid var(--line); border-radius: 12px; }
+.fleet-map-country:hover { border-color: #8ab8b0; }
+.fleet-map-country[aria-pressed="true"] { border-color: #519789; background: #ebf7f3; box-shadow: inset 0 0 0 1px #519789; }
+.fleet-map-country-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.fleet-map-country-line strong { font-size: 14px; font-weight: 720; overflow-wrap: anywhere; }
+.fleet-map-country-line svg { margin-left: auto; color: #627b84; }
+.fleet-map-flag { display: grid; place-items: center; flex-shrink: 0; width: 33px; height: 28px; background: #eef4f4; border-radius: 7px; font-size: 19px; line-height: 1; }
+.fleet-map-country-counts { display: flex; flex-wrap: wrap; align-items: center; column-gap: 13px; row-gap: 1px; color: #4f6973; font-size: 12px; }
+.fleet-map-country-counts b { color: var(--ink); font-weight: 750; font-size: 20px; letter-spacing: -.041em; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.fleet-map-country-caption { display: flex; align-items: center; gap: 7px; min-height: 24px; color: #536d7a; font-size: 12px; }
+.fleet-map-country-caption i,.fleet-map-legend i,.fleet-map-count i { flex: none; width: 7px; height: 7px; border-radius: 50%; background: #96abb4; }
+.fleet-map-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(286px, .45fr); gap: 14px; align-items: start; }
+.fleet-map-card { position: relative; display: flex; flex-direction: column; min-width: 0; height: var(--map-height); overflow: hidden; color: #f5fafa; background: var(--map-surface); border: 1px solid #163c47; border-radius: 15px; }
+.fleet-map-card-heading { display: flex; align-items: center; justify-content: space-between; padding: 17px 19px 14px; gap: 10px; border-bottom: 1px solid var(--map-edge); }
+.fleet-map-context { display: block; color: #497077; font-size: 11px; line-height: 1.5; font-weight: 690; }
+.fleet-map-card-heading .fleet-map-context { color: #a5cccc; }
+.fleet-map-card-heading h2 { margin-top: 3px; font-size: 24px; }
+.fleet-map-all { color: #e6f4f4; background: #22414c; border: 1px solid #42616b; border-radius: 6px; padding: 6px 10px; font-size: 12px; white-space: nowrap; }
+.fleet-map-all:hover { background: #315761; }
+.fleet-map-viewport { position: relative; flex: 1; min-height: 0; overflow: hidden; background: radial-gradient(ellipse at 50% 35%, #1a434b, var(--map-ocean) 64%, #142f3b); }
+.fleet-map-viewport canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.fleet-map-viewport[data-zoomed="true"] canvas { touch-action: pan-y; cursor: grab; }
+.fleet-map-viewport[data-zoomed="true"] canvas:active { cursor: grabbing; }
+.fleet-map-marker { --marker-ink: #94e8ca; --marker-fill: #2b675e; position: absolute; display: grid; place-items: center; width: 30px; height: 30px; padding: 0; transform: translate(-50%, -50%); border: 1px solid #adf1d8; border-radius: 50%; color: var(--marker-ink); background: var(--marker-fill); box-shadow: 0 0 0 4px #90d9c229, 0 4px 10px #071c26aa; z-index: 1; }
+.fleet-map-marker.cluster { min-width: 32px; width: auto; padding-inline: 6px; font-size: 11px; font-weight: 780; font-variant-numeric: tabular-nums; }
+.fleet-map-marker.attention { --marker-ink: #ffe3a8; --marker-fill: #735319; border-color: #ffdd91; box-shadow: 0 0 0 4px #ffb94622, 0 4px 10px #071c26aa; }
+.fleet-map-marker.unknown { --marker-ink: #dce9f2; --marker-fill: #465f72; border-color: #b0c5d4; box-shadow: 0 0 0 4px #9eb6d524, 0 4px 10px #071c26aa; }
+.fleet-map-marker:hover,.fleet-map-marker[aria-pressed="true"] { z-index: 2; color: #133744; border-color: white; background: #f0fffb; }
+.fleet-map-marker:focus-visible,.fleet-map-zoom button:focus-visible,.fleet-map-all:focus-visible { z-index: 3; outline-color: #dfed6d; }
+.fleet-map-zoom { position: absolute; display: grid; right: 13px; bottom: 13px; z-index: 3; border: 1px solid #4e6b76; border-radius: 8px; background: #13323f; box-shadow: 0 3px 13px #071c2640; }
+.fleet-map-zoom button { display: grid; place-items: center; width: 34px; height: 33px; padding: 0; color: #cde3e4; background: transparent; border: 0; }
+.fleet-map-zoom button + button { border-top: 1px solid #4e6b76; }
+.fleet-map-zoom button:hover:enabled { color: white; background: #2b4f59; }
+.fleet-map-legend { display: flex; align-items: center; flex-wrap: wrap; gap: 7px 13px; padding: 11px 16px; border-top: 1px solid var(--map-edge); color: #d4e6e9; font-size: 11px; }
+.fleet-map-legend span,.fleet-map-count { display: inline-flex; align-items: center; gap: 5px; }
+.fleet-map-legend .attention i { background: #ffc76d; }
+.fleet-map-legend .healthy i { background: #83dbc1; }
+.fleet-map-coordinate-meta { margin-left: auto; padding: 3px 6px; font-size: 11px; }
+.fleet-map-coordinate-meta[aria-pressed="true"] { color: #132f3b; background: #d1eee7; border-color: #d1eee7; }
+.fleet-map-unavailable { position: absolute; inset: 50% 12px auto; margin: auto; width: fit-content; max-width: calc(100% - 24px); transform: translateY(-50%); z-index: 3; display: flex; align-items: center; justify-content: center; gap: 8px; padding: 12px 14px; border: 1px solid #5a8188; border-radius: 9px; background: #14343ff2; color: #e1eded; text-align: center; font-size: 13px; pointer-events: none; }
+.fleet-map-sidebar { display: grid; grid-template-rows: minmax(0, 1fr); gap: 10px; height: var(--map-height); min-width: 0; }
+.fleet-map-sidebar.has-hospital { grid-template-rows: minmax(175px, 36%) minmax(0, 1fr); }
+.fleet-map-directory,.fleet-map-hospital { display: flex; flex-direction: column; min-width: 0; min-height: 0; border: 1px solid var(--line); border-radius: 13px; background: var(--paper); overflow: hidden; }
+.fleet-map-directory header { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 15px 15px 10px; }
+.fleet-map-directory-count { color: var(--accent); font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.fleet-map-search { display: flex; align-items: center; gap: 7px; padding: 0 9px; margin: 0 13px 8px; color: #54717c; border: 1px solid #d0dde1; border-radius: 8px; background: #f8fbfb; }
+.fleet-map-search:focus-within { outline: 2px solid var(--focus); outline-offset: 1px; }
+.fleet-map-search input { border: 0; outline: 0; width: 100%; min-width: 0; background: transparent; padding: 7px 0; color: var(--ink); }
+.fleet-map-directory-list,.fleet-map-hospital-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.fleet-map-directory-list ul,.fleet-map-devices { margin: 0; padding: 0; list-style: none; }
+.fleet-map-hospital-link { display: grid; width: 100%; grid-template-columns: 30px minmax(0,1fr) auto; align-items: center; gap: 8px; min-height: 56px; padding: 8px 11px; border: 0; border-bottom: 1px solid #eaf0f2; background: transparent; text-align: left; }
+.fleet-map-hospital-link:focus-visible { outline-offset: -3px; }
+.fleet-map-hospital-link:hover,.fleet-map-hospital-link[aria-pressed="true"] { background: #ebf8f4; }
+.fleet-map-list-pin,.fleet-map-hospital-icon { display: grid; place-items: center; width: 30px; height: 30px; color: var(--accent); border-radius: 7px; background: var(--accent-light); }
+.fleet-map-list-pin.attention { color: var(--warn); background: var(--warn-light); }
+.fleet-map-list-pin.unknown { color: var(--unknown); background: var(--unknown-light); }
+.fleet-map-list-info { display: grid; gap: 2px; min-width: 0; }
+.fleet-map-list-info strong { font-size: 13px; font-weight: 710; overflow-wrap: anywhere; }
+.fleet-map-list-info > span { color: var(--subtle); font-size: 11px; overflow-wrap: anywhere; }
+.fleet-map-hospital-link > svg { color: #6e8793; }
+.fleet-map-directory footer,.fleet-map-filter,.fleet-map-detail-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 10px; color: var(--subtle); font-size: 11px; }
+.fleet-map-directory footer { margin-top: auto; padding: 8px 13px; border-top: 1px solid var(--line); }
+.fleet-map-filter { align-items: center; padding: 3px 10px; margin: 0 8px; background: var(--accent-light); border-radius: 6px; }
+.fleet-map-filter .text-button { font-size: 11px; }
+.fleet-map-more { display: block; width: calc(100% - 18px); margin: 8px 9px; padding: 7px; border: 1px solid var(--line); border-radius: 7px; color: var(--accent); background: #f7faf9; font-size: 12px; font-weight: 650; }
+.fleet-map-more:hover { border-color: #8ab8b0; }
+.fleet-map-inline-message { display: grid; justify-items: center; gap: 12px; padding: 20px 12px; color: var(--subtle); text-align: center; font-size: 13px; }
+.fleet-map-hospital-heading { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: 9px; padding: 13px 12px 9px; }
+.fleet-map-hospital-heading h2 { margin-top: 2px; font-size: 17px; overflow-wrap: anywhere; }
+.fleet-map-hospital-icon { width: 35px; height: 36px; border-radius: 8px; }
+.fleet-map-hospital-metrics { display: flex; flex-wrap: wrap; gap: 4px 9px; align-items: center; padding: 0 12px 8px; border-bottom: 1px solid var(--line); color: var(--subtle); font-size: 11px; }
+.fleet-map-hospital-metrics strong { flex: 0 0 100%; color: var(--ink); font-size: 12px; }
+.fleet-map-count.attention i { background: #d99525; }
+.fleet-map-count.healthy i { background: #39a68b; }
+.fleet-map-detail-meta { padding: 9px 12px 1px; }
+.fleet-map-devices { padding: 8px 10px 9px; }
+.fleet-map-device { border: 1px solid #e0e9eb; border-radius: 8px; padding: 9px; }
+.fleet-map-device + .fleet-map-device { margin-top: 7px; }
+.fleet-map-device-top { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 4px 8px; }
+.fleet-map-device-top strong { font-size: 13px; overflow-wrap: anywhere; }
+.fleet-map-device-top p { color: var(--subtle); font-size: 11px; overflow-wrap: anywhere; }
+.fleet-map-device-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; margin-top: 7px; }
+.fleet-map-device-facts > div { border-radius: 6px; background: var(--wash); padding: 5px 6px; }
+.fleet-map-device-facts dt { font-size: 10px; }
+.fleet-map-device-facts dd { font-size: 11px; font-weight: 650; }
+.fleet-map-device .text-button { margin-top: 4px; font-size: 11px; }
+
+@media (max-width: 1020px) {
+  .fleet-map-layout { grid-template-columns: minmax(0, 1fr) minmax(240px, .6fr); }
+  .fleet-map-country { padding-inline: 11px; }
+}
+@media (max-width: 850px) {
+  .fleet-map-page { --map-height: clamp(320px, 56svh, 460px); }
+  .fleet-map-layout { grid-template-columns: minmax(0, 1fr); }
+  .fleet-map-sidebar { height: auto; }
+  .fleet-map-directory-list { max-height: 320px; }
+  .fleet-map-sheet { position: fixed; inset: auto 0 0; width: min(100%, 560px); max-width: 100%; max-height: 86svh; margin: 0 auto; padding: 0; border: 0; border-radius: 16px 16px 0 0; background: transparent; color: var(--ink); }
+  .fleet-map-sheet::backdrop { background: #08232e75; }
+  .fleet-map-sheet .fleet-map-hospital { border-radius: 16px 16px 0 0; max-height: 86svh; padding-bottom: env(safe-area-inset-bottom); }
+  .fleet-map-sheet .fleet-map-hospital-heading { padding: 17px 15px 12px; }
+  .fleet-map-sheet .fleet-map-hospital-heading h2 { font-size: 20px; }
+}
+@media (max-width: 600px) {
+  .fleet-map-heading { align-items: flex-start; margin-bottom: 15px; }
+  .fleet-map-heading h1 { font-size: clamp(21px, 6vw, 29px); }
+  .fleet-map-heading .control { min-height: 32px; padding: 4px 7px; gap: 4px; font-size: 11px; }
+  .fleet-map-countries { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; margin-bottom: 10px; }
+  .fleet-map-country { padding: 9px 10px; gap: 5px; border-radius: 9px; }
+  .fleet-map-country-line { gap: 6px; }
+  .fleet-map-country-line strong { font-size: 13px; }
+  .fleet-map-country-counts b { font-size: 17px; }
+  .fleet-map-country-caption { min-height: 20px; }
+  .fleet-map-flag { width: 27px; height: 24px; font-size: 16px; }
+  .fleet-map-card-heading { padding: 11px 12px 9px; }
+  .fleet-map-card-heading h2 { font-size: 19px; }
+  .fleet-map-legend { padding: 8px 10px; gap: 6px 10px; }
+  .fleet-map-coordinate-meta { margin-left: 0; }
+  .fleet-map-marker { width: 28px; height: 28px; }
+}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { ApiError, post, request, type DeviceSelection, type Session } from "./api";
 import { Chat, useConversation } from "./chat";
@@ -7,9 +7,11 @@ import { Flows } from "./flows";
 import { Icon } from "./icons";
 import "./styles.css";
 
-type View = "fleet" | "chat" | "flow";
+type View = "fleet" | "map" | "chat" | "flow";
+const FleetMap = lazy(() => import("./fleet-map"));
 const views = [
   {id: "fleet", label: "장비 현황"},
+  {id: "map", label: "운영 지도"},
   {id: "chat", label: "박서 대화"},
   {id: "flow", label: "질문 처리 구조"},
 ] as const;
@@ -102,6 +104,9 @@ function Console({session, onSessionError}: {
           onSelect={select} onChat={() => navigate("chat")} onSessionError={onSessionError}>
           {view === "fleet" && selection && <Chat {...chatProps} compact/>}
         </Fleet>
+        {view === "map" && <Suspense fallback={<p className="loading-caption" role="status">운영 지도 불러오는 중</p>}>
+          <FleetMap onOpenDevice={openDevice} onSessionError={onSessionError}/>
+        </Suspense>}
         {view === "chat" && <div className="chat-page">
           <header className="page-heading">
             <div><h1>박서 대화</h1>

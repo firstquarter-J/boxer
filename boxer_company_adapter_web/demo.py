@@ -1,4 +1,4 @@
-"""로컬 데모의 한국 장비와 녹화 조회 데이터."""
+"""로컬 데모 지도, 장비와 녹화 조회 데이터."""
 
 from __future__ import annotations
 
@@ -31,6 +31,37 @@ _RECORDINGS = {
     "2026-12-03": ((1, "09:40:31"), (0, None), (2, "12:05:37"), (1, "09:12:10"),
                    (3, "12:06:35"), (4, "13:25:44"), (3, "11:35:14"), (2, "10:39:01")),
 }
+# 운영 병원과 관계없는 예시 좌표다. 병원 번호는 국가 안에서만 고유하다.
+_MAP_HOSPITALS = {
+    "kr": (
+        (1, "미래해봄병원", 37.5548, 126.9722),
+        (2, "한별여성병원", 35.1595, 129.0554),
+        (3, "푸른산부인과", 35.8714, 128.6014),
+        (4, "온빛여성병원", 36.3504, 127.3845),
+    ),
+    "us": (
+        (1, "로스앤젤레스 데모 클리닉", 34.0522, -118.2437),
+        (2, "뉴욕 데모 클리닉", 40.7128, -74.0060),
+    ),
+    "id": (
+        (1, "자카르타 데모 클리닉", -6.2088, 106.8456),
+        (2, "수라바야 데모 클리닉", -7.2575, 112.7521),
+    ),
+    "vn": (
+        (1, "하노이 데모 클리닉", 21.0278, 105.8342),
+        (2, "호찌민 데모 클리닉", 10.8231, 106.6297),
+    ),
+}
+_MAP_DEVICE_STATES = {
+    "us": (("healthy", "attention"), ("healthy",)),
+    "id": (("healthy",), ("unknown",)),
+    "vn": (("attention",), ("healthy", "healthy")),
+}
+_MAP_REASONS = {
+    "healthy": "장비와 에이전트 연결 확인",
+    "attention": "최근 캡처보드 이상",
+    "unknown": "장비 보고 기한 초과",
+}
 
 
 def _recordings(seq: int, day: str):
@@ -49,6 +80,47 @@ def _devices() -> list[dict]:
             "lastRecordedAt": last, "events": _EVENTS.get(seq, []),
         })
     return values
+
+
+def _map_response(country: str, path: str, kr_devices: list[dict]) -> httpx.Response:
+    rows = _MAP_HOSPITALS.get(country, ())
+    if not rows:
+        return httpx.Response(404, json={"code": "not_found"})
+    base = {
+        "country": country,
+        # 한국 지도 장비를 선택하면 기존 장비와 같은 스냅샷으로 대화를 연다.
+        "snapshotId": _SNAPSHOT if country == "kr" else f"{_SNAPSHOT}-{country}",
+        "asOf": _AS_OF,
+        "sourceErrors": [],
+    }
+    hospitals = []
+    for seq, name, lat, lng in rows:
+        if country == "kr":
+            devices = [device for device in kr_devices if device["hospitalName"] == name]
+        else:
+            devices = []
+            for room, status in enumerate(_MAP_DEVICE_STATES[country][seq - 1], start=1):
+                device_seq = seq * 10 + room
+                devices.append({
+                    "deviceSeq": device_seq, "deviceName": f"MB2-DEMO-{country.upper()}-{device_seq:03d}",
+                    "hospitalName": name, "roomName": f"{room}진료실", "version": "2.11.317",
+                    "status": status, "reason": _MAP_REASONS[status],
+                    "lastReportedAt": _AS_OF if status != "unknown" else None, "events": [],
+                })
+        hospital = {
+            "hospitalSeq": seq, "hospitalName": name, "lat": lat, "lng": lng,
+            "deviceCount": len(devices),
+            "counts": {
+                status: sum(device["status"] == status for device in devices)
+                for status in _MAP_REASONS
+            },
+        }
+        if path.endswith(f"/{seq}"):
+            return httpx.Response(200, json={**base, "hospital": hospital, "devices": devices})
+        hospitals.append(hospital)
+    if path.endswith("/query"):
+        return httpx.Response(200, json={**base, "hospitals": hospitals})
+    return httpx.Response(404, json={"code": "not_found"})
 
 
 class DemoCompanyApi:
@@ -71,6 +143,8 @@ class DemoCompanyApi:
             "recordingDate": _AS_OF[:10],
         }
         devices = _devices()
+        if path.startswith("/internal/v1/dashboard/hospitals/"):
+            return _map_response(request.headers["X-Boxer-Country"], path, devices)
         if path == "/internal/v1/dashboard/devices/query":
             search = body.get("search", "").casefold().split()
             matches = [

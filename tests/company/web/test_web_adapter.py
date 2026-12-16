@@ -36,9 +36,22 @@ def test_slack_login_rejects_other_workspace_and_rechecks_revocation(tmp_path: P
         assert request.url.path == "/openid/connect/keys"
         return httpx.Response(200, json={"keys": [key.as_dict(private=False)]})
 
+    demo_company = DemoCompanyApi()
+    map_requests = []
+    revoke_during_query = False
+
+    async def company(request: httpx.Request) -> httpx.Response:
+        if "/hospitals/" in request.url.path:
+            map_requests.append(request.headers["X-Boxer-Country"])
+        response = await demo_company(request)
+        if revoke_during_query:
+            # 조회하는 동안 권한이 회수되면 이미 받은 지도 데이터도 반환하지 않는다.
+            store.set_allowed(_WORKSPACE, _USER, False, "운영자", "owner", "00000000000000000001.000000")
+        return response
+
     app = create_app(
         settings, membership=store, slack_transport=httpx.MockTransport(slack),
-        company_transport=httpx.MockTransport(DemoCompanyApi()),
+        company_transport=httpx.MockTransport(company),
     )
     with TestClient(app, base_url=_ORIGIN, follow_redirects=False) as client:
         assert client.get("/api/session").json()["authenticated"] is False
@@ -57,12 +70,18 @@ def test_slack_login_rejects_other_workspace_and_rechecks_revocation(tmp_path: P
             return client.get("/auth/callback", params={"code": "test", "state": state})
 
         assert login("TOTHER").status_code == 403
-        assert client.get("/api/devices").status_code == 401
+        assert client.get("/api/fleet-map").status_code == 401
         assert login(_WORKSPACE).status_code == 303
         assert client.get("/api/session").json()["displayName"] == "운영자"
         assert client.get("/api/devices").status_code == 200
-        store.set_allowed(_WORKSPACE, _USER, False, "운영자", "owner", "00000000000000000001.000000")
-        assert client.get("/api/devices").status_code == 403
+        countries = client.get("/api/fleet-map").json()["countries"]
+        assert {item["country"]: item["status"] for item in countries} == {
+            "kr": "ready", "us": "unavailable", "id": "unavailable", "vn": "unavailable",
+        }
+        assert client.get("/api/fleet-map/us/hospitals/1").status_code == 404
+        assert map_requests == ["kr"]
+        revoke_during_query = True
+        assert client.get("/api/fleet-map").status_code == 403
         assert client.get("/api/session").json()["authenticated"] is False
 
 
@@ -71,8 +90,14 @@ def test_demo_dialog_is_bound_to_session_and_origin(tmp_path: Path):
     app = create_app(settings)
     with TestClient(app, base_url=settings.origin) as client:
         session = client.get("/api/session").json()
-        devices = client.get("/api/devices").json()
-        payload = {"deviceSeq": 1, "snapshotId": devices["snapshotId"]}
+        countries = client.get("/api/fleet-map").json()["countries"]
+        assert {country["country"] for country in countries if country["hospitals"]} == {"kr", "us", "id", "vn"}
+        # 같은 병원 번호는 나라에 따라 다른 장비로 연결된다.
+        detail = client.get("/api/fleet-map/kr/hospitals/1").json()
+        us_detail = client.get("/api/fleet-map/us/hospitals/1").json()
+        assert detail["hospital"]["hospitalName"] != us_detail["hospital"]["hospitalName"]
+        assert us_detail["hospital"]["deviceCount"] == len(us_detail["devices"]) == 2
+        payload = {"deviceSeq": detail["devices"][0]["deviceSeq"], "snapshotId": detail["snapshotId"]}
         headers = {"Origin": settings.origin, "X-CSRF-Token": session["csrfToken"]}
         assert client.post("/api/conversations", json=payload).status_code == 403
         created = client.post("/api/conversations", json=payload, headers=headers)
