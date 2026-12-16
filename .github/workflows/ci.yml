@@ -70,6 +70,7 @@ jobs:
           for package_name in (
               "boxer_company",
               "boxer_company_adapter_slack",
+              "boxer_company_adapter_web",
               "boxer_company_api",
           ):
               if importlib.util.find_spec(package_name) is not None:
@@ -106,6 +107,20 @@ jobs:
         working-directory: widget
         run: pnpm build
 
+  company-web-build:
+    name: Company Web Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: boxer_company_adapter_web/ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+      - run: npm run build
+
   company-tests:
     name: Company Tests
     runs-on: ubuntu-latest
@@ -128,6 +143,7 @@ jobs:
           python -m pip install -e ./boxer_company
           python -m pip install -e ./boxer_company_adapter_slack
           python -m pip install -e ./boxer_company_api
+          python -m pip install -e ./boxer_company_adapter_web
 
       - name: Verify company API isolated wheel
         run: |
@@ -184,6 +200,7 @@ jobs:
           for package_name in (
               "boxer_adapter_slack",
               "boxer_company_adapter_slack",
+              "boxer_company_adapter_web",
               "boxer_adapter_web",
               "slack_bolt",
           ):
@@ -198,6 +215,7 @@ jobs:
           forbidden_paths = (
               "boxer_adapter_slack/",
               "boxer_company_adapter_slack/",
+              "boxer_company_adapter_web/",
               "boxer_adapter_web/",
           )
           for file_path in distribution.files or ():
