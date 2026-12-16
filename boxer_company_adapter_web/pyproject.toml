@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "boxer-company-adapter-web"
+version = "0.1.0"
+description = "Internal Korean operations console for Boxer."
+requires-python = ">=3.11"
+dependencies = [
+  "boxer-company>=0.1.1",
+  "fastapi==0.116.1",
+  "httpx>=0.28,<1",
+  "joserfc>=1.7.5,<2",
+  "pydantic>=2.11,<3",
+  "uvicorn==0.35.0",
+]
+
+[project.scripts]
+boxer-company-web = "boxer_company_adapter_web.runtime:main"
+
+[tool.setuptools]
+packages = ["boxer_company_adapter_web"]
+
+[tool.setuptools.package-dir]
+boxer_company_adapter_web = "."

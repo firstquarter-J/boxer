@@ -1,0 +1,360 @@
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+import hmac
+from typing import Annotated, TypeVar
+import secrets
+import ssl
+import time
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from starlette.concurrency import run_in_threadpool
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.requests import ClientDisconnect
+from starlette.staticfiles import StaticFiles
+import httpx
+
+from boxer_company.access.membership import BaseAccessStore, LocalFileBaseAccessStore, StoreUnavailable
+
+from .auth import IdentityRejected, exchange_identity, login_url
+from .company_api import CompanyApi, Status, Turn, WebProblem
+from .config import WebSettings
+from .state import CONVERSATION_TTL_SECONDS, LOGIN_TTL_SECONDS, SESSION_TTL_SECONDS
+from .state import Conversation, Sessions, WebSession
+
+
+class ConversationInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    deviceSeq: int | None = Field(default=None, gt=0, le=2**63 - 1)
+    snapshotId: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> ConversationInput:
+        if (self.deviceSeq is None) != (self.snapshotId is None):
+            raise ValueError("장비 ID와 스냅샷 ID를 함께 보내 주세요.")
+        return self
+
+
+class TurnInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    question: str = Field(min_length=1, max_length=2000)
+
+    @field_validator("question")
+    @classmethod
+    def strip_question(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("질문을 입력해 주세요.")
+        return value.strip()
+
+
+def problem_response(problem: WebProblem) -> JSONResponse:
+    content = {"code": problem.code, "message": problem.message}
+    if problem.request_id:
+        content["requestId"] = problem.request_id
+    return JSONResponse(content, status_code=problem.status)
+
+
+_Input = TypeVar("_Input", bound=BaseModel)
+
+
+async def read_input(request: Request, model: type[_Input]) -> _Input:
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        raise WebProblem(415, "invalid_input", "JSON 요청이 필요합니다.")
+    # 브라우저 요청 바이트를 제한한 다음 Pydantic으로 형식과 필드를 확인한다.
+    body = bytearray()
+    try:
+        async with asyncio.timeout(10):
+            async for chunk in request.stream():
+                if len(chunk) + len(body) > 32_768:
+                    raise WebProblem(413, "invalid_input", "입력 가능한 질문 길이를 초과했습니다.")
+                body.extend(chunk)
+        return model.model_validate_json(body)
+    except (ValidationError, ClientDisconnect, TimeoutError):
+        raise WebProblem(422, "invalid_input", "요청 내용을 확인해 주세요.") from None
+
+
+def create_app(
+    settings: WebSettings | None = None,
+    *,
+    membership: BaseAccessStore | None = None,
+    company_transport: httpx.AsyncBaseTransport | None = None,
+    slack_transport: httpx.AsyncBaseTransport | None = None,
+) -> FastAPI:
+    settings = settings or WebSettings.from_env()
+    if settings.demo:
+        from .demo import DemoCompanyApi
+
+        # 데모의 HTTP 요청은 메모리 구현으로만 연결한다.
+        company_transport = httpx.MockTransport(DemoCompanyApi())
+    if not settings.demo and membership is None:
+        if settings.state_path is None:
+            raise ValueError("한국 박서 권한 경로가 필요합니다.")
+        membership = LocalFileBaseAccessStore(state_path=settings.state_path)
+
+    # 사설 인증서의 신뢰 범위는 회사 API 연결에 한정한다.
+    api_verify = ssl.create_default_context(cafile=str(settings.api_ca_file)) if settings.api_ca_file else True
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        async with (
+            httpx.AsyncClient(transport=slack_transport, trust_env=False, timeout=8) as slack,
+            httpx.AsyncClient(transport=company_transport, trust_env=False, verify=api_verify) as company,
+        ):
+            app.state.slack = slack
+            app.state.company = CompanyApi(settings, company)
+            yield
+
+    app = FastAPI(
+        docs_url=None, redoc_url=None, openapi_url=None,
+        lifespan=lifespan,
+    )
+    app.add_middleware(
+        TrustedHostMiddleware,
+        allowed_hosts=[urlsplit(settings.origin).hostname],
+        www_redirect=False,
+    )
+    cookie_name = "boxer-demo" if settings.demo else "__Host-boxer-session"
+    login_cookie = "__Host-boxer-login"
+    sessions = Sessions()
+
+    @app.middleware("http")
+    async def add_security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+            "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+        )
+        return response
+
+    @app.exception_handler(WebProblem)
+    async def handle_problem(_request: Request, error: WebProblem):
+        return problem_response(error)
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(_request: Request, _error: RequestValidationError):
+        return problem_response(WebProblem(422, "invalid_input", "요청 내용을 확인해 주세요."))
+
+    def set_cookie(response, name: str, value: str, *, max_age: int) -> None:
+        response.set_cookie(
+            name, value, path="/", max_age=max_age,
+            httponly=True, secure=not settings.demo, samesite="lax",
+        )
+
+    async def allowed_display_name(user: str) -> str:
+        if settings.demo:
+            return "테스트 운영자"
+        try:
+            # Slack과 같은 JSON 정본을 매 요청 읽는다. 쓰기나 별도 사용자 목록은 사용하지 않는다.
+            member = await run_in_threadpool(membership.get_member, settings.workspace_id, user)
+        except StoreUnavailable:
+            raise WebProblem(503, "membership_unavailable", "박서 사용 권한을 확인할 수 없습니다.") from None
+        if member is None or not member.allowed:
+            raise WebProblem(403, "access_denied", "박서 사용 권한이 필요합니다.")
+        return member.display_name or user
+
+    async def authorize(request: Request, *, csrf: bool = False) -> WebSession:
+        key = request.cookies.get(cookie_name, "")
+        session = sessions.current(key)
+        if session is None:
+            raise WebProblem(401, "login_required", "슬랙 로그인이 필요합니다.")
+        if csrf and (
+            request.headers.get("origin") != settings.origin
+            or not hmac.compare_digest(
+                request.headers.get("x-csrf-token", "").encode(), session.csrf.encode()
+            )
+        ):
+            raise WebProblem(403, "csrf_rejected", "요청 출처를 확인할 수 없습니다.")
+        try:
+            session.display_name = await allowed_display_name(session.user_id)
+        except WebProblem:
+            sessions.sessions.pop(key, None)
+            raise
+        if sessions.current(key) is not session:
+            raise WebProblem(401, "login_required", "슬랙 로그인이 필요합니다.")
+        return session
+
+    @app.get("/auth/login")
+    async def login(request: Request):
+        if settings.demo:
+            return RedirectResponse("/", status_code=303)
+        try:
+            key, attempt = sessions.new_login(request.cookies.get(login_cookie, ""))
+        except OverflowError:
+            raise WebProblem(503, "login_busy", "잠시 후 로그인해 주세요.") from None
+        response = RedirectResponse(
+            login_url(settings, state=attempt.state, nonce=attempt.nonce), status_code=303,
+        )
+        set_cookie(response, login_cookie, key, max_age=LOGIN_TTL_SECONDS)
+        return response
+
+    @app.get("/auth/callback")
+    async def callback(
+        request: Request,
+        code: Annotated[str, Query(max_length=2048)] = "",
+        state: Annotated[str, Query(max_length=128)] = "",
+    ):
+        if settings.demo:
+            raise WebProblem(404, "not_found", "요청한 경로가 없습니다.")
+        attempt = sessions.consume_login(request.cookies.get(login_cookie, ""))
+        if attempt is None or not code or not hmac.compare_digest(state.encode(), attempt.state.encode()):
+            raise WebProblem(403, "login_rejected", "슬랙 로그인 요청을 확인할 수 없습니다.")
+        try:
+            user = await exchange_identity(settings, app.state.slack, code=code, nonce=attempt.nonce)
+        except IdentityRejected:
+            raise WebProblem(403, "login_rejected", "한국 워크스페이스 슬랙 로그인을 확인해 주세요.") from None
+        name = await allowed_display_name(user)
+        sessions.sessions.pop(request.cookies.get(cookie_name, ""), None)
+        try:
+            key, _ = sessions.new_session(user, name)
+        except OverflowError:
+            raise WebProblem(503, "login_busy", "잠시 후 로그인해 주세요.") from None
+        response = RedirectResponse("/", status_code=303)
+        set_cookie(response, cookie_name, key, max_age=SESSION_TTL_SECONDS)
+        response.delete_cookie(login_cookie, path="/", secure=True, httponly=True)
+        return response
+
+    @app.get("/api/session")
+    async def session_status(request: Request):
+        key = request.cookies.get(cookie_name, "")
+        if sessions.current(key) is None:
+            if not settings.demo:
+                return {"authenticated": False, "demo": False}
+            key, session = sessions.new_session("UDEMO", "테스트 운영자")
+            response = JSONResponse({
+                "authenticated": True, "demo": True,
+                "displayName": session.display_name, "csrfToken": session.csrf,
+            })
+            set_cookie(response, cookie_name, key, max_age=SESSION_TTL_SECONDS)
+            return response
+        session = await authorize(request)
+        return {
+            "authenticated": True, "demo": settings.demo,
+            "displayName": session.display_name, "csrfToken": session.csrf,
+        }
+
+    @app.post("/api/logout")
+    async def logout(request: Request):
+        await authorize(request, csrf=True)
+        sessions.sessions.pop(request.cookies.get(cookie_name, ""), None)
+        response = JSONResponse({"authenticated": False, "demo": settings.demo})
+        response.delete_cookie(cookie_name, path="/", secure=not settings.demo, httponly=True)
+        return response
+
+    @app.get("/api/devices")
+    async def devices(
+        request: Request,
+        search: Annotated[str, Query(max_length=120)] = "",
+        status: Status | None = None,
+        page: Annotated[int, Query(ge=1, le=10000)] = 1,
+        snapshotId: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+    ):
+        session = await authorize(request)
+        query = {"search": search.strip(), "page": page, "snapshotId": snapshotId, "status": status}
+        value = await app.state.company.devices(
+            session.user_id, **{key: item for key, item in query.items() if item is not None}
+        )
+        await authorize(request)
+        return value
+
+    @app.get("/api/devices/{device_seq}")
+    async def device(
+        request: Request,
+        device_seq: int,
+        snapshotId: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+    ):
+        session = await authorize(request)
+        if not 0 < device_seq < 2**63:
+            raise WebProblem(404, "device_not_found", "장비 정보를 확인할 수 없습니다.")
+        value = await app.state.company.device(session.user_id, device_seq, snapshotId)
+        await authorize(request)
+        return value
+
+    @app.post("/api/conversations")
+    async def create_conversation(request: Request):
+        session = await authorize(request, csrf=True)
+        body = await read_input(request, ConversationInput)
+        if body.deviceSeq is not None:
+            await app.state.company.device(session.user_id, body.deviceSeq, body.snapshotId)
+        await authorize(request, csrf=True)
+        session.prune_conversations()
+        if len(session.conversations) >= 48:
+            raise WebProblem(429, "conversation_limit", "잠시 후 새 대화를 시작해 주세요.")
+        # 내부 질문 API는 식별자의 첫 글자를 영숫자로 제한한다.
+        conversation_id = "web-" + secrets.token_urlsafe()
+        session.conversations[conversation_id] = Conversation(
+            device_seq=body.deviceSeq,
+            snapshot_id=body.snapshotId,
+            expires_at=time.monotonic() + CONVERSATION_TTL_SECONDS,
+        )
+        return {
+            "conversationId": conversation_id,
+            "deviceSeq": body.deviceSeq,
+            "expiresIn": CONVERSATION_TTL_SECONDS,
+        }
+
+    @app.post("/api/conversations/{conversation_id}/turns")
+    async def turn(request: Request, conversation_id: str):
+        session = await authorize(request, csrf=True)
+        body = await read_input(request, TurnInput)
+        conversation = session.conversation(conversation_id)
+        if conversation is None:
+            raise WebProblem(404, "conversation_expired", "새 대화가 필요합니다.")
+        if conversation.active:
+            raise WebProblem(409, "turn_in_progress", "진행 중인 질문이 있습니다.")
+        # 같은 대화에서 한 요청씩 보내고 실패가 불명확하면 공유 문맥을 폐기한다.
+        conversation.active = True
+        sequence = conversation.next_sequence
+        conversation.next_sequence += 1
+        try:
+            value = await app.state.company.turn(
+                session.user_id, conversation_id, conversation, body.question, sequence,
+            )
+            await authorize(request, csrf=True)
+            if session.conversation(conversation_id) is not conversation:
+                raise WebProblem(404, "conversation_expired", "새 대화가 필요합니다.")
+            conversation.expires_at = time.monotonic() + CONVERSATION_TTL_SECONDS
+            return _public_turn(value)
+        except BaseException as error:
+            if (
+                not isinstance(error, WebProblem) or error.status >= 500
+                or error.code == "snapshot_expired"
+            ):
+                session.conversations.pop(conversation_id, None)
+            raise
+        finally:
+            conversation.active = False
+
+    def interface():
+        index = settings.ui_path / "index.html"
+        if not index.is_file():
+            raise WebProblem(503, "ui_unavailable", "운영 웹 빌드가 필요합니다.")
+        return FileResponse(index)
+
+    app.add_api_route("/", interface, methods=["GET"], include_in_schema=False)
+    if (settings.ui_path / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=settings.ui_path / "assets"))
+    return app
+
+
+def _public_turn(result: Turn) -> dict:
+    value = result.model_dump(include={"requestId", "outcome", "route", "evidence"})
+    # 회사 API의 Slack DM 전용 답변이나 첨부 데이터는 브라우저에 전달하지 않는다.
+    value["messages"] = [
+        {"body": item.body}
+        for item in result.messages if item.deliveryScope == "conversation"
+    ]
+    value["evidence"] = value["evidence"] or []
+    if not value["messages"]:
+        value["outcome"] = "denied"
+        value["evidence"] = []
+        value["messages"] = [{"body": "웹에서 표시할 수 없는 답변입니다."}]
+    return value
