@@ -11,6 +11,7 @@ def load_managed_device_rows(
     *,
     device_names: Sequence[str] | None = None,
     include_contacts: bool = False,
+    include_coordinates: bool = False,
 ) -> list[dict[str, Any]]:
     names = tuple(dict.fromkeys(name.strip() for name in device_names or () if name.strip()))
     if device_names is not None and not names:
@@ -21,10 +22,11 @@ def load_managed_device_rows(
     # 설치와 활성 정보가 없는 기존 장비는 현행 감시 대상 기준을 유지한다.
     # 연락처 열은 문자 전송용 장비 감시에서만 읽는다.
     contacts = ", h.telephone AS hospitalTelephone, h.deviceAlertPhone" if include_contacts else ""
+    coordinates = ", h.lat AS hospitalLat, h.lng AS hospitalLng" if include_coordinates else ""
     query = (
         "SELECT d.seq AS deviceSeq, d.deviceName, d.hospitalSeq, "
         "d.hospitalRoomSeq, h.hospitalName, hr.roomName, d.version "
-        f"{contacts} "
+        f"{contacts}{coordinates} "
         "FROM devices d "
         "INNER JOIN hospitals h ON d.hospitalSeq = h.seq "
         "LEFT JOIN hospital_rooms hr ON d.hospitalRoomSeq = hr.seq "
