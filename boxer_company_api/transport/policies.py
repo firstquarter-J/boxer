@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import re
 
-from boxer_company_api.transport.auth import CallerPrincipal
+from fastapi import Request
+
+from boxer_company_api.transport.auth import CallerPrincipal, CallerRegistry
+from boxer_company_api.config.settings import CompanyApiCallerSettings
 from boxer_company_api.transport.problems import CompanyApiProblem
 from boxer_company_api.assistant.schemas import AssistantTurnInput
 
@@ -23,6 +26,8 @@ _CHANNEL_CONTEXT_SOURCES = {
     "api": frozenset(),
 }
 _TURN_CAPABILITY = "assistant.turn.read"
+_DASHBOARD_CAPABILITY = "assistant.dashboard.read"
+_WEB_READ_CAPABILITIES = frozenset({_TURN_CAPABILITY, _DASHBOARD_CAPABILITY})
 _DEVICE_PROBE_CAPABILITY = "assistant.device.probe"
 _DEVICE_SSH_OPEN_CAPABILITY = "assistant.device.ssh.open"
 _OPERATION_EXECUTE_CAPABILITY = "assistant.operation.execute"
@@ -137,6 +142,39 @@ def authorize_turn(
         for entry in turn.contextEntries
     ):
         _raise_not_allowed(request_id)
+    return principal
+
+
+def is_company_web_read_caller(caller: CompanyApiCallerSettings | CallerPrincipal) -> bool:
+    # 사내 웹 token은 한 조직에 묶고 Slack과 실행 권한을 함께 등록할 수 없다.
+    return (
+        caller.channels == frozenset({"web"})
+        and len(caller.tenant_ids) == 1
+        and "*" not in caller.tenant_ids
+        and caller.capabilities == _WEB_READ_CAPABILITIES
+    )
+
+
+def authorize_web_read(
+    request: Request,
+    caller_registry: CallerRegistry,
+    tenant_id: str,
+    actor_id: str | None,
+    capability: str,
+) -> CallerPrincipal:
+    request_id = validate_request_id(request.headers.get("X-Request-ID"))
+    principal = caller_registry.authenticate(request.headers.get("Authorization"), request_id)
+    if (
+        request.headers.get("X-Boxer-Country") != "kr"
+        or not is_company_web_read_caller(principal)
+        or capability not in principal.capabilities
+        or tenant_id not in principal.tenant_ids
+        or not actor_id
+        or actor_id == "*"
+        or not _matches_scope(actor_id, principal.actor_ids)
+    ):
+        _raise_not_allowed(request_id)
+    request.state.request_id = request_id
     return principal
 
 

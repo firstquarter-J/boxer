@@ -8,10 +8,9 @@ import logging
 import re
 from typing import Any, Callable, Mapping, Sequence
 
-from boxer.core import settings as core_settings
 from boxer_company.common.formatting import _display_value, _positive_int
-from boxer.retrieval.connectors.db import _create_db_connection
 from boxer_company.config import settings as company_settings
+from boxer_company.devices.inventory import load_managed_device_rows
 from boxer_company.devices.routes.alert_action import (
     DeviceHealthAlertActionTarget,
     _build_device_health_alert_sms_guide,
@@ -839,45 +838,8 @@ def _load_device_health_monitor_devices(
     *,
     device_names: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
-    # 전체 탐색과 후보 재검증이 같은 대상 제외 조건을 사용한다.
-    names = tuple(
-        dict.fromkeys(
-            _text(name) for name in (device_names or ()) if _text(name)
-        )
-    )
-    if device_names is not None and not names:
-        return []
-    if not core_settings.DB_QUERY_ENABLED:
-        raise RuntimeError("DB query is disabled")
-    connection = _create_db_connection(core_settings.DB_QUERY_TIMEOUT_SEC)
-    try:
-        with connection.cursor() as cursor:
-            # 자동문자는 전용 번호만 내부에서 사용하고 API delivery에는 싣지 않는다.
-            query = (
-                "SELECT d.seq AS deviceSeq, d.deviceName, d.hospitalSeq, "
-                "d.hospitalRoomSeq, h.hospitalName, h.telephone AS hospitalTelephone, "
-                "h.deviceAlertPhone AS hospitalDeviceAlertPhone, hr.roomName "
-                "FROM devices d "
-                "INNER JOIN hospitals h ON d.hospitalSeq = h.seq "
-                "LEFT JOIN hospital_rooms hr ON d.hospitalRoomSeq = hr.seq "
-                "WHERE d.hospitalSeq IS NOT NULL "
-                "AND COALESCE(d.deviceName, '') <> '' "
-                "AND COALESCE(h.hospitalName, '') NOT REGEXP '^[0-9]+_' "
-                "AND COALESCE(d.activeFlag, 1) = 1 "
-                "AND COALESCE(d.installFlag, 1) = 1 "
-            )
-            if device_names is not None:
-                # DB에는 LED 후보만 한 번에 조회하고 장비명은 값으로 바인딩한다.
-                placeholders = ", ".join("%s" for _ in names)
-                query += f"AND d.deviceName IN ({placeholders}) "
-            query += (
-                "ORDER BY d.hospitalSeq ASC, COALESCE(hr.roomName, '') ASC, "
-                "d.deviceName ASC, d.seq DESC"
-            )
-            cursor.execute(query, names)
-            rows = cursor.fetchall() or []
-    finally:
-        connection.close()
+    # 알림 감시는 기존 연락처를 포함하되 관리 대상 조건을 대시보드와 공유한다.
+    rows = load_managed_device_rows(device_names=device_names, include_contacts=True)
 
     result: list[dict[str, Any]] = []
     seen: set[str] = set()

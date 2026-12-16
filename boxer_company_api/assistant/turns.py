@@ -39,6 +39,7 @@ from boxer_company_api.config.settings import CompanyApiSettings
 from boxer_company_api.transport.auth import CallerRegistry
 from boxer_company_api.transport.policies import (
     authorize_turn,
+    authorize_web_read,
     validate_request_id,
     validate_traceparent,
 )
@@ -108,6 +109,39 @@ def execute_assistant_turn(
         hinted_domain_request,
         client_route_group=turn.routeGroup,
     )
+    if turn.webContext is not None or "assistant.dashboard.read" in principal.capabilities:
+        # 사내 웹 호출자는 같은 내부 경로에서도 검증된 전용 조회 경로만 쓴다.
+        authorize_web_read(request, caller_registry, turn.tenantId, turn.actorId, "assistant.turn.read")
+        if (
+            turn.webContext is None
+            or route_decision.route_group != "natural_language_read"
+            or route_decision.client_hint_mismatch
+        ):
+            raise CompanyApiProblem(status=403, code="caller_not_allowed", request_id=request_id)
+        if len(turn.question) > 2000:
+            raise CompanyApiProblem(status=422, code="validation_failed", request_id=request_id)
+        dashboard = getattr(request.app.state, "device_dashboard", None)
+        web_runtime = getattr(request.app.state, "web_recording_turns", None)
+        plan_web_read = getattr(runtime, "plan_web_recording_read", None)
+        if (
+            api_settings.deployment_country != "kr"
+            or not api_settings.natural_language_read_enabled
+            or dashboard is None
+            or web_runtime is None
+            or plan_web_read is None
+            or not is_ready()
+        ):
+            raise CompanyApiProblem(
+                status=503, code="service_not_ready", request_id=request_id, retryable=True,
+            )
+        payload = web_runtime.execute(
+            turn, request_id=request_id, dashboard=dashboard, plan=plan_web_read,
+        )
+        emit_event(
+            "company_api_web_turn_completed", request_id=request_id,
+            route=payload["route"], outcome=payload["outcome"],
+        )
+        return JSONResponse(payload)
     # capability는 caller가 보낸 routeGroup이 아니라 서버 matcher가
     # 확정한 민감 범위로 검사해 None/freeform/structured 우회를 막는다.
     authorize_turn(

@@ -24,6 +24,7 @@ _DEFAULT_TITLES = {
     "deployment_country_mismatch": "Deployment country does not match",
     "validation_failed": "Request validation failed",
     "request_id_conflict": "Request ID conflicts with an earlier request",
+    "snapshot_expired": "Device snapshot expired",
     "operation_in_progress": "Operation is already in progress",
     "service_not_ready": "Service is not ready",
     "not_found": "Resource not found",

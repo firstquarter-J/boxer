@@ -13,6 +13,7 @@ from boxer.context.windowing import (
 from boxer.core import settings as core_settings
 from boxer_company.config import settings as company_settings
 from boxer_company.assistant.agent.loop import ReadAgent
+from boxer_company.assistant.agent.planner import Plan, choose_tools
 from boxer_company.assistant.answer_composer import (
     CompanyEvidenceAnswerComposer,
     CompanyEvidenceAnswerComposerDeps,
@@ -326,6 +327,15 @@ class CompanyAssistantRuntime:
             request,
             self._deps.natural_language_read_engine,
             None if request.metadata.get("legacy_natural_language_read") else self._deps.read_agent,
+        )
+
+    def plan_web_recording_read(self, context: dict) -> Plan | None:
+        agent = self._deps.read_agent
+        if agent is None:
+            return None
+        return choose_tools(
+            agent.engine, incident=False, context=context, observations={},
+            recordings_only=True,
         )
 
     def _build_route_groups(

@@ -115,6 +115,7 @@ class CompanyApiSettings:
     live_device_enabled: bool = True
     operations_enabled: bool = True
     natural_language_read_enabled: bool = False
+    dashboard_enabled: bool = False
     request_log_enabled: bool = False
     request_log_path: str = _DEFAULT_REQUEST_LOG_SQLITE_PATH
     # 운영 점검이 reporter flag의 resolved 집합을 원문 env 없이 볼 수 있게
@@ -162,6 +163,9 @@ def load_company_api_settings(
         # API와 Slack의 단계별 전개를 위해 명시적으로 켠 프로세스만 사용한다.
         "natural_language_read_enabled": str(
             source.get("BOXER_COMPANY_NATURAL_LANGUAGE_READ_ENABLED", "false")
+        ).strip().lower() in _TRUE_VALUES,
+        "dashboard_enabled": str(
+            source.get("BOXER_COMPANY_API_DASHBOARD_ENABLED", "")
         ).strip().lower() in _TRUE_VALUES,
         "memory_enabled": str(source.get("BOXER_COMPANY_API_MEMORY_ENABLED", "false")).strip().lower() in _TRUE_VALUES,
         "memory_read_enabled": str(source.get("BOXER_COMPANY_API_MEMORY_READ_ENABLED", "false")).strip().lower() in _TRUE_VALUES,

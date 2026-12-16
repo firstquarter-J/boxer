@@ -13,6 +13,7 @@ from boxer_company.assistant.natural_language_read import (
     NaturalLanguageReadIntent,
     read_model_json,
 )
+from boxer_company.recordings.agent_summary import SUMMARY_TOOLS
 
 READ_TOOLS = tuple(
     name
@@ -47,6 +48,14 @@ barcode_policy: 미등록 처리와 동기화 필드 의미를 해설하는 버�
 먼저 scan_validation과 restriction_history를 함께 inspect한다. 미등록이거나 전파 의문이 있으면
 sync_history, 해석이 필요하면 barcode_policy를 추가한다. 현재 등록 여부만으로 끝내지 않는다.
 """
+_RECORDINGS = """녹화 건수와 마지막 녹화 시각의 조회만 지원한다.
+video_count: 영상, 클립, 녹화 기록 개수. "오늘 몇 편 찍혔어?" 같은 질문도 해당한다.
+last_recorded_at: 마지막 녹화 시각. 건수와 마지막 시각을 함께 물으면 두 이름을 고른다.
+recorded_on_date: 해당 날짜에 녹화 기록이 존재하는지 확인한다.
+선택된 장비나 명시된 바코드가 조회 대상이다. 날짜, 식별자와 조회 조건은 서버가 확인한다.
+녹화 실패 원인, 바코드 유효성, 업로드 상태, 환자·파일 조회, 작업 실행은 unhandled다.
+건수나 시각과 함께 지원 범위 밖의 요청이 섞여 있어도 unhandled다.
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,9 +65,14 @@ class Plan:
 
 
 def choose_tools(
-    engine: AnswerEngine, *, incident: bool, context: dict, observations: dict[str, str]
+    engine: AnswerEngine, *, incident: bool, context: dict, observations: dict[str, str],
+    recordings_only: bool = False,
 ) -> Plan:
     names = INCIDENT_TOOLS if incident else READ_TOOLS
+    descriptions = _INCIDENT if incident else READ_TOOL_DESCRIPTIONS
+    if recordings_only:
+        names = tuple(name for name in READ_TOOLS if name in SUMMARY_TOOLS)
+        descriptions = _RECORDINGS
     schema = {
         "type": "object",
         "properties": {
@@ -79,8 +93,7 @@ def choose_tools(
         AnswerRequest(
             question="현재 질문에 답하려면 다음에 어떤 조회가 필요할지 결정해.",
             evidence={**context, "observations": dict(observations)},
-            system_prompt=_INSTRUCTIONS
-            + (_INCIDENT if incident else READ_TOOL_DESCRIPTIONS),
+            system_prompt=_INSTRUCTIONS + descriptions,
             output_schema=schema,
             timeout_sec=NATURAL_LANGUAGE_READ_TIMEOUT_SEC,
             # 추론 토큰도 같은 상한에 포함된다. JSON 응답 길이는 아래에서 별도로 제한한다.

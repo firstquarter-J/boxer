@@ -220,6 +220,27 @@ def create_company_api_app(
         except Exception:
             return False
 
+    if api_settings.dashboard_enabled and default_providers_allowed and (
+        deployment_profile is not None
+        and deployment_profile.country == "kr"
+        and deployment_profile.timezone_name == "Asia/Seoul"
+    ):
+        from boxer_company.devices.dashboard import DeviceDashboard
+        from boxer_company_api.assistant.web_turns import WebRecordingTurns
+        from boxer_company_api.dashboard import create_dashboard_router
+        from boxer_company_api.transport.policies import is_company_web_read_caller
+
+        tenants = {
+            tenant for caller in api_settings.callers if is_company_web_read_caller(caller)
+            for tenant in caller.tenant_ids
+        }
+        # 한국 회사 DB는 단일 조직용이다. 여러 조직으로 잘못 등록하면 웹 경로를 열지 않는다.
+        if len(tenants) == 1:
+            dashboard = DeviceDashboard(tenants.pop())
+            app.state.device_dashboard = dashboard
+            app.state.web_recording_turns = WebRecordingTurns()
+            app.include_router(create_dashboard_router(dashboard, caller_registry, is_ready))
+
     if hpa_change_runtime is not None:
         # HPA HTTP route는 Slack payload 수집과 delivery transport만 받고,
         # GitHub credential·SQLite·상태 전이는 이 API runtime이 소유한다.
