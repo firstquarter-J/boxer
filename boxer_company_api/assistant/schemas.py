@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from pydantic import (
     AfterValidator,
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -760,6 +761,30 @@ class DeviceDiagnosticFollowupProbeActionInput(_StrictInputModel):
         return {"name": self.name}
 
 
+class WebTurnContextInput(_StrictInputModel):
+    """웹 서버가 사이트 세션과 선택 장비를 확인한 뒤 채우는 요청 범위다."""
+
+    deviceSeq: int | None = Field(default=None, gt=0, le=2**63 - 1)
+    snapshotId: str | None = Field(
+        default=None, pattern=r"^[a-f0-9]{32}$",
+    )
+    sequence: int = Field(ge=1, le=2**31 - 1)
+    deadlineAt: AwareDatetime = Field(strict=False)
+
+    @field_validator("deadlineAt", mode="before")
+    @classmethod
+    def _validate_deadline_wire_format(cls, value: object) -> object:
+        if not isinstance(value, str) or len(value) > 40 or "T" not in value:
+            raise ValueError("deadlineAt requires an ISO timestamp")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_snapshot(self) -> "WebTurnContextInput":
+        if (self.snapshotId is None) != (self.deviceSeq is None):
+            raise ValueError("deviceSeq and snapshotId must be sent together")
+        return self
+
+
 class AssistantTurnInput(_StrictInputModel):
     tenantId: str = Field(
         min_length=1,
@@ -808,6 +833,23 @@ class AssistantTurnInput(_StrictInputModel):
     # 그대로 넘긴다. 일반 context entry와 별도의 typed 필드로 유지한다.
     funContext: str | None = Field(default=None, max_length=transport.MAX_CONTEXT_CHARS)
     memoryContext: MemoryContextInput | None = None
+    webContext: WebTurnContextInput | None = None
+
+    @model_validator(mode="after")
+    def _validate_web_context(self) -> "AssistantTurnInput":
+        if self.webContext is not None and (
+            self.channel != "web"
+            or self.routeGroup != "natural_language_read"
+            or self.scope is not None
+            or self.contextEntries
+            or self.agentRoute is not None
+            or self.auditContext is not None
+            or self.funContext is not None
+            or self.operationAction is not None
+            or self.memoryContext is not None
+        ):
+            raise ValueError("webContext scope is inconsistent")
+        return self
 
     @model_validator(mode="after")
     def _validate_memory_scope(self) -> "AssistantTurnInput":
