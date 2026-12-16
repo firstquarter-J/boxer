@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+from math import isclose
 from threading import Lock
 from uuid import uuid4
 from typing import TypeVar
@@ -33,6 +34,9 @@ _SNAPSHOT_TTL = timedelta(seconds=60)
 _INVENTORY_MAX_AGE = timedelta(minutes=5)
 _ALERT_WINDOW = timedelta(hours=24)
 _PAGE_SIZE = 30
+# 병원 좌표가 입력되지 않은 행에 MMB가 저장하는 기본값이다.
+_DEFAULT_HOSPITAL_POINT = (37.498070, 127.036360)
+_HOSPITAL_POINT_TOLERANCE = 0.00002
 _LOGGER = logging.getLogger(__name__)
 _Source = TypeVar("_Source", bound=dict)
 
@@ -45,6 +49,26 @@ class SnapshotExpired(RuntimeError):
     """직전 화면과 같은 기준으로 더 조회할 수 없는 상태."""
 
 
+@dataclass(slots=True)
+class _Hospital:
+    seq: int
+    name: str
+    lat: float | None
+    lng: float | None
+    device_seqs: list[int]
+
+    def summary(self, devices: Mapping[int, dict]) -> dict:
+        counts = Counter(devices[seq]["status"] for seq in self.device_seqs)
+        return {
+            "hospitalSeq": self.seq,
+            "hospitalName": self.name,
+            "lat": self.lat,
+            "lng": self.lng,
+            "deviceCount": len(self.device_seqs),
+            "counts": {status: counts[status] for status in _STATUSES},
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class _Snapshot:
     snapshot_id: str
@@ -52,6 +76,7 @@ class _Snapshot:
     source_as_of: dict[str, str]
     errors: tuple[str, ...]
     devices: dict[int, dict]
+    hospitals: dict[int, _Hospital]
 
     def metadata(self) -> dict:
         return {
@@ -61,6 +86,32 @@ class _Snapshot:
             "sourceErrors": self.errors,
             "recordingDate": self.as_of.date().isoformat(),
         }
+
+    def map_metadata(self) -> dict:
+        return {
+            "country": "kr",
+            "snapshotId": self.snapshot_id,
+            "asOf": self.as_of.isoformat(),
+            "sourceErrors": self.errors,
+        }
+
+
+def _hospital_point(row: Mapping) -> tuple[float | None, float | None]:
+    try:
+        lat = float(row["hospitalLat"])
+        lng = float(row["hospitalLng"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None, None
+    # 마라도, 백령도, 독도를 포함하는 범위 밖 값과 무한대, NaN은 지도에 표시하지 않는다.
+    if not (33 <= lat <= 38.7 and 124.5 <= lng <= 132):
+        return None, None
+    default_lat, default_lng = _DEFAULT_HOSPITAL_POINT
+    # DB FLOAT에서 다시 읽은 기본값에도 같은 판정을 적용한다.
+    if isclose(lat, default_lat, rel_tol=0, abs_tol=_HOSPITAL_POINT_TOLERANCE) and isclose(
+        lng, default_lng, rel_tol=0, abs_tol=_HOSPITAL_POINT_TOLERANCE,
+    ):
+        return None, None
+    return lat, lng
 
 
 def _load_recent_notifications(
@@ -173,7 +224,7 @@ class DeviceDashboard:
 
     def _collect(self, now: datetime) -> _Snapshot:
         try:
-            inventory = load_managed_device_rows()
+            inventory = load_managed_device_rows(include_coordinates=True)
             self._inventory_at = now
         except Exception as exc:
             _LOGGER.warning("Dashboard inventory unavailable error_type=%s", type(exc).__name__)
@@ -192,7 +243,7 @@ class DeviceDashboard:
             }
             return _Snapshot(
                 uuid4().hex, now, {"inventory": self._inventory_at.isoformat()},
-                ("inventory",), devices,
+                ("inventory",), devices, self._current.hospitals if self._current else {},
             )
 
         by_name: dict[str, list[dict]] = defaultdict(list)
@@ -230,11 +281,14 @@ class DeviceDashboard:
         led_checks = collect("led", lambda: _load_recent_led_checks(now))
         recordings = collect("recordings", lambda: load_device_recording_summaries(seqs, now.date()))
         devices = {}
+        hospitals: dict[int, _Hospital] = {}
         for row in rows:
             seq = int(row["deviceSeq"])
             name = row["deviceName"]
+            hospital_seq = _positive_int(row.get("hospitalSeq"))
+            hospital_name = str(row.get("hospitalName") or "").strip() or "미확인"
             events = list(notifications.get(seq, ()))
-            incident = led_checks.get((_positive_int(row.get("hospitalSeq")), name))
+            incident = led_checks.get((hospital_seq, name))
             if incident:
                 events.append({"kind": "led", "occurredAt": incident})
             if len(by_name[name.casefold()]) > 1:
@@ -248,7 +302,7 @@ class DeviceDashboard:
             devices[seq] = {
                 "deviceSeq": seq,
                 "deviceName": name,
-                "hospitalName": str(row.get("hospitalName") or "").strip() or "미확인",
+                "hospitalName": hospital_name,
                 "roomName": str(row.get("roomName") or "").strip() or "미확인",
                 "version": str(row.get("version") or "").strip() or None,
                 "status": status,
@@ -258,7 +312,13 @@ class DeviceDashboard:
                 "lastRecordedAt": summary.get("lastRecordedAt"),
                 "events": sorted(events, key=lambda event: event["occurredAt"], reverse=True),
             }
-        return _Snapshot(uuid4().hex, now, source_as_of, tuple(errors), devices)
+            if hospital_seq:
+                # 기존에 대시보드에 포함된 장비만 병원별로 집계한다. 같은 이름의 병원은 ID로 구분한다.
+                if hospital_seq not in hospitals:
+                    lat, lng = _hospital_point(row)
+                    hospitals[hospital_seq] = _Hospital(hospital_seq, hospital_name, lat, lng, [])
+                hospitals[hospital_seq].device_seqs.append(seq)
+        return _Snapshot(uuid4().hex, now, source_as_of, tuple(errors), devices, hospitals)
 
     def _snapshot(self, tenant_id: str) -> _Snapshot:
         if tenant_id != self.tenant_id:
@@ -318,6 +378,25 @@ class DeviceDashboard:
             raise SnapshotExpired
         row = snapshot.devices.get(device_seq)
         return {**snapshot.metadata(), "device": row} if row is not None else None
+
+    def query_hospitals(self, tenant_id: str) -> dict:
+        snapshot = self._snapshot(tenant_id)
+        hospitals = sorted(snapshot.hospitals.values(), key=lambda hospital: (hospital.name, hospital.seq))
+        return {
+            **snapshot.map_metadata(),
+            "hospitals": [hospital.summary(snapshot.devices) for hospital in hospitals],
+        }
+
+    def hospital_detail(self, tenant_id: str, hospital_seq: int) -> dict | None:
+        snapshot = self._snapshot(tenant_id)
+        hospital = snapshot.hospitals.get(hospital_seq)
+        if hospital is None:
+            return None
+        return {
+            **snapshot.map_metadata(),
+            "hospital": hospital.summary(snapshot.devices),
+            "devices": [snapshot.devices[seq] for seq in hospital.device_seqs],
+        }
 
     def resolve(self, tenant_id: str, device_seq: int, snapshot_id: str | None = None) -> dict | None:
         """선택 당시의 장비와 현재 관리 대상의 동일성을 검증한다."""

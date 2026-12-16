@@ -1,4 +1,4 @@
-"""회사 웹의 장비 현황 HTTP 계약과 호출자 권한 검사."""
+"""회사 웹의 장비와 병원 현황 HTTP 계약과 호출자 권한 검사."""
 
 from typing import Callable, Literal
 
@@ -29,7 +29,7 @@ class DashboardQuery(DashboardScope):
 def create_dashboard_router(
     dashboard: DeviceDashboard, caller_registry: CallerRegistry, is_ready: Callable[[], bool],
 ) -> APIRouter:
-    router = APIRouter(prefix="/internal/v1/dashboard/devices")
+    router = APIRouter(prefix="/internal/v1/dashboard")
 
     def authorize(request: Request, scope: DashboardScope) -> None:
         authorize_web_read(
@@ -41,7 +41,7 @@ def create_dashboard_router(
             raise CompanyApiProblem(status=503, code="service_not_ready", retryable=True)
 
     # 조회용 POST로 조직과 사용자의 scope를 쿼리 문자열에 기록하지 않는다.
-    @router.post("/query")
+    @router.post("/devices/query")
     def query_devices(request: Request, query: DashboardQuery) -> dict:
         authorize(request, query)
         try:
@@ -54,13 +54,32 @@ def create_dashboard_router(
         except DashboardUnavailable:
             raise CompanyApiProblem(status=503, code="service_not_ready", retryable=True) from None
 
-    @router.post("/{device_seq}")
+    @router.post("/devices/{device_seq}")
     def device_detail(request: Request, device_seq: int, scope: DashboardScope) -> dict:
         authorize(request, scope)
         try:
             detail = dashboard.detail(scope.tenantId, device_seq, scope.snapshotId)
         except SnapshotExpired:
             raise CompanyApiProblem(status=409, code="snapshot_expired") from None
+        except DashboardUnavailable:
+            raise CompanyApiProblem(status=503, code="service_not_ready", retryable=True) from None
+        if detail is None:
+            raise CompanyApiProblem(status=404, code="not_found")
+        return detail
+
+    @router.post("/hospitals/query")
+    def query_hospitals(request: Request, scope: DashboardScope) -> dict:
+        authorize(request, scope)
+        try:
+            return dashboard.query_hospitals(scope.tenantId)
+        except DashboardUnavailable:
+            raise CompanyApiProblem(status=503, code="service_not_ready", retryable=True) from None
+
+    @router.post("/hospitals/{hospital_seq}")
+    def hospital_detail(request: Request, hospital_seq: int, scope: DashboardScope) -> dict:
+        authorize(request, scope)
+        try:
+            detail = dashboard.hospital_detail(scope.tenantId, hospital_seq)
         except DashboardUnavailable:
             raise CompanyApiProblem(status=503, code="service_not_ready", retryable=True) from None
         if detail is None:
