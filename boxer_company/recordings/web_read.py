@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import date, datetime, timezone
 import re
-from typing import Callable, Literal, TypedDict
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import date, datetime
+from typing import Literal, TypedDict
 from zoneinfo import ZoneInfo
 
 from pymysql import MySQLError
@@ -13,7 +14,10 @@ from pymysql import MySQLError
 from boxer.core import settings as core_settings
 from boxer_company.assistant.agent.context import model_text
 from boxer_company.assistant.agent.planner import Plan
-from boxer_company.assistant.natural_language_read import NaturalLanguageReadError, _barcodes
+from boxer_company.assistant.natural_language_read import (
+    NaturalLanguageReadError,
+    _barcodes,
+)
 from boxer_company.assistant.prompt_security import is_prompt_exfiltration_attempt
 from boxer_company.assistant.routing.common import _DEVICE_NAME_TOKEN_PATTERN
 from boxer_company.integrations import box_db
@@ -30,7 +34,6 @@ _BARCODE_REFERENCE = re.compile(r"(?:그|같은|해당)\s*바코드")
 @dataclass(frozen=True, slots=True)
 class WebRecordingScope:
     device_seq: int | None
-    device_name: str | None
     barcode: str | None
     start_date: date | None
     end_date: date | None
@@ -156,11 +159,9 @@ def answer_web_recording(
                 box_db._dated_recordings_summary(barcode, start.isoformat(), end.isoformat() if end else None)
                 if start else box_db._load_recordings_timeline_summary_by_barcode(barcode)
             )
-            recorded_at = row.get("lastRecordedAt")
-            last = None
-            if isinstance(recorded_at, datetime):
-                instant = recorded_at if recorded_at.tzinfo else recorded_at.replace(tzinfo=timezone.utc)
-                last = instant.astimezone(KST).isoformat(timespec="seconds")
+            # 장비별 집계와 같은 DB 시각 변환을 적용한다. 웹 조회는 한국 배포에서만 열린다.
+            recorded_at = box_db._to_local_datetime(row.get("lastRecordedAt"))
+            last = recorded_at.isoformat(timespec="seconds") if recorded_at else None
         count = int(row["recordingCount"])
     except (MySQLError, OSError, RuntimeError, ValueError, KeyError, TypeError):
         return WebRecordingAnswer("failed", "녹화 기록을 조회할 수 없어요.", used_llm=used_llm)
@@ -187,7 +188,7 @@ def answer_web_recording(
     return WebRecordingAnswer(
         outcome="answered",
         body=f"{prefix}\n{text}",
-        scope=WebRecordingScope(device_seq, device_name, barcode, start, end, tools),
+        scope=WebRecordingScope(device_seq, barcode, start, end, tools),
         evidence={
             "source": "recordings",
             "deviceSeq": device_seq,

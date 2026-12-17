@@ -1,22 +1,25 @@
 """한국 사내 웹의 읽기 전용 장비 현황."""
 
+import json
+import logging
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-import json
-import logging
+from datetime import UTC, datetime, timedelta
 from math import isclose
 from threading import Lock
-from uuid import uuid4
 from typing import TypeVar
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from boxer.core import settings
 from boxer.retrieval.connectors.db import _create_db_connection
 from boxer_company.common.formatting import _positive_int
 from boxer_company.devices.health.event_log import device_health_event_log_path
-from boxer_company.devices.health.monitor_cycle import _is_redis_state_stale, _parse_datetime
+from boxer_company.devices.health.monitor_cycle import (
+    _is_redis_state_stale,
+    _parse_datetime,
+)
 from boxer_company.devices.inventory import load_managed_device_rows
 from boxer_company.devices.notifications import (
     _CAPTUREBOARD_CONNECTION_ERROR,
@@ -25,7 +28,6 @@ from boxer_company.devices.notifications import (
 )
 from boxer_company.integrations.device_redis import DeviceStateRedisClient
 from boxer_company.recordings.device_summary import load_device_recording_summaries
-
 
 _KST = ZoneInfo("Asia/Seoul")
 _STATUSES = ("attention", "unknown", "healthy")
@@ -119,8 +121,8 @@ def _load_recent_notifications(
 ) -> dict[int, list[dict[str, str]]]:
     if not device_seqs:
         return {}
-    start = (now - _ALERT_WINDOW).astimezone(timezone.utc).replace(tzinfo=None)
-    end = now.astimezone(timezone.utc).replace(tzinfo=None)
+    start = (now - _ALERT_WINDOW).astimezone(UTC).replace(tzinfo=None)
+    end = now.astimezone(UTC).replace(tzinfo=None)
     seqs = ", ".join("%s" for _ in device_seqs)
     codes = ", ".join("%s" for _ in _SUPPORTED_CODES)
     connection = _create_db_connection(settings.DB_QUERY_TIMEOUT_SEC)
@@ -251,7 +253,6 @@ class DeviceDashboard:
             name = str(row.get("deviceName") or "").strip()
             if name and _positive_int(row.get("deviceSeq")):
                 by_name[name.casefold()].append({**row, "deviceName": name})
-        rows = [group[0] for group in by_name.values()]
         unique = [group[0] for group in by_name.values() if len(group) == 1]
         names = [row["deviceName"] for row in unique]
         seqs = [int(row["deviceSeq"]) for row in unique]
@@ -282,19 +283,21 @@ class DeviceDashboard:
         recordings = collect("recordings", lambda: load_device_recording_summaries(seqs, now.date()))
         devices = {}
         hospitals: dict[int, _Hospital] = {}
-        for row in rows:
+        # 이름이 겹치는 장비는 대표 행만 남기고 개별 상태와 이벤트를 연결하지 않는다.
+        for group in by_name.values():
+            row = group[0]
             seq = int(row["deviceSeq"])
             name = row["deviceName"]
             hospital_seq = _positive_int(row.get("hospitalSeq"))
             hospital_name = str(row.get("hospitalName") or "").strip() or "미확인"
-            events = list(notifications.get(seq, ()))
-            incident = led_checks.get((hospital_seq, name))
-            if incident:
-                events.append({"kind": "led", "occurredAt": incident})
-            if len(by_name[name.casefold()]) > 1:
+            if len(group) > 1:
                 status, reason, last_reported_at = "unknown", "장비명 식별 충돌", None
                 events = []
             else:
+                events = list(notifications.get(seq, ()))
+                incident = led_checks.get((hospital_seq, name))
+                if incident:
+                    events.append({"kind": "led", "occurredAt": incident})
                 status, reason, last_reported_at = _classify(
                     redis.get(name, {}), redis_as_of, has_event=bool(events), errors=errors,
                 )
@@ -320,7 +323,7 @@ class DeviceDashboard:
                 hospitals[hospital_seq].device_seqs.append(seq)
         return _Snapshot(uuid4().hex, now, source_as_of, tuple(errors), devices, hospitals)
 
-    def _snapshot(self, tenant_id: str) -> _Snapshot:
+    def _snapshot(self, tenant_id: str, snapshot_id: str | None = None) -> _Snapshot:
         if tenant_id != self.tenant_id:
             raise DashboardUnavailable
         with self._lock:
@@ -341,23 +344,28 @@ class DeviceDashboard:
                     if now - s.as_of < _INVENTORY_MAX_AGE
                 }
                 self._history[current.snapshot_id] = current
+            # 장비 페이징과 상세 조회는 같은 화면 기준을 유지한다. 대화는 resolve에서 이력을 대조한다.
+            if snapshot_id is not None and snapshot_id != current.snapshot_id:
+                raise SnapshotExpired
             return current
 
     def query(
         self, tenant_id: str, *, search: str, status: str | None, page: int, snapshot_id: str | None,
     ) -> dict:
-        snapshot = self._snapshot(tenant_id)
-        if snapshot_id is not None and snapshot_id != snapshot.snapshot_id:
-            raise SnapshotExpired
+        snapshot = self._snapshot(tenant_id, snapshot_id)
         tokens = search.casefold().split()
-        devices = []
+        # 검색 결과 전체를 집계하고 상태 필터에 맞는 행만 정렬한다.
+        counts: Counter[str] = Counter()
+        filtered = []
         for row in snapshot.devices.values():
-            text = " ".join((row["deviceName"], row["hospitalName"], row["roomName"])).casefold()
-            if all(token in text for token in tokens):
-                devices.append(row)
-        counts = Counter(row["status"] for row in devices)
-        filtered = sorted(
-            (row for row in devices if status is None or status == row["status"]),
+            if tokens:
+                text = " ".join((row["deviceName"], row["hospitalName"], row["roomName"])).casefold()
+                if not all(token in text for token in tokens):
+                    continue
+            counts[row["status"]] += 1
+            if status is None or status == row["status"]:
+                filtered.append(row)
+        filtered.sort(
             key=lambda row: (
                 _STATUS_ORDER[row["status"]], row["hospitalName"], row["deviceName"], row["deviceSeq"],
             ),
@@ -367,15 +375,13 @@ class DeviceDashboard:
         return {
             **snapshot.metadata(),
             "counts": {status: counts[status] for status in _STATUSES},
-            "total": len(devices),
+            "total": sum(counts.values()),
             "devices": filtered[start:end],
             "nextPage": page + 1 if end < len(filtered) else None,
         }
 
     def detail(self, tenant_id: str, device_seq: int, snapshot_id: str | None) -> dict | None:
-        snapshot = self._snapshot(tenant_id)
-        if snapshot_id is not None and snapshot_id != snapshot.snapshot_id:
-            raise SnapshotExpired
+        snapshot = self._snapshot(tenant_id, snapshot_id)
         row = snapshot.devices.get(device_seq)
         return {**snapshot.metadata(), "device": row} if row is not None else None
 
