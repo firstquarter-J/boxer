@@ -20,8 +20,11 @@ def load_managed_device_rows(
         raise RuntimeError("DB query is disabled")
 
     # 설치와 활성 정보가 없는 기존 장비는 현행 감시 대상 기준을 유지한다.
-    # 연락처 열은 문자 전송용 장비 감시에서만 읽는다.
-    contacts = ", h.telephone AS hospitalTelephone, h.deviceAlertPhone" if include_contacts else ""
+    # 연락처는 장비 감시에서만 읽고, 기존 문자 대상 판정에 쓰는 열 이름을 유지한다.
+    contacts = (
+        ", h.telephone AS hospitalTelephone, h.deviceAlertPhone AS hospitalDeviceAlertPhone"
+        if include_contacts else ""
+    )
     coordinates = ", h.lat AS hospitalLat, h.lng AS hospitalLng" if include_coordinates else ""
     query = (
         "SELECT d.seq AS deviceSeq, d.deviceName, d.hospitalSeq, "
