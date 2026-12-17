@@ -1,16 +1,15 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
-from typing import Literal, TypeVar
+from datetime import UTC, datetime, timedelta
+from typing import Literal, TypeVar, get_args
 from uuid import uuid4
 
 import httpx
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 
 from .config import WebSettings
 from .state import Conversation
-
 
 TURN_SECONDS = 45
 READ_SECONDS = 30
@@ -18,7 +17,7 @@ _Payload = TypeVar("_Payload", bound=BaseModel)
 Outcome = Literal["answered", "no_evidence", "needs_input", "denied", "failed"]
 Status = Literal["unknown", "attention", "healthy"]
 FleetCountry = Literal["kr", "us", "id", "vn"]
-FLEET_COUNTRIES: tuple[FleetCountry, ...] = ("kr", "us", "id", "vn")
+FLEET_COUNTRIES: tuple[FleetCountry, ...] = get_args(FleetCountry)
 
 
 class WebProblem(Exception):
@@ -130,7 +129,7 @@ class Turn(BaseModel):
     outcome: Outcome
     route: str
     messages: list[Message]
-    evidence: list[Evidence] | None = Field(default=None)
+    evidence: list[Evidence] | None = None
 
 
 class CompanyApi:
@@ -140,12 +139,14 @@ class CompanyApi:
 
     async def _post(
         self, path: str, actor: str, payload: dict, model: type[_Payload], *,
-        turns: bool = False, country: FleetCountry = "kr",
+        country: FleetCountry = "kr",
     ) -> _Payload:
         # 운영 BFF의 권한과 원천은 한국에 고정한다. 다른 나라는 메모리 데모로만 조회한다.
         if country != "kr" and not self.settings.demo:
             raise WebProblem(404, "country_unavailable", "이 국가의 운영 장비 정보를 조회할 수 없습니다.")
         request_id = uuid4().hex
+        # 응답 모델에 맞춰 대화 요청의 시간 제한과 오류 처리를 함께 선택한다.
+        turns = model is Turn
         timeout = TURN_SECONDS if turns else READ_SECONDS
         try:
             async with asyncio.timeout(timeout):
@@ -172,7 +173,7 @@ class CompanyApi:
             return value
         except (TimeoutError, httpx.TimeoutException):
             raise WebProblem(504, "timeout", "조회 시간이 초과되었습니다.", request_id) from None
-        except (httpx.HTTPError, ValidationError, ValueError):
+        except (httpx.HTTPError, ValueError):
             raise WebProblem(502, "upstream_unavailable", "회사 API 응답을 확인할 수 없습니다.", request_id) from None
 
     @staticmethod
@@ -222,7 +223,7 @@ class CompanyApi:
         context = {
             "sequence": sequence,
             # 웹과 API에 같은 요청 기한을 적용해 시간 초과 뒤의 문맥 갱신을 제한한다.
-            "deadlineAt": (datetime.now(timezone.utc) + timedelta(seconds=TURN_SECONDS - 2)).isoformat(),
+            "deadlineAt": (datetime.now(UTC) + timedelta(seconds=TURN_SECONDS - 2)).isoformat(),
         }
         if conversation.device_seq is not None:
             context["deviceSeq"] = conversation.device_seq
@@ -238,5 +239,4 @@ class CompanyApi:
                 "webContext": context,
             },
             Turn,
-            turns=True,
         )

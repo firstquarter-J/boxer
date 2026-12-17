@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from pathlib import Path
 import os
 import re
+from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import urlsplit
 
 WORKSPACE_ID = re.compile(r"T[A-Z0-9]{2,254}")

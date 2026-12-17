@@ -1,11 +1,10 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
-  ApiError, formatTime, request, statusLabels,
+  ApiError, formatTime, recordingCountLabel, request, statusLabels, statusOrder,
   type Device, type DeviceDetail, type DeviceSelection, type DeviceSnapshot, type DeviceStatus,
 } from "./api";
 import { Icon } from "./icons";
 
-const statusOrder = ["attention", "unknown", "healthy"] as const;
 const events: Record<string, string> = {
   recording: "녹화 이상",
   captureboard: "캡처보드 이상",
@@ -21,7 +20,7 @@ const sources: Record<string, string> = {
   recordings: "녹화 기록",
 };
 
-function Status({ status }: {status: DeviceStatus}) {
+export function DeviceStatusBadge({ status }: {status: DeviceStatus}) {
   return <span className={"status " + status}><i/>{statusLabels[status]}</span>;
 }
 
@@ -48,13 +47,7 @@ export function Fleet({
   const [error, setError] = useState("");
   const [detailError, setDetailError] = useState("");
   const [mobilePanel, setMobilePanel] = useState<"fleet" | "selected" | "chat">("fleet");
-  const refreshSelection = useRef<AbortController | null>(null);
-
-  useEffect(() => () => refreshSelection.current?.abort(), []);
-
-  useEffect(() => {
-    if (requestedDevice !== null) refreshSelection.current?.abort();
-  }, [requestedDevice]);
+  const latestRequest = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (!active) return;
@@ -84,62 +77,59 @@ export function Fleet({
     return () => abort.abort();
   }, [search, status, page, revision, snapshotId, active, onSessionError]);
 
+  const currentDetail = detail && detail.device.deviceSeq === selected?.device.deviceSeq
+    && detail.snapshotId === selected.snapshotId ? detail : null;
+  const device = currentDetail?.device ?? selected?.device;
+
+  // 목록에서 고른 장비만 해당 조회 시각으로 확인한다. 지도, 대화, 새로고침은 상세 응답을 그대로 쓴다.
   useEffect(() => {
-    if (!active || !selected) return;
+    if (!active || !selected) {
+      setDetail(null);
+      return;
+    }
+    if (requestedDevice !== null || currentDetail) return;
     const abort = new AbortController();
     const params = new URLSearchParams({snapshotId: selected.snapshotId});
-    setDetail(null);
     setDetailError("");
-    void request<DeviceDetail>(
-      "/api/devices/" + selected.device.deviceSeq + "?" + params,
-      {signal: abort.signal},
-    ).then((value) => {
-      if (!abort.signal.aborted) setDetail(value);
-    }).catch((failure: unknown) => {
-      if (abort.signal.aborted) return;
-      onSessionError(failure);
-      setDetailError(failure instanceof Error ? failure.message : "장비 상세 조회에 실패했습니다.");
-    });
+    void request<DeviceDetail>(`/api/devices/${selected.device.deviceSeq}?${params}`, {signal: abort.signal})
+      .then((value) => { if (!abort.signal.aborted) setDetail(value); })
+      .catch((failure: unknown) => {
+        if (abort.signal.aborted) return;
+        onSessionError(failure);
+        setDetailError(failure instanceof Error ? failure.message : "장비 상세 조회에 실패했습니다.");
+      });
     return () => abort.abort();
-  }, [selected, active, onSessionError]);
+  }, [selected, active, requestedDevice, currentDetail, onSessionError]);
 
-  useEffect(() => {
-    if (!active || requestedDevice === null) return;
+  const loadLatest = useCallback((deviceSeq: number, openPanel: boolean) => {
+    latestRequest.current?.abort();
     const abort = new AbortController();
-    void request<DeviceDetail>("/api/devices/" + requestedDevice, {signal: abort.signal})
+    latestRequest.current = abort;
+    setDetailError("");
+    void request<DeviceDetail>("/api/devices/" + deviceSeq, {signal: abort.signal})
       .then((value) => {
         if (abort.signal.aborted) return;
+        setDetail(value);
         onSelect(value);
-        setMobilePanel("selected");
+        if (openPanel) setMobilePanel("selected");
       }).catch((failure: unknown) => {
         if (abort.signal.aborted) return;
         onSessionError(failure);
-        setError(failure instanceof Error ? failure.message : "장비를 찾을 수 없습니다.");
+        const showError = openPanel ? setError : setDetailError;
+        showError(failure instanceof Error ? failure.message : "장비 상세 조회에 실패했습니다.");
       });
-    return () => abort.abort();
-  }, [active, requestedDevice, onSelect, onSessionError]);
+  }, [onSelect, onSessionError]);
 
-  function resetSnapshot() {
+  useEffect(() => {
+    if (active && requestedDevice !== null) loadLatest(requestedDevice, true);
+    return () => latestRequest.current?.abort();
+  }, [active, requestedDevice, loadLatest]);
+
+  function refresh() {
     setSnapshotId(null);
     setPage(1);
     setRevision((value) => value + 1);
-  }
-
-  function refresh() {
-    resetSnapshot();
-    if (selected) {
-      // 선택한 장비의 대화 범위는 유지하고 최신 현황으로 카드만 갱신한다.
-      refreshSelection.current?.abort();
-      const abort = new AbortController();
-      refreshSelection.current = abort;
-      void request<DeviceDetail>("/api/devices/" + selected.device.deviceSeq, {signal: abort.signal})
-        .then((value) => { if (!abort.signal.aborted) onSelect(value); })
-        .catch((failure: unknown) => {
-          if (abort.signal.aborted) return;
-          onSessionError(failure);
-          setDetailError(failure instanceof Error ? failure.message : "장비 상세 갱신에 실패했습니다.");
-        });
-    }
+    if (device) loadLatest(device.deviceSeq, false);
   }
 
   function submitSearch(event: FormEvent) {
@@ -164,15 +154,10 @@ export function Fleet({
 
   function select(device: Device) {
     if (!snapshot) return;
-    refreshSelection.current?.abort();
+    latestRequest.current?.abort();
     onSelect({device, asOf: snapshot.asOf, snapshotId: snapshot.snapshotId});
     setMobilePanel("selected");
   }
-
-  const rowDevice = selected?.device;
-  const currentDetail = detail?.device.deviceSeq === rowDevice?.deviceSeq
-    && detail?.snapshotId === selected?.snapshotId ? detail : null;
-  const device = currentDetail?.device ?? rowDevice;
 
   return <div hidden={!active} className={"fleet-page mobile-" + mobilePanel}>
     <header className="page-heading fleet-heading">
@@ -224,12 +209,11 @@ export function Fleet({
               className={item.deviceSeq === device?.deviceSeq ? "selected" : ""}
               onClick={() => select(item)}>
               <td>
-                <button className="device-name" aria-current={item.deviceSeq === device?.deviceSeq ? "true" : undefined}
-                  onClick={(event) => { event.stopPropagation(); select(item); }}>{item.deviceName}</button>
+                <button className="device-name" aria-current={item.deviceSeq === device?.deviceSeq ? "true" : undefined}>{item.deviceName}</button>
                 <small>{item.hospitalName} {item.roomName}</small>
               </td>
-              <td><Status status={item.status}/></td>
-              <td className="numeral">{item.recordingCount == null ? "조회 불가" : item.recordingCount + "건"}</td>
+              <td><DeviceStatusBadge status={item.status}/></td>
+              <td className="numeral">{recordingCountLabel(item.recordingCount)}</td>
               <td className="numeral muted">{formatTime(item.lastReportedAt)}</td>
             </tr>)}</tbody>
           </table>
@@ -255,16 +239,16 @@ export function Fleet({
             onClick={() => setMobilePanel("fleet")}><Icon name="back" size={16}/></button>
           <h2>{device.deviceName}</h2>
           <button className="control icon-only dismiss" aria-label="장비 상세 닫기"
-            onClick={() => { refreshSelection.current?.abort(); onSelect(null); setMobilePanel("fleet"); }}>
+            onClick={() => { latestRequest.current?.abort(); onSelect(null); setMobilePanel("fleet"); }}>
             <Icon name="close" size={16}/>
           </button>
         </header>
         <div className={"device-summary " + (mobilePanel === "chat" ? "mobile-summary-hidden" : "")}>
           <div className="location"><Icon name="hospital" size={16}/>{device.hospitalName} {device.roomName}</div>
-          <div className="device-status"><Status status={device.status}/><span>{device.reason}</span></div>
+          <div className="device-status"><DeviceStatusBadge status={device.status}/><span>{device.reason}</span></div>
           <dl className="device-measure">
             <div><dt>오늘 녹화</dt>
-              <dd>{device.recordingCount == null ? "조회 불가" : device.recordingCount + "건"}</dd></div>
+              <dd>{recordingCountLabel(device.recordingCount)}</dd></div>
             <div><dt>마지막 녹화</dt><dd>{device.recordingCount === 0 ? "없음" : formatTime(device.lastRecordedAt, true)}</dd></div>
           </dl>
           <dl className="device-facts">

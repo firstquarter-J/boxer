@@ -1,33 +1,57 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
 import hmac
-from typing import Annotated, TypeVar
 import secrets
 import ssl
 import time
+from contextlib import asynccontextmanager
+from typing import Annotated, TypeVar
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, Query, Request
+import httpx
+from fastapi import FastAPI, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import ClientDisconnect
 from starlette.staticfiles import StaticFiles
-import httpx
 
-from boxer_company.access.membership import BaseAccessStore, LocalFileBaseAccessStore, StoreUnavailable
+from boxer_company.access.membership import (
+    BaseAccessStore,
+    LocalFileBaseAccessStore,
+    StoreUnavailable,
+)
 
 from .auth import IdentityRejected, exchange_identity, login_url
 from .company_api import (
-    FLEET_COUNTRIES, CompanyApi, CountryHospitals, FleetCountry, HospitalDetail, Status, Turn, WebProblem,
+    FLEET_COUNTRIES,
+    CompanyApi,
+    CountryHospitals,
+    FleetCountry,
+    HospitalDetail,
+    Status,
+    Turn,
+    WebProblem,
 )
 from .config import WebSettings
-from .state import CONVERSATION_TTL_SECONDS, LOGIN_TTL_SECONDS, SESSION_TTL_SECONDS
-from .state import Conversation, Sessions, WebSession
+from .state import (
+    CONVERSATION_TTL_SECONDS,
+    LOGIN_TTL_SECONDS,
+    SESSION_TTL_SECONDS,
+    Conversation,
+    Sessions,
+    WebSession,
+)
 
 
 class ConversationInput(BaseModel):
@@ -49,9 +73,10 @@ class TurnInput(BaseModel):
     @field_validator("question")
     @classmethod
     def strip_question(cls, value: str) -> str:
-        if not value.strip():
+        value = value.strip()
+        if not value:
             raise ValueError("질문을 입력해 주세요.")
-        return value.strip()
+        return value
 
 
 def problem_response(problem: WebProblem) -> JSONResponse:
@@ -225,19 +250,17 @@ def create_app(
         return response
 
     @app.get("/api/session")
-    async def session_status(request: Request):
+    async def session_status(request: Request, response: Response):
         key = request.cookies.get(cookie_name, "")
-        if sessions.current(key) is None:
-            if not settings.demo:
-                return {"authenticated": False, "demo": False}
-            key, session = sessions.new_session("UDEMO", "테스트 운영자")
-            response = JSONResponse({
-                "authenticated": True, "demo": True,
-                "displayName": session.display_name, "csrfToken": session.csrf,
-            })
+        if sessions.current(key) is not None:
+            session = await authorize(request)
+        elif settings.demo:
+            # 새 세션을 자동 발급하는 경로는 로컬 데모에만 둔다.
+            user = "UDEMO"
+            key, session = sessions.new_session(user, await allowed_display_name(user))
             set_cookie(response, cookie_name, key, max_age=SESSION_TTL_SECONDS)
-            return response
-        session = await authorize(request)
+        else:
+            return {"authenticated": False, "demo": False}
         return {
             "authenticated": True, "demo": settings.demo,
             "displayName": session.display_name, "csrfToken": session.csrf,
@@ -289,16 +312,18 @@ def create_app(
             app.state.company.hospitals(session.user_id, country) for country in query_countries
         ))
         await authorize(request)
-        countries = {
-            country: CountryHospitals(country=country, status="unavailable")
-            for country in FLEET_COUNTRIES
-        }
-        for value in snapshots:
-            countries[value.country] = CountryHospitals(
+        countries = [
+            CountryHospitals(
                 country=value.country, status="ready", asOf=value.asOf,
                 sourceErrors=value.sourceErrors, hospitals=value.hospitals,
             )
-        return {"countries": list(countries.values())}
+            for value in snapshots
+        ]
+        countries.extend(
+            CountryHospitals(country=country, status="unavailable")
+            for country in FLEET_COUNTRIES if country not in query_countries
+        )
+        return {"countries": countries}
 
     @app.get("/api/fleet-map/{country}/hospitals/{hospital_seq}")
     async def map_hospital(request: Request, country: FleetCountry, hospital_seq: int) -> HospitalDetail:
@@ -364,13 +389,13 @@ def create_app(
         finally:
             conversation.active = False
 
+    @app.get("/", include_in_schema=False)
     def interface():
         index = settings.ui_path / "index.html"
         if not index.is_file():
             raise WebProblem(503, "ui_unavailable", "운영 웹 빌드가 필요합니다.")
         return FileResponse(index)
 
-    app.add_api_route("/", interface, methods=["GET"], include_in_schema=False)
     if (settings.ui_path / "assets").is_dir():
         app.mount("/assets", StaticFiles(directory=settings.ui_path / "assets"))
     return app

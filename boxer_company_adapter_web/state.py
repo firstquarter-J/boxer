@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import secrets
 import time
-
+from dataclasses import dataclass, field
 
 LOGIN_TTL_SECONDS = 300
 SESSION_TTL_SECONDS = 8 * 3600

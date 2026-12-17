@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { ApiError, post, request, type DeviceSelection, type Session } from "./api";
 import { Chat, useConversation } from "./chat";
@@ -7,7 +7,6 @@ import { Flows } from "./flows";
 import { Icon } from "./icons";
 import "./styles.css";
 
-type View = "fleet" | "map" | "chat" | "flow";
 const FleetMap = lazy(() => import("./fleet-map"));
 const views = [
   {id: "fleet", label: "장비 현황"},
@@ -15,6 +14,7 @@ const views = [
   {id: "chat", label: "박서 대화"},
   {id: "flow", label: "질문 처리 구조"},
 ] as const;
+type View = typeof views[number]["id"];
 
 function Brand() {
   return <div className="brand"><span className="brand-icon"><Icon name="cube" size={22}/></span>
@@ -32,17 +32,16 @@ function Console({session, onSessionError}: {
   const [selection, setSelection] = useState<DeviceSelection | null>(null);
   const [requestedDevice, requestDevice] = useState<number | null>(null);
   const [logoutError, setLogoutError] = useState("");
-  const selectedSeq = useRef<number | null>(null);
+  const selectedSeq = selection?.device.deviceSeq ?? null;
   const thread = useConversation(session.csrfToken ?? "", onSessionError);
   const {reset} = thread;
 
   const select = useCallback((item: DeviceSelection | null) => {
     const seq = item?.device.deviceSeq ?? null;
-    if (selectedSeq.current !== seq) reset();
-    selectedSeq.current = seq;
+    if (selectedSeq !== seq) reset();
     setSelection(item);
     requestDevice(null);
-  }, [reset]);
+  }, [reset, selectedSeq]);
 
   function navigate(next: View) {
     if (next === "flow" && view !== "flow") setLastView(view);
@@ -117,7 +116,7 @@ function Console({session, onSessionError}: {
                 </button>
               ) : "일반 질문"}</div>
             </div>
-            <button className="control" onClick={() => { select(null); reset(); }}>
+            <button className="control" onClick={() => selection ? select(null) : reset()}>
               <Icon name="plus" size={17}/>새 대화
             </button>
           </header>

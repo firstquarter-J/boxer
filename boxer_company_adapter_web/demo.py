@@ -2,36 +2,32 @@
 
 from __future__ import annotations
 
-from datetime import date
 import json
 import re
 
 import httpx
 
 _AS_OF = "2026-12-04T15:00:00+09:00"
+_TODAY = _AS_OF[:10]
+_YESTERDAY = "2026-12-03"
 _SNAPSHOT = "demo-20261204"
-_DEVICES = (
-    (1, "미래해봄병원", "3진료실", "attention", "최근 캡처보드 이상", "14:59:03"),
-    (2, "한별여성병원", "1진료실", "attention", "기존 LED 점검에서 연결 누락 확인", "14:59:10"),
-    (3, "푸른산부인과", "2진료실", "attention", "최근 녹화 오류", "14:59:13"),
-    (4, "온빛여성병원", "2진료실", "unknown", "장비 보고 기한 초과", "10:13:01"),
-    (5, "미래해봄병원", "1진료실", "healthy", "장비와 에이전트 연결 확인", "14:59:20"),
-    (6, "푸른산부인과", "1진료실", "healthy", "장비와 에이전트 연결 확인", "14:59:44"),
-    (7, "한별여성병원", "2진료실", "healthy", "장비와 에이전트 연결 확인", "14:59:51"),
-    (8, "온빛여성병원", "1진료실", "healthy", "장비와 에이전트 연결 확인", "14:59:53"),
-)
+_REASONS = {
+    "healthy": "장비와 에이전트 연결 확인",
+    "attention": "최근 캡처보드 이상",
+    "unknown": "장비 보고 기한 초과",
+}
 _EVENTS = {
-    1: [{"kind": "capture_board", "occurredAt": "2026-12-04T14:25:14+09:00"}],
-    2: [{"kind": "led_missing", "occurredAt": "2026-12-04T13:55:21+09:00"}],
-    3: [{"kind": "recording", "occurredAt": "2026-12-04T11:44:06+09:00"}],
+    1: [{"kind": "capture_board", "occurredAt": f"{_TODAY}T14:25:14+09:00"}],
+    2: [{"kind": "led_missing", "occurredAt": f"{_TODAY}T13:55:21+09:00"}],
+    3: [{"kind": "recording", "occurredAt": f"{_TODAY}T11:44:06+09:00"}],
 }
 _RECORDINGS = {
-    "2026-12-04": ((1, "10:20:31"), (2, "12:05:28"), (1, "10:05:12"), (0, None),
-                   (3, "13:12:26"), (7, "14:21:10"), (2, "09:36:31"), (4, "11:53:15")),
-    "2026-12-03": ((1, "09:40:31"), (0, None), (2, "12:05:37"), (1, "09:12:10"),
-                   (3, "12:06:35"), (4, "13:25:44"), (3, "11:35:14"), (2, "10:39:01")),
+    _TODAY: ((1, "10:20:31"), (2, "12:05:28"), (1, "10:05:12"), (0, None),
+             (3, "13:12:26"), (7, "14:21:10"), (2, "09:36:31"), (4, "11:53:15")),
+    _YESTERDAY: ((1, "09:40:31"), (0, None), (2, "12:05:37"), (1, "09:12:10"),
+                 (3, "12:06:35"), (4, "13:25:44"), (3, "11:35:14"), (2, "10:39:01")),
 }
-# 운영 병원과 관계없는 예시 좌표다. 병원 번호는 국가 안에서만 고유하다.
+# 번호와 예시 좌표는 국가별로 관리한다. 해외 병원의 모의 장비 상태는 좌표 뒤에 방 순서대로 둔다.
 _MAP_HOSPITALS = {
     "kr": (
         (1, "미래해봄병원", 37.5548, 126.9722),
@@ -40,49 +36,61 @@ _MAP_HOSPITALS = {
         (4, "온빛여성병원", 36.3504, 127.3845),
     ),
     "us": (
-        (1, "로스앤젤레스 데모 클리닉", 34.0522, -118.2437),
-        (2, "뉴욕 데모 클리닉", 40.7128, -74.0060),
+        (1, "로스앤젤레스 데모 클리닉", 34.0522, -118.2437, "healthy", "attention"),
+        (2, "뉴욕 데모 클리닉", 40.7128, -74.0060, "healthy"),
     ),
     "id": (
-        (1, "자카르타 데모 클리닉", -6.2088, 106.8456),
-        (2, "수라바야 데모 클리닉", -7.2575, 112.7521),
+        (1, "자카르타 데모 클리닉", -6.2088, 106.8456, "healthy"),
+        (2, "수라바야 데모 클리닉", -7.2575, 112.7521, "unknown"),
     ),
     "vn": (
-        (1, "하노이 데모 클리닉", 21.0278, 105.8342),
-        (2, "호찌민 데모 클리닉", 10.8231, 106.6297),
+        (1, "하노이 데모 클리닉", 21.0278, 105.8342, "attention"),
+        (2, "호찌민 데모 클리닉", 10.8231, 106.6297, "healthy", "healthy"),
     ),
-}
-_MAP_DEVICE_STATES = {
-    "us": (("healthy", "attention"), ("healthy",)),
-    "id": (("healthy",), ("unknown",)),
-    "vn": (("attention",), ("healthy", "healthy")),
-}
-_MAP_REASONS = {
-    "healthy": "장비와 에이전트 연결 확인",
-    "attention": "최근 캡처보드 이상",
-    "unknown": "장비 보고 기한 초과",
 }
 
 
 def _recordings(seq: int, day: str):
-    count, last = _RECORDINGS.get(day, ((0, None),) * len(_DEVICES))[seq - 1]
+    count, last = _RECORDINGS[day][seq - 1]
     return count, f"{day}T{last}+09:00" if last else None
 
 
-def _devices() -> list[dict]:
+def _build_devices() -> list[dict]:
+    # 지도와 장비 목록, 대화가 같은 병원과 고정된 데모 시각을 사용한다.
+    names = {seq: name for seq, name, _, _ in _MAP_HOSPITALS["kr"]}
+    rows = (
+        (1, 1, "3진료실", "attention", "14:59:03", None),
+        (2, 2, "1진료실", "attention", "14:59:10", "기존 LED 점검에서 연결 누락 확인"),
+        (3, 3, "2진료실", "attention", "14:59:13", "최근 녹화 오류"),
+        (4, 4, "2진료실", "unknown", "10:13:01", None),
+        (5, 1, "1진료실", "healthy", "14:59:20", None),
+        (6, 3, "1진료실", "healthy", "14:59:44", None),
+        (7, 2, "2진료실", "healthy", "14:59:51", None),
+        (8, 4, "1진료실", "healthy", "14:59:53", None),
+    )
     values = []
-    for seq, hospital, room, status, reason, reported in _DEVICES:
-        count, last = _recordings(seq, "2026-12-04")
+    for seq, hospital, room, status, reported, reason in rows:
+        count, last = _recordings(seq, _TODAY)
         values.append({
-            "deviceSeq": seq, "deviceName": f"MB2-X{seq:05d}", "hospitalName": hospital,
-            "roomName": room, "version": "2.11.317", "status": status, "reason": reason,
-            "lastReportedAt": f"2026-12-04T{reported}+09:00", "recordingCount": count,
+            "deviceSeq": seq, "deviceName": f"MB2-X{seq:05d}", "hospitalName": names[hospital],
+            "roomName": room, "version": "2.11.317", "status": status, "reason": reason or _REASONS[status],
+            "lastReportedAt": f"{_TODAY}T{reported}+09:00", "recordingCount": count,
             "lastRecordedAt": last, "events": _EVENTS.get(seq, []),
         })
     return values
 
 
-def _map_response(country: str, path: str, kr_devices: list[dict]) -> httpx.Response:
+_DEVICES = _build_devices()
+
+
+def _counts(devices: list[dict]) -> dict[str, int]:
+    counts = dict.fromkeys(_REASONS, 0)
+    for device in devices:
+        counts[device["status"]] += 1
+    return counts
+
+
+def _map_response(country: str, path: str) -> httpx.Response:
     rows = _MAP_HOSPITALS.get(country, ())
     if not rows:
         return httpx.Response(404, json={"code": "not_found"})
@@ -94,26 +102,23 @@ def _map_response(country: str, path: str, kr_devices: list[dict]) -> httpx.Resp
         "sourceErrors": [],
     }
     hospitals = []
-    for seq, name, lat, lng in rows:
+    for seq, name, lat, lng, *states in rows:
         if country == "kr":
-            devices = [device for device in kr_devices if device["hospitalName"] == name]
+            devices = [device for device in _DEVICES if device["hospitalName"] == name]
         else:
             devices = []
-            for room, status in enumerate(_MAP_DEVICE_STATES[country][seq - 1], start=1):
+            for room, status in enumerate(states, start=1):
                 device_seq = seq * 10 + room
                 devices.append({
                     "deviceSeq": device_seq, "deviceName": f"MB2-DEMO-{country.upper()}-{device_seq:03d}",
                     "hospitalName": name, "roomName": f"{room}진료실", "version": "2.11.317",
-                    "status": status, "reason": _MAP_REASONS[status],
+                    "status": status, "reason": _REASONS[status],
                     "lastReportedAt": _AS_OF if status != "unknown" else None, "events": [],
                 })
         hospital = {
             "hospitalSeq": seq, "hospitalName": name, "lat": lat, "lng": lng,
             "deviceCount": len(devices),
-            "counts": {
-                status: sum(device["status"] == status for device in devices)
-                for status in _MAP_REASONS
-            },
+            "counts": _counts(devices),
         }
         if path.endswith(f"/{seq}"):
             return httpx.Response(200, json={**base, "hospital": hospital, "devices": devices})
@@ -133,47 +138,43 @@ class DemoCompanyApi:
         path = request.url.path
         if path == "/internal/v1/assistant/turns":
             return self.turn(request, body)
-
         snapshot = body.get("snapshotId")
         if snapshot and snapshot != _SNAPSHOT:
             return httpx.Response(409, json={"code": "snapshot_expired"})
+        if path.startswith("/internal/v1/dashboard/hospitals/"):
+            return _map_response(request.headers["X-Boxer-Country"], path)
+
         base = {
             "snapshotId": _SNAPSHOT, "asOf": _AS_OF, "sourceErrors": [],
             "sourceAsOf": {"devices": _AS_OF, "states": _AS_OF, "events": _AS_OF, "recordings": _AS_OF},
-            "recordingDate": _AS_OF[:10],
+            "recordingDate": _TODAY,
         }
-        devices = _devices()
-        if path.startswith("/internal/v1/dashboard/hospitals/"):
-            return _map_response(request.headers["X-Boxer-Country"], path, devices)
         if path == "/internal/v1/dashboard/devices/query":
             search = body.get("search", "").casefold().split()
-            matches = [
-                item for item in devices if all(
-                    token in " ".join(item[key] for key in ("deviceName", "hospitalName", "roomName")).casefold()
-                    for token in search
-                )
-            ]
-            counts = {
-                key: sum(x["status"] == key for x in matches)
-                for key in ("unknown", "attention", "healthy")
-            }
+            matches = _DEVICES
+            if search:
+                matches = []
+                for item in _DEVICES:
+                    text = " ".join(item[key] for key in ("deviceName", "hospitalName", "roomName")).casefold()
+                    if all(token in text for token in search):
+                        matches.append(item)
             status = body.get("status")
             visible = [item for item in matches if not status or item["status"] == status]
             return httpx.Response(200, json={
-                **base, "counts": counts, "total": len(matches), "nextPage": None,
+                **base, "counts": _counts(matches), "total": len(matches), "nextPage": None,
                 "devices": visible if body.get("page", 1) == 1 else [],
             })
 
         seq = int(path.rsplit("/", maxsplit=1)[-1])
-        if not 1 <= seq <= len(devices):
+        if not 1 <= seq <= len(_DEVICES):
             return httpx.Response(404, json={"code": "device_not_found"})
-        return httpx.Response(200, json={**base, "device": devices[seq - 1]})
+        return httpx.Response(200, json={**base, "device": _DEVICES[seq - 1]})
 
     def turn(self, request: httpx.Request, body: dict) -> httpx.Response:
         question = body["question"]
         selection = body["webContext"].get("deviceSeq")
         key = body["actorId"], body["conversationId"]
-        device = re.search(r"\bMB2-X(\d{5})\b", question, re.I)
+        device = re.search(r"\bMB2-X(\d{5})\b", question, re.IGNORECASE)
         explicit = int(device.group(1)) if device else None
         outcome = "answered"
         evidence = []
@@ -187,18 +188,12 @@ class DemoCompanyApi:
             if seq is None:
                 seq = self.context.get(key, 1 if re.search(r"\b81000000000\b", question) else 0)
             if 1 <= seq <= len(_DEVICES):
-                item = _devices()[seq - 1]
+                item = _DEVICES[seq - 1]
                 if re.search(r"상태|연결|보고", question) and not re.search(r"녹화 수|건수|몇 건", question):
                     answer = f"{item['deviceName']}의 상태는 {item['reason']}입니다. 기준 시각은 12월 4일 15:00입니다."
                 else:
                     explicit_day = re.search(r"\b\d{4}-\d{2}-\d{2}\b", question)
-                    day = explicit_day.group() if explicit_day else (
-                        "2026-12-03" if "어제" in question else "2026-12-04"
-                    )
-                    try:
-                        date.fromisoformat(day)
-                    except ValueError:
-                        day = ""
+                    day = explicit_day.group() if explicit_day else (_YESTERDAY if "어제" in question else _TODAY)
                     if day not in _RECORDINGS:
                         outcome = "no_evidence"
                         answer = "데모 녹화 기록은 2026년 12월 3일과 4일을 지원합니다."

@@ -1,4 +1,5 @@
-export type DeviceStatus = "attention" | "unknown" | "healthy";
+export const statusOrder = ["attention", "unknown", "healthy"] as const;
+export type DeviceStatus = typeof statusOrder[number];
 
 export interface Session {
   authenticated: boolean;
@@ -26,32 +27,25 @@ export interface Device {
   events: DeviceEvent[];
 }
 
-export interface DeviceSnapshot {
+interface Snapshot {
   snapshotId: string;
   asOf: string;
-  recordingDate?: string;
   sourceAsOf?: Record<string, string | null>;
+  sourceErrors: string[];
+}
+
+export interface DeviceSnapshot extends Snapshot {
   total: number;
   counts: Record<DeviceStatus, number>;
   devices: Device[];
   nextPage: number | null;
-  sourceErrors: string[];
 }
 
-export interface DeviceDetail {
-  snapshotId: string;
-  asOf: string;
-  recordingDate?: string;
-  sourceAsOf?: Record<string, string | null>;
+export interface DeviceDetail extends Snapshot {
   device: Device;
-  sourceErrors: string[];
 }
 
-export interface DeviceSelection {
-  device: Device;
-  snapshotId: string;
-  asOf: string;
-}
+export type DeviceSelection = Pick<DeviceDetail, "device" | "snapshotId" | "asOf">;
 
 export interface Evidence {
   source: string;
@@ -131,15 +125,18 @@ export const statusLabels: Record<DeviceStatus, string> = {
   healthy: "최근 보고 양호",
 };
 
-const dateOptions = {
+export function recordingCountLabel(count: number | null) {
+  return count == null ? "조회 불가" : count.toLocaleString("ko-KR") + "건";
+}
+
+const dayTime = new Intl.DateTimeFormat("ko-KR", {
   timeZone: "Asia/Seoul",
   month: "numeric",
   day: "numeric",
   hour: "2-digit",
   minute: "2-digit",
   hourCycle: "h23",
-} as const;
-const dayTime = new Intl.DateTimeFormat("ko-KR", dateOptions);
+});
 const hourTime = new Intl.DateTimeFormat("ko-KR", {
   timeZone: "Asia/Seoul",
   hour: "2-digit",

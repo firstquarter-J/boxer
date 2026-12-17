@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { ApiError, formatTime, post, type DeviceSelection, type Evidence, type Turn } from "./api";
+import { ApiError, formatTime, post, recordingCountLabel, type DeviceSelection, type Evidence, type Turn } from "./api";
 import { Icon } from "./icons";
 
 interface Exchange {
@@ -106,7 +106,7 @@ function EvidenceCard({evidence, onOpenDevice}: {
       <div><dt>조회 기간</dt><dd>{!evidence.startDate && !evidence.endDate ? "전체 기간" :
         evidence.startDate === evidence.endDate ? evidence.startDate :
           [evidence.startDate, evidence.endDate].filter(Boolean).join(" ~ ")}</dd></div>
-      <div><dt>녹화 건수</dt><dd>{evidence.count == null ? "조회 불가" : evidence.count + "건"}</dd></div>
+      <div><dt>녹화 건수</dt><dd>{recordingCountLabel(evidence.count)}</dd></div>
       <div><dt>마지막 녹화</dt><dd>{evidence.count === 0 ? "없음" : formatTime(evidence.lastRecordedAt)}</dd></div>
       <div><dt>조회 시각</dt><dd>{formatTime(evidence.queriedAt)} KST</dd></div>
     </dl>
