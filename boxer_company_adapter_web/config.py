@@ -24,6 +24,7 @@ class WebSettings:
     api_ca_file: Path | None = None
     state_path: Path | None = None
     demo: bool = False
+    overseas_locations_path: Path | None = None
 
     @property
     def redirect_uri(self) -> str:
@@ -43,7 +44,11 @@ class WebSettings:
             not api_url.startswith("https://") or not ca_file.is_absolute() or not ca_file.is_file()
         ):
             raise ValueError("회사 API의 HTTPS 주소와 CA 인증서 경로를 확인해 주세요.")
+        overseas = os.environ.get("BOXER_COMPANY_WEB_OVERSEAS_LOCATIONS_PATH", "").strip()
+        if overseas and not Path(overseas).is_absolute():
+            raise ValueError("해외 병원 위치 DB의 절대 경로가 필요합니다.")
         return cls(
+            overseas_locations_path=Path(overseas) if overseas else None,
             origin=_checked_origin(os.environ.get("BOXER_COMPANY_WEB_ORIGIN", ""), local_http=False),
             workspace_id=_required("BOXER_COMPANY_WEB_WORKSPACE_ID", WORKSPACE_ID),
             ui_path=Path(os.environ.get("BOXER_COMPANY_WEB_UI_PATH", str(_DEFAULT_UI_PATH))).resolve(),

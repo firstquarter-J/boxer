@@ -81,6 +81,8 @@ class Hospital(BaseModel):
     lat: float | None = Field(ge=-90, le=90)
     lng: float | None = Field(ge=-180, le=180)
     locationVerified: bool = False
+    locationKind: Literal["facility", "address", "interpolated", "pending"] | None = None
+    siteCountry: Literal["us", "mx", "id", "vn"] | None = None
     deviceCount: int
     counts: HospitalCounts
 
@@ -97,6 +99,9 @@ class Hospitals(HospitalSnapshot):
 
 
 class HospitalDetail(HospitalSnapshot):
+    directoryAddress: str | None = None
+    locationSource: str | None = None
+    locationUrl: str | None = Field(default=None, pattern=r"^https://")
     verifiedAddress: str | None = None
     hospital: Hospital
     devices: list[Device]

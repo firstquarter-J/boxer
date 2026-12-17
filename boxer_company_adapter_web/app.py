@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
 import secrets
+import sqlite3
 import ssl
 import time
 from contextlib import asynccontextmanager
@@ -31,6 +33,7 @@ from boxer_company.access.membership import (
     LocalFileBaseAccessStore,
     StoreUnavailable,
 )
+from boxer_company.devices.overseas_locations import load_directory
 
 from .auth import IdentityRejected, exchange_identity, login_url
 from .company_api import (
@@ -38,6 +41,8 @@ from .company_api import (
     CompanyApi,
     CountryHospitals,
     FleetCountry,
+    Hospital,
+    HospitalCounts,
     HospitalDetail,
     Status,
     Turn,
@@ -103,6 +108,17 @@ async def read_input(request: Request, model: type[_Input]) -> _Input:
         return model.model_validate_json(body)
     except (ValidationError, ClientDisconnect, TimeoutError):
         raise WebProblem(422, "invalid_input", "요청 내용을 확인해 주세요.") from None
+
+
+def _directory_hospital(row: sqlite3.Row) -> Hospital:
+    # 해외 명부에는 기준일의 장비 수만 있다. 한국의 실시간 상태를 붙이지 않는다.
+    count = row["device_count"]
+    return Hospital(
+        hospitalSeq=row["hospital_seq"], hospitalName=row["hospital_name"], deviceCount=count,
+        lat=row["lat"], lng=row["lng"], locationVerified=row["kind"] == "facility",
+        locationKind=row["kind"], siteCountry=row["site_country"],
+        counts=HospitalCounts(attention=0, unknown=count, healthy=0),
+    )
 
 
 def create_app(
@@ -307,34 +323,55 @@ def create_app(
         await authorize(request)
         return value
 
+    async def directory(country: FleetCountry | None = None, seq: int | None = None) -> list[sqlite3.Row]:
+        # 운영자가 지정한 지도 전용 검토본만 조회한다. 데모와 외국 회사 API는 연결하지 않는다.
+        if settings.demo or settings.overseas_locations_path is None:
+            return []
+        try:
+            return await run_in_threadpool(load_directory, settings.overseas_locations_path, country, seq)
+        except (OSError, sqlite3.Error) as exc:
+            logging.getLogger(__name__).warning("Overseas directory unavailable error_type=%s", type(exc).__name__)
+            return []
+
     @app.get("/api/fleet-map")
     async def fleet_map(request: Request) -> dict[str, list[CountryHospitals]]:
         session = await authorize(request)
-        # 국가 선택은 지도 표시 범위다. 운영은 한국 원천 하나만 읽는다.
+        # 운영 장비 API는 한국에 고정하고 해외 명부는 별도로 합친다.
         query_countries: tuple[FleetCountry, ...] = FLEET_COUNTRIES if settings.demo else ("kr",)
         snapshots = await asyncio.gather(*(
             app.state.company.hospitals(session.user_id, country) for country in query_countries
         ))
-        await authorize(request)
-        countries = [
-            CountryHospitals(
+        countries = {key: CountryHospitals(country=key, status="unavailable") for key in FLEET_COUNTRIES}
+        for value in snapshots:
+            countries[value.country] = CountryHospitals(
                 country=value.country, status="ready", asOf=value.asOf,
                 sourceErrors=value.sourceErrors, hospitals=value.hospitals,
             )
-            for value in snapshots
-        ]
-        countries.extend(
-            CountryHospitals(country=country, status="unavailable")
-            for country in FLEET_COUNTRIES if country not in query_countries
-        )
-        return {"countries": countries}
+        for row in await directory():
+            snapshot = countries[row["country"]]
+            snapshot.status = "ready"
+            snapshot.asOf = row["as_of"]
+            snapshot.hospitals.append(_directory_hospital(row))
+        await authorize(request)
+        return {"countries": list(countries.values())}
 
     @app.get("/api/fleet-map/{country}/hospitals/{hospital_seq}")
     async def map_hospital(request: Request, country: FleetCountry, hospital_seq: int) -> HospitalDetail:
         session = await authorize(request)
         if not 0 < hospital_seq < 2**63:
             raise WebProblem(404, "hospital_not_found", "병원 정보를 확인할 수 없습니다.")
-        value = await app.state.company.hospital(session.user_id, country, hospital_seq)
+        if country != "kr" and not settings.demo:
+            rows = await directory(country, hospital_seq)
+            if not rows:
+                raise WebProblem(404, "hospital_not_found", "병원 정보를 확인할 수 없습니다.")
+            row = rows[0]
+            value = HospitalDetail(
+                country=country, snapshotId=f"directory-{country}-{row['as_of']}", asOf=row["as_of"],
+                sourceErrors=[], hospital=_directory_hospital(row), devices=[],
+                directoryAddress=row["address"], locationSource=row["dataset"], locationUrl=row["point_url"],
+            )
+        else:
+            value = await app.state.company.hospital(session.user_id, country, hospital_seq)
         await authorize(request)
         return value
 

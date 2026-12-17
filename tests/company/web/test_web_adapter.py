@@ -1,4 +1,5 @@
 from dataclasses import replace
+import json
 from pathlib import Path
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -9,6 +10,7 @@ from joserfc import jwt
 from joserfc.jwk import RSAKey
 
 from boxer_company.access.membership import BaseAccessSeedMember, LocalFileBaseAccessStore
+from boxer_company.devices.overseas_locations import build_directory
 from boxer_company_adapter_web.app import create_app
 from boxer_company_adapter_web.config import WebSettings
 from boxer_company_adapter_web.demo import DemoCompanyApi
@@ -23,6 +25,7 @@ def test_slack_login_rejects_other_workspace_and_rechecks_revocation(tmp_path: P
     store.seed_members(_WORKSPACE, [BaseAccessSeedMember(_USER, "운영자")], "owner")
     settings = WebSettings(
         origin=_ORIGIN, workspace_id=_WORKSPACE, ui_path=tmp_path, client_id="123.456",
+        overseas_locations_path=tmp_path / "locations.sqlite3",
         client_secret="synthetic", api_url="https://api.example.test", api_token="synthetic",
     )
     key = RSAKey.generate_key(2048, parameters={"kid": "test"}, private=True)
@@ -79,7 +82,25 @@ def test_slack_login_rejects_other_workspace_and_rechecks_revocation(tmp_path: P
             "kr": "ready", "us": "unavailable", "id": "unavailable", "vn": "unavailable",
         }
         assert client.get("/api/fleet-map/us/hospitals/1").status_code == 404
-        assert map_requests == ["kr"]
+        # 해외 파일은 인증 이후에만 읽고 동일한 번호의 다른 국가 병원이나 한국 장비로 연결하지 않는다.
+        reviews = tmp_path / "reviews.jsonl"
+        with reviews.open("w") as out:
+            for country, lat, lng in (("us", 34, -118), ("id", -6, 106), ("vn", 21, 105)):
+                print(json.dumps(dict(
+                    country=country, site_country=country, hospital_seq=1, hospital_name=country,
+                    fingerprint="a" * 64, device_count=2, kind="address", address="test " + country, listed_address="internal",
+                    lat=lat, lng=lng, method="test", provider_name=country, dataset="test",
+                    address_url=None, point_url="https://example.org/",
+                    as_of="2026-12-17T12:00:00Z", checked_at="2026-12-18T00:00:00Z",
+                )), file=out)
+        build_directory(reviews, settings.overseas_locations_path)
+        detail = client.get("/api/fleet-map/id/hospitals/1").json()
+        assert detail["directoryAddress"] == "test id" and detail["devices"] == []
+        countries = client.get("/api/fleet-map").json()["countries"]
+        assert {c["country"]: c["hospitals"][0]["lng"] for c in countries if c["country"] != "kr"} == {
+            "us": -118, "id": 106, "vn": 105,
+        }
+        assert map_requests == ["kr", "kr"]
         revoke_during_query = True
         assert client.get("/api/fleet-map").status_code == 403
         assert client.get("/api/session").json()["authenticated"] is False
