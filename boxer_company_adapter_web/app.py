@@ -155,9 +155,13 @@ def create_app(
         response.headers["Cache-Control"] = "no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"
+        # 지도 화면과 같은 출처의 워커만 공개 타일을 읽는다. 이미지 디코딩 폴백에만 blob을 허용한다.
+        map_ui = request.url.path == "/" or request.url.path.startswith("/assets/")
+        images = "'self' data: blob:" if map_ui else "'self' data:"
+        connections = "'self' https://tiles.openfreemap.org" if map_ui else "'self'"
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+            "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; "
+            f"img-src {images}; connect-src {connections}; object-src 'none'; "
             "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
         )
         return response

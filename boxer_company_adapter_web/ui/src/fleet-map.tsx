@@ -1,6 +1,7 @@
-import {useEffect, useMemo, useRef, useState, type ReactNode} from "react";
-import {formatTime, request, statusLabels, type Device, type DeviceStatus} from "./api";
-import {FleetMapCanvas, cameraFor, pinExtent, worldCamera, type Camera, type Coordinate, type Extent, type MapPin} from "./fleet-map-canvas";
+import {useCallback, useEffect, useMemo, useRef, useState, type ReactNode} from "react";
+import {formatTime, recordingCountLabel, request, statusLabels, statusOrder, type Device, type DeviceStatus} from "./api";
+import {DeviceStatusBadge} from "./fleet";
+import {FleetMapCanvas, pinExtent, type Coordinate, type Extent, type MapFocus, type MapPin} from "./fleet-map-canvas";
 import {Icon} from "./icons";
 import "./fleet-map.css";
 
@@ -21,8 +22,16 @@ type CountrySnapshot = {
   hospitals: Hospital[];
 };
 type HospitalDetails = {asOf: string; sourceErrors: string[]; hospital: Hospital; devices: Device[]};
-type HospitalEntry = Hospital & {country: Country; key: string};
+type HospitalEntry = Hospital & {
+  country: Country;
+  key: string;
+  location: Coordinate | null;
+  status: DeviceStatus;
+  searchName: string;
+};
 
+const worldExtent = {west: -180, east: 180, south: -56, north: 73};
+const seoulExtent = {west: 126.75, east: 127.2, south: 37.418, north: 37.71};
 const countries: {id: Country; label: string; flag: string; extent: Extent}[] = [
   {id: "kr", label: "한국", flag: "🇰🇷", extent: {west: 124.5, east: 130.9, south: 32.8, north: 38.7}},
   {id: "us", label: "미국", flag: "🇺🇸", extent: {west: -127, east: -65, south: 23, north: 50}},
@@ -30,18 +39,12 @@ const countries: {id: Country; label: string; flag: string; extent: Extent}[] = 
   {id: "vn", label: "베트남", flag: "🇻🇳", extent: {west: 101, east: 111, south: 7, north: 24}},
 ];
 const localeNumber = new Intl.NumberFormat("ko-KR");
-const summaryStatuses = ["attention", "unknown", "healthy"] as const;
 const pageSize = 35;
 
 function coordinate(item: Hospital): Coordinate | null {
   return typeof item.lng === "number" && typeof item.lat === "number" &&
     Math.abs(item.lng) <= 180 && Math.abs(item.lat) <= 90 && (item.lng !== 0 || item.lat !== 0)
     ? {lng: item.lng, lat: item.lat} : null;
-}
-
-function hospitalStatus(item: Hospital): DeviceStatus {
-  if (item.counts.attention) return "attention";
-  return item.counts.unknown ? "unknown" : "healthy";
 }
 
 function countryName(country: Country) {
@@ -51,7 +54,7 @@ function countryName(country: Country) {
 function deviceFacts(device: Device) {
   return <dl className="fleet-map-device-facts">
     <div><dt>마지막 보고</dt><dd>{formatTime(device.lastReportedAt)}</dd></div>
-    <div><dt>녹화 수</dt><dd>{device.recordingCount === null ? "조회 불가" : `${localeNumber.format(device.recordingCount)}건`}</dd></div>
+    <div><dt>녹화 수</dt><dd>{recordingCountLabel(device.recordingCount)}</dd></div>
   </dl>;
 }
 
@@ -73,7 +76,7 @@ function HospitalPanel({hospital, details, error, onClose, onRetry, onOpenDevice
     </header>
     <div className="fleet-map-hospital-metrics">
       <strong>장비 {localeNumber.format(summary.deviceCount)}대</strong>
-      {summaryStatuses.map((status) => <span key={status} className={`fleet-map-count ${status}`}>
+      {statusOrder.map((status) => <span key={status} className={`fleet-map-count ${status}`}>
         <i/>{statusLabels[status]} {localeNumber.format(summary.counts[status])}
       </span>)}
     </div>
@@ -89,7 +92,7 @@ function HospitalPanel({hospital, details, error, onClose, onRetry, onOpenDevice
           {details.devices.map((device) => <li key={device.deviceSeq} className="fleet-map-device">
             <div className="fleet-map-device-top">
               <div><strong>{device.deviceName}</strong>{device.roomName && <p>{device.roomName}</p>}</div>
-              <span className={`status ${device.status}`}><i/>{statusLabels[device.status]}</span>
+              <DeviceStatusBadge status={device.status}/>
             </div>
             {deviceFacts(device)}
             {hospital.country === "kr" && <button className="text-button" onClick={() => onOpenDevice(device.deviceSeq)}>
@@ -141,15 +144,19 @@ export default function FleetMap({onOpenDevice, onSessionError}: {
   const [country, setCountry] = useState<Country | null>(null);
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(pageSize);
-  const [camera, setCamera] = useState<Camera>(worldCamera);
-  const [group, setGroup] = useState<Set<string> | null>(null);
-  const [unlocatedOnly, setUnlocatedOnly] = useState(false);
+  const [focus, setFocus] = useState<MapFocus | null>(worldExtent);
+  const [filter, setFilter] = useState<Set<string> | "unlocated" | null>(null);
+  const unlocatedOnly = filter === "unlocated";
   const [selected, setSelected] = useState<HospitalEntry | null>(null);
   const [details, setDetails] = useState<HospitalDetails | null>(null);
   const [detailError, setDetailError] = useState("");
   const [detailRevision, setDetailRevision] = useState(0);
   const compact = useCompactMap();
   const directory = useRef<HTMLDivElement>(null);
+
+  // 서울 맞춤 범위에는 경기도 일부가 포함되므로 현재 좌표로 행정구역을 추정하지 않는다.
+  const seoulFocused = focus === seoulExtent;
+  const releaseFocus = useCallback(() => setFocus(null), []);
 
   useEffect(() => {
     const abort = new AbortController();
@@ -182,72 +189,76 @@ export default function FleetMap({onOpenDevice, onSessionError}: {
 
   useEffect(() => {
     if (directory.current) directory.current.scrollTop = 0;
-  }, [country, query, group, unlocatedOnly]);
+  }, [country, query, filter]);
 
   const summaries = useMemo(() => new Map(snapshots.map((snapshot) => [snapshot.country, snapshot])), [snapshots]);
-  const entries = useMemo(() => snapshots.flatMap((snapshot) => snapshot.status === "ready" ?
-    snapshot.hospitals.map((item): HospitalEntry => ({...item, country: snapshot.country,
-      key: `${snapshot.country}-${item.hospitalSeq}`})) : []), [snapshots]);
+  // 지도와 목록이 같은 상태와 좌표를 쓰도록 조회 결과가 바뀔 때만 계산한다.
+  const entries = useMemo(() => snapshots.flatMap(({country, status, hospitals}) => status === "ready" ?
+    hospitals.map((item): HospitalEntry => ({
+      ...item, country, key: `${country}-${item.hospitalSeq}`, location: coordinate(item),
+      status: statusOrder.find((key) => item.counts[key]) ?? "healthy",
+      searchName: item.hospitalName.toLocaleLowerCase("ko-KR"),
+    })) : []), [snapshots]);
   const entriesById = useMemo(() => new Map(entries.map((item) => [item.key, item])), [entries]);
-  const countryEntries = country === null ? entries : entries.filter((item) => item.country === country);
-  const unlocated = countryEntries.filter((item) => !coordinate(item)).length;
+  const countryEntries = useMemo(() => country === null ? entries : entries.filter((item) => item.country === country),
+    [country, entries]);
+  const unlocated = useMemo(() => countryEntries.filter((item) => !item.location).length, [countryEntries]);
   const normalizedQuery = query.toLocaleLowerCase("ko-KR").trim();
-  const matching = countryEntries.filter((item) => item.hospitalName.toLocaleLowerCase("ko-KR").includes(normalizedQuery));
-  const pins = matching.flatMap((item): MapPin[] => {
-    const location = coordinate(item);
-    return location ? [{...location, id: item.key, label: item.hospitalName, status: hospitalStatus(item)}] : [];
-  });
-  const visibleEntries = unlocatedOnly ? matching.filter((item) => !coordinate(item)) :
-    group ? matching.filter(({key}) => group.has(key)) : matching;
+  const matching = useMemo(() => normalizedQuery
+    ? countryEntries.filter((item) => item.searchName.includes(normalizedQuery)) : countryEntries,
+    [countryEntries, normalizedQuery]);
+  const pins = useMemo(() => matching.flatMap(({location, key, hospitalName, status}): MapPin[] =>
+    location ? [{...location, id: key, label: hospitalName, status}] : []), [matching]);
+  const visibleEntries = !filter ? matching : matching.filter((item) =>
+    filter === "unlocated" ? !item.location : filter.has(item.key));
   const chosenSnapshot = country && summaries.get(country);
 
   function resetCamera(next: Country | null) {
     if (!next) {
-      setCamera(worldCamera);
+      setFocus(worldExtent);
       return;
     }
     const configured = countries.find(({id}) => id === next);
     if (!configured) return;
     const {west, east, south, north} = configured.extent;
-    const occupied = entries.flatMap((entry) => {
-      const location = coordinate(entry);
-      return entry.country === next && location ? [location] : [];
-    });
+    const occupied = entries.flatMap(({country, location}) => country === next && location ? [location] : []);
     // 국가 기본 영역 밖에 있는 유효한 병원도 국가 선택 때 같은 화면에 포함한다.
-    setCamera(cameraFor(pinExtent([{lng: west, lat: south}, {lng: east, lat: north}, ...occupied], 0)));
+    setFocus(pinExtent([{lng: west, lat: south}, {lng: east, lat: north}, ...occupied]));
   }
 
-  function chooseCountry(next: Country | null) {
+  function chooseCountry(next: Country | null, extent?: Extent) {
     setCountry(next);
     setQuery("");
-    setGroup(null);
-    setUnlocatedOnly(false);
+    setFilter(null);
     setLimit(pageSize);
     setSelected(null);
-    resetCamera(next);
+    if (extent) setFocus(extent);
+    else resetCamera(next);
   }
 
-  function openHospital(item: HospitalEntry, center = false) {
+  function openHospital(item: HospitalEntry) {
     if (selected?.key !== item.key) {
       setDetails(null);
       setDetailError("");
       setSelected(item);
     }
-    const location = center && coordinate(item);
-    if (location) setCamera({...location, zoom: Math.max(camera.zoom, 35)});
+    if (item.location) setFocus(item.location);
   }
 
   function onGroup(items: MapPin[]) {
-    setUnlocatedOnly(false);
     if (items.length === 1) {
+      if (unlocatedOnly) setFilter(null);
       const item = entriesById.get(items[0].id);
       if (item) openHospital(item);
       return;
     }
     setSelected(null);
-    setGroup(new Set(items.map(({id}) => id)));
+    setFilter(new Set(items.map(({id}) => id)));
     setLimit(pageSize);
-    setCamera(cameraFor(pinExtent(items, 0.3)));
+    const extent = pinExtent(items);
+    // 같은 건물에 있는 병원은 한 핀으로 남기고, 목록에서 각각 선택할 수 있게 한다.
+    setFocus(extent.west === extent.east && extent.south === extent.north
+      ? {lng: extent.west, lat: extent.south} : extent);
   }
 
   const mapUnavailable = country && chosenSnapshot?.status === "unavailable" && !loading && !failure;
@@ -269,8 +280,7 @@ export default function FleetMap({onOpenDevice, onSessionError}: {
       <button className="control" disabled={loading} onClick={() => {
         setLoading(true);
         setFailure("");
-        setGroup(null);
-        setUnlocatedOnly(false);
+        setFilter(null);
         setSelected(null);
         setRevision((value) => value + 1);
       }}><Icon name="refresh" size={16}/>새로고침</button>
@@ -296,17 +306,22 @@ export default function FleetMap({onOpenDevice, onSessionError}: {
     <div className="fleet-map-layout">
       <section className="fleet-map-card" aria-label="세계 운영 지도">
         <div className="fleet-map-card-heading">
-          <div><span className="fleet-map-context">세계 지도</span><h2>{country ? countryName(country) : "전체 운영 지역"}</h2></div>
-          {country && <button type="button" className="fleet-map-all" onClick={() => chooseCountry(null)}>전체 국가</button>}
+          <div><span className="fleet-map-context">{seoulFocused ? "한국" : "세계 지도"}</span>
+            <h2>{seoulFocused ? "서울특별시" : country ? countryName(country) : "전체 운영 지역"}</h2></div>
+          <div className="fleet-map-area-actions">
+            {(!country || country === "kr") && <button type="button" className="fleet-map-all"
+              onClick={() => chooseCountry("kr", seoulExtent)}>서울 전체</button>}
+            {country && <button type="button" className="fleet-map-all" onClick={() => chooseCountry(null)}>전체 국가</button>}
+          </div>
         </div>
-        <FleetMapCanvas camera={camera} onCamera={setCamera} onGroup={onGroup} pins={pins} selectedId={selected?.key}
-          onReset={() => {setGroup(null); resetCamera(country);}}/>
+        <FleetMapCanvas focus={focus} onManualMove={releaseFocus} onGroup={onGroup} pins={pins} selectedId={selected?.key}
+          onReset={() => {if (!unlocatedOnly) setFilter(null); resetCamera(country);}}/>
         {mapUnavailable && <div className="fleet-map-unavailable" role="status"><Icon name="pin" size={19}/>
           <span>{countryName(country)} 운영 데이터 미연결</span></div>}
         <div className="fleet-map-legend" aria-label="지도 표시 기준">
-          {summaryStatuses.map((status) => <span key={status} className={status}><i/>{statusLabels[status]}</span>)}
+          {statusOrder.map((status) => <span key={status} className={status}><i/>{statusLabels[status]}</span>)}
           {unlocated > 0 && <button className="fleet-map-all fleet-map-coordinate-meta" aria-pressed={unlocatedOnly}
-            onClick={() => {setGroup(null); setUnlocatedOnly(!unlocatedOnly); setLimit(pageSize);}}>
+            onClick={() => {setFilter(unlocatedOnly ? null : "unlocated"); setLimit(pageSize);}}>
             위치 미등록 {localeNumber.format(unlocated)}곳
           </button>}
         </div>
@@ -317,21 +332,21 @@ export default function FleetMap({onOpenDevice, onSessionError}: {
           <label className="fleet-map-search"><Icon name="search" size={17}/>
             <input aria-label="병원명 검색" placeholder="병원명 검색" value={query} onChange={(event) => {
               setQuery(event.target.value);
-              setGroup(null);
+              if (!unlocatedOnly) setFilter(null);
               setLimit(pageSize);
             }}/>
           </label>
-          {(group || unlocatedOnly) && <div className="fleet-map-filter">
+          {filter && <div className="fleet-map-filter">
             <span>{unlocatedOnly ? "위치 미등록 병원" : "선택한 지도 영역"}</span>
-            <button className="text-button" onClick={() => {setGroup(null); setUnlocatedOnly(false);}}>전체 병원</button>
+            <button className="text-button" onClick={() => setFilter(null)}>전체 병원</button>
           </div>}
           <div className="fleet-map-directory-list" ref={directory}>
             {visibleEntries.length ? <ul>{visibleEntries.slice(0, limit).map((item) => <li key={item.key}>
               <button type="button" className="fleet-map-hospital-link" aria-pressed={selected?.key === item.key}
-                onClick={() => openHospital(item, true)}>
-                <span className={`fleet-map-list-pin ${hospitalStatus(item)}`}><Icon name={coordinate(item) ? "pin" : "hospital"} size={17}/></span>
+                onClick={() => openHospital(item)}>
+                <span className={`fleet-map-list-pin ${item.status}`}><Icon name={item.location ? "pin" : "hospital"} size={17}/></span>
                 <span className="fleet-map-list-info"><strong>{item.hospitalName}</strong>
-                  <span>{countryName(item.country)} / 장비 {localeNumber.format(item.deviceCount)}대{!coordinate(item) && " / 위치 미등록"}</span></span>
+                  <span>{countryName(item.country)} / 장비 {localeNumber.format(item.deviceCount)}대{!item.location && " / 위치 미등록"}</span></span>
                 <Icon name="chevron" size={14}/>
               </button>
             </li>)}</ul> : <p className="fleet-map-inline-message" role="status">

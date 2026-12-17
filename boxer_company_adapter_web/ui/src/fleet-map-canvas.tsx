@@ -1,93 +1,32 @@
-import {useEffect, useRef, useState, type PointerEvent} from "react";
-import type {DeviceStatus} from "./api";
+import {useEffect, useLayoutEffect, useRef, useState} from "react";
+import {createPortal} from "react-dom";
+import type {GeoJSONSource, Map as BaseMap} from "maplibre-gl";
+import {statusOrder, type DeviceStatus} from "./api";
 import {Icon} from "./icons";
-import worldOutline from "./world-outline.json";
 
 export type Coordinate = {lng: number; lat: number};
 export type Extent = {west: number; east: number; south: number; north: number};
-export type Camera = Coordinate & {zoom: number};
 export type MapPin = Coordinate & {id: string; label: string; status: DeviceStatus};
-export const worldCamera: Camera = {lng: 0, lat: 11, zoom: 1};
-const maximumZoom = 112;
-const land = new Path2D();
-for (const ring of worldOutline) {
-  ring.forEach(([lng, lat], index) => {
-    if (index === 0) land.moveTo(lng, lat);
-    else land.lineTo(lng, lat);
-  });
-  land.closePath();
-}
-
-function clamp(value: number, min: number, max: number) {
-  return Math.max(min, Math.min(max, value));
-}
-
-export function cameraFor(extent: Extent): Camera {
-  const {west, east, south, north} = extent;
-  return {
-    lng: (west + east) / 2,
-    lat: (south + north) / 2,
-    // 화면 크기가 달라도 선택한 지역의 양쪽 경계가 보이도록 한다.
-    zoom: clamp(Math.min(300 / (east - west), 124 / (north - south)), 1, maximumZoom),
-  };
-}
-
-export function pinExtent(pins: Coordinate[], margin: number): Extent {
-  return {
-    west: Math.min(...pins.map(({lng}) => lng)) - margin,
-    east: Math.max(...pins.map(({lng}) => lng)) + margin,
-    south: Math.min(...pins.map(({lat}) => lat)) - margin,
-    north: Math.max(...pins.map(({lat}) => lat)) + margin,
-  };
-}
-
-function drawMap(canvas: HTMLCanvasElement, width: number, height: number, camera: Camera, scale: number) {
-  const context = canvas.getContext("2d");
-  if (!context || scale <= 0) return;
-  const density = Math.min(window.devicePixelRatio ?? 1, 2);
-  const pixelWidth = Math.round(width * density);
-  const pixelHeight = Math.round(height * density);
-  if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
-  if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
-  context.resetTransform();
-  context.clearRect(0, 0, pixelWidth, pixelHeight);
-  context.setTransform(
-    density * scale, 0, 0, -density * scale,
-    density * (width / 2 - camera.lng * scale), density * (height / 2 + camera.lat * scale),
-  );
-  const grid = camera.zoom >= 24 ? 2 : camera.zoom >= 5 ? 10 : 30;
-  context.beginPath();
-  for (let lng = -180; lng <= 180; lng += grid) {
-    context.moveTo(lng, -90);
-    context.lineTo(lng, 90);
-  }
-  for (let lat = -90; lat <= 90; lat += grid) {
-    context.moveTo(-180, lat);
-    context.lineTo(180, lat);
-  }
-  context.strokeStyle = "#b8e4e5";
-  context.globalAlpha = 0.13;
-  context.lineWidth = 0.7 / scale;
-  context.stroke();
-  context.globalAlpha = 1;
-  context.fillStyle = "#295159";
-  context.fill(land);
-  context.strokeStyle = "#79a9ab";
-  context.globalAlpha = 0.63;
-  context.lineWidth = 0.75 / scale;
-  context.stroke(land);
-}
-
 type PinGroup = {x: number; y: number; items: MapPin[]};
+export type MapFocus = Extent | Coordinate;
 
-function groupVisiblePins(pins: MapPin[], width: number, height: number, camera: Camera, scale: number) {
+export function pinExtent(pins: Coordinate[]): Extent {
+  const longitudes = pins.map(({lng}) => lng);
+  const latitudes = pins.map(({lat}) => lat);
+  return {
+    west: Math.min(...longitudes), east: Math.max(...longitudes),
+    south: Math.min(...latitudes), north: Math.max(...latitudes),
+  };
+}
+
+// 화면에 보이는 핀만 픽셀 간격으로 묶는다. 병원명, 상태와 선택 목록은 박서 안에 유지한다.
+function groupVisiblePins(map: BaseMap, pins: MapPin[]) {
+  const {clientWidth: width, clientHeight: height} = map.getContainer();
   const groups: PinGroup[] = [];
-  const gap = 37;
   for (const pin of pins) {
-    const x = width / 2 + (pin.lng - camera.lng) * scale;
-    const y = height / 2 - (pin.lat - camera.lat) * scale;
+    const {x, y} = map.project(pin);
     if (x < 13 || x > width - 13 || y < 13 || y > height - 13) continue;
-    const nearby = groups.find((group) => Math.hypot(x - group.x, y - group.y) < gap);
+    const nearby = groups.find((group) => Math.hypot(x - group.x, y - group.y) < 37);
     if (nearby) {
       const count = nearby.items.push(pin);
       nearby.x += (x - nearby.x) / count;
@@ -97,81 +36,137 @@ function groupVisiblePins(pins: MapPin[], width: number, height: number, camera:
   return groups;
 }
 
-export function FleetMapCanvas({pins, selectedId, camera, onCamera, onGroup, onReset}: {
+function focusMap(map: BaseMap, focus: MapFocus) {
+  if ("lng" in focus) {
+    // 병원 선택 시 주변 도로가 보이는 높이로 이동하되 더 확대해 둔 화면은 유지한다.
+    map.jumpTo({center: focus, zoom: Math.max(map.getZoom(), 16.4)});
+    return;
+  }
+  const {west, south, east, north} = focus;
+  // 상단 조작 버튼과 하단 출처 표시가 영역 끝의 병원을 가리지 않게 한다.
+  const padding = east - west >= 360 ? 0 : {top: 64, right: 28, bottom: 50, left: 28};
+  map.fitBounds([west, south, east, north], {duration: 0, padding});
+}
+
+export function FleetMapCanvas({pins, selectedId, focus, onManualMove, onGroup, onReset}: {
   pins: MapPin[];
   selectedId?: string;
-  camera: Camera;
-  onCamera: (camera: Camera) => void;
+  focus: MapFocus | null;
+  onManualMove: () => void;
   onGroup: (items: MapPin[]) => void;
   onReset: () => void;
 }) {
-  const viewport = useRef<HTMLDivElement>(null);
-  const canvas = useRef<HTMLCanvasElement>(null);
-  const drag = useRef<{id: number; x: number; y: number; camera: Camera} | null>(null);
-  const [size, setSize] = useState({width: 0, height: 0});
-  const scale = Math.min(size.width / 362, size.height / 150) * camera.zoom;
+  const container = useRef<HTMLDivElement>(null);
+  const [map, setMap] = useState<BaseMap | null>(null);
+  const [initialView, setInitialView] = useState<{center?: Coordinate; zoom?: number}>({});
+  const [status, setStatus] = useState<"loading" | "ready" | "unavailable">("loading");
+  const [groups, setGroups] = useState<PinGroup[]>([]);
+  const [zoom, setZoom] = useState(0);
 
   useEffect(() => {
-    const target = viewport.current;
-    if (!target) return;
-    const observer = new ResizeObserver(([entry]) => {
-      const {width, height} = entry.contentRect;
-      setSize({width, height});
-    });
-    observer.observe(target);
-    return () => observer.disconnect();
-  }, []);
+    let disposed = false;
+    let instance: BaseMap | undefined;
+    const unavailable = () => {if (!disposed) setStatus("unavailable");};
+    const timer = window.setTimeout(unavailable, 15_000);
+    const ready = () => {
+      window.clearTimeout(timer);
+      if (!disposed) setStatus("ready");
+    };
+    // 지도 코드, WebGL 또는 외부 지도에 문제가 생겨도 병원 목록과 상세 조회는 독립적으로 동작한다.
+    void import("./fleet-map-base").then(({createBaseMap}) => {
+      if (disposed || !container.current) return;
+      instance = createBaseMap(container.current);
+      if (initialView.center) instance.jumpTo(initialView);
+      instance.on("error", unavailable);
+      instance.on("webglcontextlost", unavailable);
+      // load는 타일이 모두 실패해도 발생한다. 실제 배경 타일이 도착하면 지연과 장애 표시를 해제한다.
+      instance.on("sourcedata", ({sourceId, tile}) => {
+        if (sourceId === "openmaptiles" && tile?.state === "loaded") ready();
+      });
+      instance.on("webglcontextrestored", ready);
+      setMap(instance);
+    }).catch(unavailable);
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+      instance?.remove();
+    };
+  }, [initialView]);
 
   useEffect(() => {
-    if (canvas.current) drawMap(canvas.current, size.width, size.height, camera, scale);
-  }, [size, camera, scale]);
+    if (!map) return;
+    // 로컬 워커에서 핀과 선택된 이름표의 영역을 비운다. 병원명과 장비 정보는 전달하지 않는다.
+    const update = () => {
+      void map.getSource<GeoJSONSource>("hospital-pins")?.setData({
+        type: "FeatureCollection",
+        features: pins.map(({id, lng, lat}) => ({
+          type: "Feature", properties: {selected: id === selectedId}, geometry: {type: "Point", coordinates: [lng, lat]},
+        })),
+      });
+    };
+    const subscription = map.on("style.load", update);
+    update();
+    return () => subscription.unsubscribe();
+  }, [map, pins, selectedId]);
 
-  function dragStart(event: PointerEvent<HTMLCanvasElement>) {
-    if (event.button !== 0 || camera.zoom === 1 || scale === 0) return;
-    drag.current = {id: event.pointerId, x: event.clientX, y: event.clientY, camera};
-    event.currentTarget.setPointerCapture(event.pointerId);
-  }
+  useLayoutEffect(() => {
+    if (!map) return;
+    const updatePins = () => setGroups(groupVisiblePins(map, pins));
+    const move = map.on("move", updatePins);
+    updatePins();
+    return () => move.unsubscribe();
+  }, [map, pins]);
 
-  function dragMove(event: PointerEvent<HTMLCanvasElement>) {
-    const start = drag.current;
-    if (start?.id !== event.pointerId) return;
-    onCamera({...start.camera,
-      lng: clamp(start.camera.lng - (event.clientX - start.x) / scale, -177, 177),
-      lat: clamp(start.camera.lat + (event.clientY - start.y) / scale, -85, 85),
-    });
-  }
+  useLayoutEffect(() => {
+    if (!map) return;
+    // 화면 회전 때 선택한 지역을 다시 맞추되 직접 이동한 지도를 원점으로 되돌리지 않는다.
+    const start = map.on("movestart", (event) => {if (event.originalEvent) onManualMove();});
+    const resize = map.on("resize", () => {if (focus) focusMap(map, focus);});
+    const end = map.on("moveend", () => setZoom(map.getZoom()));
+    if (focus) focusMap(map, focus);
+    return () => {
+      start.unsubscribe();
+      resize.unsubscribe();
+      end.unsubscribe();
+    };
+  }, [map, focus, onManualMove]);
 
-  function changeZoom(factor: number) {
-    const zoom = clamp(camera.zoom * factor, 1, maximumZoom);
-    onCamera(zoom === 1 ? worldCamera : {...camera, zoom});
-  }
-
-  const groups = scale > 0 ? groupVisiblePins(pins, size.width, size.height, camera, scale) : [];
-  return <div className="fleet-map-viewport" ref={viewport} data-zoomed={camera.zoom > 1}>
-    <canvas ref={canvas} aria-hidden="true" onPointerDown={dragStart} onPointerMove={dragMove}
-      onLostPointerCapture={() => {drag.current = null;}}/>
-    {groups.map(({x, y, items}) => {
+  return <div className="fleet-map-viewport" role="group" aria-label="병원 지도">
+    <div className="fleet-map-base" ref={container}/>
+    {map && createPortal(groups.map(({x, y, items}) => {
       const first = items[0];
       const isGroup = items.length > 1;
-      const status = items.some(({status}) => status === "attention") ? "attention" :
-        items.some(({status}) => status === "unknown") ? "unknown" : "healthy";
+      const pinStatus = isGroup
+        ? statusOrder.find((status) => items.some((item) => item.status === status)) : first.status;
       const label = isGroup ? `병원 ${items.length}곳 지도 영역` : first.label;
-      return <button key={first.id} className={`fleet-map-marker ${status}${isGroup ? " cluster" : ""}`}
-        style={{left: x, top: y}} aria-label={label} title={label}
+      return <button key={first.id} className={`fleet-map-marker ${pinStatus}${isGroup ? " cluster" : ""}`}
+        style={{left: x, top: y}} aria-label={label} title={label} type="button"
         aria-pressed={items.some(({id}) => id === selectedId)} onClick={() => onGroup(items)}>
         {isGroup ? items.length : <Icon name="pin" size={15}/>}
+        {!isGroup && first.id === selectedId && <span className="fleet-map-pin-label">{label}</span>}
       </button>;
-    })}
-    <div className="fleet-map-zoom" role="group" aria-label="지도 보기 설정">
-      <button type="button" onClick={() => changeZoom(1.7)} aria-label="지도 확대" disabled={camera.zoom >= maximumZoom}>
+    }), map.getCanvasContainer())}
+    {map && <div className="fleet-map-zoom" role="group" aria-label="지도 보기 설정">
+      <button type="button" aria-label="지도 확대" disabled={zoom >= map.getMaxZoom() - 0.001}
+        onClick={(event) => map.zoomIn({}, {originalEvent: event.nativeEvent})}>
         <Icon name="plus" size={16}/>
       </button>
-      <button type="button" onClick={() => changeZoom(1 / 1.7)} aria-label="지도 축소" disabled={camera.zoom <= 1}>
+      <button type="button" aria-label="지도 축소" disabled={zoom <= map.getMinZoom(true) + 0.001}
+        onClick={(event) => map.zoomOut({}, {originalEvent: event.nativeEvent})}>
         <Icon name="minus" size={16}/>
       </button>
       <button type="button" onClick={onReset} aria-label="지도 초기 위치" title="지도 초기 위치">
         <Icon name="map" size={16}/>
       </button>
-    </div>
+    </div>}
+    {status !== "ready" && <div className="fleet-map-notice" role="status">
+      {status === "loading" ? "배경 지도 불러오는 중" : <>배경 지도 조회 불가
+        <button type="button" onClick={() => {
+          setMap(null);
+          setStatus("loading");
+          setInitialView(map ? {center: map.getCenter(), zoom: map.getZoom()} : {});
+        }}>다시 시도</button>
+      </>}
+    </div>}
   </div>;
 }
