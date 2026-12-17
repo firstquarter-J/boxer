@@ -6,7 +6,6 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from math import isclose
 from threading import Lock
 from typing import TypeVar
 from uuid import uuid4
@@ -19,6 +18,11 @@ from boxer_company.devices.health.event_log import device_health_event_log_path
 from boxer_company.devices.health.monitor_cycle import (
     _is_redis_state_stale,
     _parse_datetime,
+)
+from boxer_company.devices.hospital_locations import (
+    review_key,
+    valid_point,
+    verified_locations,
 )
 from boxer_company.devices.inventory import load_managed_device_rows
 from boxer_company.devices.notifications import (
@@ -36,9 +40,6 @@ _SNAPSHOT_TTL = timedelta(seconds=60)
 _INVENTORY_MAX_AGE = timedelta(minutes=5)
 _ALERT_WINDOW = timedelta(hours=24)
 _PAGE_SIZE = 30
-# 병원 좌표가 입력되지 않은 행에 MMB가 저장하는 기본값이다.
-_DEFAULT_HOSPITAL_POINT = (37.498070, 127.036360)
-_HOSPITAL_POINT_TOLERANCE = 0.00002
 _LOGGER = logging.getLogger(__name__)
 _Source = TypeVar("_Source", bound=dict)
 
@@ -58,6 +59,7 @@ class _Hospital:
     lat: float | None
     lng: float | None
     device_seqs: list[int]
+    verified_address: str | None
 
     def summary(self, devices: Mapping[int, dict]) -> dict:
         counts = Counter(devices[seq]["status"] for seq in self.device_seqs)
@@ -66,6 +68,7 @@ class _Hospital:
             "hospitalName": self.name,
             "lat": self.lat,
             "lng": self.lng,
+            "locationVerified": self.verified_address is not None,
             "deviceCount": len(self.device_seqs),
             "counts": {status: counts[status] for status in _STATUSES},
         }
@@ -96,24 +99,6 @@ class _Snapshot:
             "asOf": self.as_of.isoformat(),
             "sourceErrors": self.errors,
         }
-
-
-def _hospital_point(row: Mapping) -> tuple[float | None, float | None]:
-    try:
-        lat = float(row["hospitalLat"])
-        lng = float(row["hospitalLng"])
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return None, None
-    # 마라도, 백령도, 독도를 포함하는 범위 밖 값과 무한대, NaN은 지도에 표시하지 않는다.
-    if not (33 <= lat <= 38.7 and 124.5 <= lng <= 132):
-        return None, None
-    default_lat, default_lng = _DEFAULT_HOSPITAL_POINT
-    # DB FLOAT에서 다시 읽은 기본값에도 같은 판정을 적용한다.
-    if isclose(lat, default_lat, rel_tol=0, abs_tol=_HOSPITAL_POINT_TOLERANCE) and isclose(
-        lng, default_lng, rel_tol=0, abs_tol=_HOSPITAL_POINT_TOLERANCE,
-    ):
-        return None, None
-    return lat, lng
 
 
 def _load_recent_notifications(
@@ -283,6 +268,7 @@ class DeviceDashboard:
         recordings = collect("recordings", lambda: load_device_recording_summaries(seqs, now.date()))
         devices = {}
         hospitals: dict[int, _Hospital] = {}
+        locations = verified_locations()
         # 이름이 겹치는 장비는 대표 행만 남기고 개별 상태와 이벤트를 연결하지 않는다.
         for group in by_name.values():
             row = group[0]
@@ -318,8 +304,14 @@ class DeviceDashboard:
             if hospital_seq:
                 # 기존에 대시보드에 포함된 장비만 병원별로 집계한다. 같은 이름의 병원은 ID로 구분한다.
                 if hospital_seq not in hospitals:
-                    lat, lng = _hospital_point(row)
-                    hospitals[hospital_seq] = _Hospital(hospital_seq, hospital_name, lat, lng, [])
+                    # 병원 번호, 이름, 주소가 검증 때와 같으면 기존 좌표의 유무와 무관하게 박서 자료를 우선한다.
+                    location = locations.get(review_key(row))
+                    if location:
+                        (lat, lng), address = location
+                    else:
+                        lat, lng = valid_point(row.get("hospitalLat"), row.get("hospitalLng")) or (None, None)
+                        address = None
+                    hospitals[hospital_seq] = _Hospital(hospital_seq, hospital_name, lat, lng, [], address)
                 hospitals[hospital_seq].device_seqs.append(seq)
         return _Snapshot(uuid4().hex, now, source_as_of, tuple(errors), devices, hospitals)
 
@@ -401,6 +393,7 @@ class DeviceDashboard:
         return {
             **snapshot.map_metadata(),
             "hospital": hospital.summary(snapshot.devices),
+            "verifiedAddress": hospital.verified_address,
             "devices": [snapshot.devices[seq] for seq in hospital.device_seqs],
         }
 

@@ -5,11 +5,14 @@ from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from io import StringIO
 from unittest.mock import Mock
+from zipfile import ZipFile
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from boxer_company.devices import dashboard, inventory
+from boxer_company.devices import dashboard, hospital_locations, inventory
+from boxer_company.devices.import_hospital_locations import build_directory
 from boxer_company.recordings import device_summary
 from boxer_company_api.config.settings import CompanyApiCallerSettings
 from boxer_company_api.dashboard import create_dashboard_router
@@ -18,6 +21,7 @@ from boxer_company_api.transport.problems import install_problem_handlers
 
 
 def test_web_dashboard_query_detail_and_snapshot_scope(monkeypatch):
+    monkeypatch.setattr(dashboard, "verified_locations", dict)
     load_inventory = Mock(
         return_value=[
             {"deviceSeq": 1, "deviceName": "MB2-X00001", "hospitalName": "가상 병원",
@@ -102,9 +106,9 @@ def test_web_dashboard_query_detail_and_snapshot_scope(monkeypatch):
             "country": "kr", "snapshotId": result["snapshotId"], "asOf": result["asOf"],
             "sourceErrors": [], "hospitals": [
                 {"hospitalSeq": 3, "hospitalName": "가상 병원", "lat": 35.1796, "lng": 129.0756,
-                 "deviceCount": 1, "counts": {"attention": 1, "unknown": 0, "healthy": 0}},
+                 "locationVerified": False, "deviceCount": 1, "counts": {"attention": 1, "unknown": 0, "healthy": 0}},
                 {"hospitalSeq": 4, "hospitalName": "가상 병원", "lat": None, "lng": None,
-                 "deviceCount": 1, "counts": {"attention": 0, "unknown": 1, "healthy": 0}},
+                 "locationVerified": False, "deviceCount": 1, "counts": {"attention": 0, "unknown": 1, "healthy": 0}},
             ],
         }
         hospital_detail = client.post(hospitals_path + "/3", json=scope).json()
@@ -134,15 +138,69 @@ def test_inventory_reads_coordinates_only_for_opted_in_call(monkeypatch):
 
     inventory.load_managed_device_rows(device_names=["MB2-X00001"], include_contacts=True)
     monitoring_sql, params = cursor.execute.call_args.args
-    assert "h.lat" not in monitoring_sql and "h.lng" not in monitoring_sql
+    assert all(field not in monitoring_sql for field in ("h.lat", "h.lng", "h.address", "h.zipcode", "h.city"))
     assert "h.telephone" in monitoring_sql and params == ("MB2-X00001",)
     assert "h.deviceAlertPhone AS hospitalDeviceAlertPhone" in monitoring_sql
 
     inventory.load_managed_device_rows(include_coordinates=True)
     dashboard_sql, params = cursor.execute.call_args.args
-    assert "h.lat AS hospitalLat, h.lng AS hospitalLng" in dashboard_sql
+    assert "hospitalLat" in dashboard_sql and "hospitalLng" in dashboard_sql
+    assert "h.address AS hospitalAddress" in dashboard_sql and "h.zipcode AS hospitalZipcode" in dashboard_sql
     assert "h.telephone" not in dashboard_sql and "h.deviceAlertPhone" not in dashboard_sql
     assert not params
+
+
+def test_hospital_directory_prefers_verified_addresses_and_rejects_ambiguous_updates(tmp_path, monkeypatch):
+    archive = tmp_path / "hira.zip"
+    with ZipFile(archive, "w") as source:
+        source.writestr("1.병원정보서비스.csv", (
+            "요양기관명,우편번호,주소,좌표(X),좌표(Y)\n"
+            "가상병원,01234,서울 가상로87번길 5,126.98,37.55\n"
+            "다른병원,01234,서울 가상로87번길 5,126.99,37.56\n"
+            "가상의원,01234,서울 가상길 9,126.97,37.57\n"
+        ).encode("cp949"))
+    index = tmp_path / "locations.sqlite3"
+    monkeypatch.setattr(hospital_locations.settings, "HOSPITAL_LOCATIONS_PATH", str(index))
+    base = {
+        "hospitalName": "가상 병원", "hospitalZipcode": "01234", "hospitalAddress": "가상로 87번길 5-0",
+        "hospitalLat": 37.49810028076172, "hospitalLng": 127.03600311279297,
+    }
+    rows = [
+        # 원본의 유효한 좌표도 검증 대상이다. 같은 건물의 다른 병원과 구분한다.
+        {**base, "hospitalLat": 37.5501, "hospitalLng": 126.98},
+        {**base, "hospitalAddress": "", "hospitalCity": "가상구"},
+    ]
+    for seq, row in enumerate(rows, 1):
+        row.update(hospitalSeq=seq, deviceSeq=seq, deviceName=f"장비{seq}")
+    reviews = tmp_path / "reviews.jsonl"
+    reviews.write_text(json.dumps({
+        "fingerprint": hospital_locations.review_key(rows[1]), "address": "01234 가상길 9", "name": "가상의원",
+    }))
+    hospitals = {row["hospitalSeq"]: row for row in rows}
+    build_directory(archive, index, hospitals, reviews)
+    with pytest.raises(ValueError):
+        build_directory(archive, index, {1: {**rows[0], "hospitalName": "미확인"}}, reviews)
+    monkeypatch.setattr(dashboard, "load_managed_device_rows", lambda **_: rows)
+    redis = Mock()
+    redis.load_device_and_agent_states.return_value = {}
+    monkeypatch.setattr(dashboard.DeviceStateRedisClient, "from_settings", lambda: redis)
+    for name in ("_load_recent_notifications", "_load_recent_led_checks", "load_device_recording_summaries"):
+        monkeypatch.setattr(dashboard, name, lambda *_: {})
+
+    service = dashboard.DeviceDashboard("T1")
+    first, second = (service.hospital_detail("T1", seq) for seq in (1, 2))
+    assert first["verifiedAddress"] == "서울 가상로87번길 5"
+    assert first["hospital"]["locationVerified"] and first["hospital"]["lat"] == 37.55
+    assert second["verifiedAddress"] == "서울 가상길 9" and second["hospital"]["lng"] == 126.97
+
+    # 등록 정보가 바뀌면 예전 검증본은 무효다. 파일 장애 때는 기본값을 제외한 원본만 남긴다.
+    rows[1]["hospitalAddress"] = "이전로 3"
+    moved = dashboard.DeviceDashboard("T1").hospital_detail("T1", 2)
+    assert moved["verifiedAddress"] is None and moved["hospital"]["lat"] is None
+    index.unlink()
+    fallback = dashboard.DeviceDashboard("T1").hospital_detail("T1", 1)
+    assert fallback["verifiedAddress"] is None and fallback["hospital"]["lat"] == 37.5501
+    assert not index.exists()
 
 
 def test_device_recording_aggregate_uses_single_kst_day_in_utc(monkeypatch):
