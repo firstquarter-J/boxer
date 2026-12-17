@@ -9,8 +9,8 @@ import "./styles.css";
 
 const FleetMap = lazy(() => import("./fleet-map"));
 const views = [
-  {id: "fleet", label: "장비 현황"},
   {id: "map", label: "운영 지도"},
+  {id: "fleet", label: "장비 현황"},
   {id: "chat", label: "박서 대화"},
   {id: "flow", label: "질문 처리 구조"},
 ] as const;
@@ -26,8 +26,8 @@ function Console({session, onSessionError}: {
   session: Session;
   onSessionError: (error: unknown) => void;
 }) {
-  const [view, setView] = useState<View>("fleet");
-  const [lastView, setLastView] = useState<Exclude<View, "flow">>("fleet");
+  const [view, setView] = useState<View>("map");
+  const [lastView, setLastView] = useState<Exclude<View, "flow">>("map");
   const [focusFlow, setFocusFlow] = useState("web");
   const [selection, setSelection] = useState<DeviceSelection | null>(null);
   const [requestedDevice, requestDevice] = useState<number | null>(null);
