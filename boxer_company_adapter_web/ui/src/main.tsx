@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { ApiError, post, request, type DeviceSelection, type Session } from "./api";
 import { Chat, useConversation } from "./chat";
@@ -26,6 +26,7 @@ function Console({session, onSessionError}: {
   session: Session;
   onSessionError: (error: unknown) => void;
 }) {
+  const workspace = useRef<HTMLElement>(null);
   const [view, setView] = useState<View>("map");
   const [lastView, setLastView] = useState<Exclude<View, "flow">>("map");
   const [focusFlow, setFocusFlow] = useState("web");
@@ -45,6 +46,8 @@ function Console({session, onSessionError}: {
 
   function navigate(next: View) {
     if (next === "flow" && view !== "flow") setLastView(view);
+    // 공통 메뉴는 고정하고 새 화면은 이전 화면의 스크롤 위치와 무관하게 맨 위에서 연다.
+    if (next !== view) workspace.current?.scrollTo(0, 0);
     setView(next);
   }
 
@@ -72,61 +75,56 @@ function Console({session, onSessionError}: {
 
   const chatProps = {thread, selected: selection, demo: session.demo, onOpenDevice: openDevice, onOpenFlow: openFlow};
 
-  return <div className="shell">
+  return <div className={view === "map" ? "shell map-view" : "shell"}>
     <a className="skip-link" href="#workspace">본문 바로가기</a>
-    <aside className="rail">
-      <Brand/>
+    <header className="topbar">
       <nav aria-label="운영 메뉴">
-        {views.map(({id,label}) => <button key={id} className="nav-item"
+        <Brand/>
+        {views.map(({id,label}) => <button key={id} className="nav-item" title={label} aria-label={label}
           aria-current={view === id ? "page" : undefined}
           onClick={() => {
             if (id === "flow" && view !== "flow") setFocusFlow("web");
             navigate(id);
           }}><Icon name={id} size={19}/>{label}</button>)}
       </nav>
-      <div className="rail-footer"><span className="signal"/>한국 환경</div>
-    </aside>
-    <div className="frame">
-      <header className="topbar">
-        <div className="top-location">{views.find((entry) => entry.id === view)?.label}</div>
-        <div className="account">
-          {session.demo && <span className="demo-label">모의 데이터</span>}
-          <span className="account-name">{session.displayName ?? "운영자"}</span>
-          <button className="control icon-only" aria-label="로그아웃" title="로그아웃" onClick={() => void logout()}>
-            <Icon name="logout" size={17}/>
+      <div className="account">
+        {session.demo ? <span className="demo-label">모의 데이터</span>
+          : <span className="environment"><span className="signal"/>한국 환경</span>}
+        <span className="account-name">{session.displayName ?? "운영자"}</span>
+        <button className="control icon-only" aria-label="로그아웃" title="로그아웃" onClick={() => void logout()}>
+          <Icon name="logout" size={17}/>
+        </button>
+      </div>
+    </header>
+    <main id="workspace" className="workspace" ref={workspace}>
+      {logoutError && <p className="inline-error" role="alert">{logoutError}</p>}
+      <Fleet active={view === "fleet"} selected={selection} requestedDevice={requestedDevice}
+        onSelect={select} onChat={() => navigate("chat")} onSessionError={onSessionError}>
+        {view === "fleet" && selection && <Chat {...chatProps} compact/>}
+      </Fleet>
+      {view === "map" && <Suspense fallback={<p className="loading-caption" role="status">운영 지도 불러오는 중</p>}>
+        <FleetMap onOpenDevice={openDevice} onSessionError={onSessionError}/>
+      </Suspense>}
+      {view === "chat" && <div className="chat-page">
+        <header className="page-heading">
+          <div><h1>박서 대화</h1>
+            <div className="heading-meta">{selection ? (
+              <button className="text-button" onClick={() => openDevice(selection.device.deviceSeq)}>
+                {selection.device.hospitalName} {selection.device.roomName} / {selection.device.deviceName}
+                <Icon name="chevron" size={14}/>
+              </button>
+            ) : "일반 질문"}</div>
+          </div>
+          <button className="control" onClick={() => selection ? select(null) : reset()}>
+            <Icon name="plus" size={17}/>새 대화
           </button>
-        </div>
-      </header>
-      <main id="workspace" className="workspace">
-        {logoutError && <p className="inline-error" role="alert">{logoutError}</p>}
-        <Fleet active={view === "fleet"} selected={selection} requestedDevice={requestedDevice}
-          onSelect={select} onChat={() => navigate("chat")} onSessionError={onSessionError}>
-          {view === "fleet" && selection && <Chat {...chatProps} compact/>}
-        </Fleet>
-        {view === "map" && <Suspense fallback={<p className="loading-caption" role="status">운영 지도 불러오는 중</p>}>
-          <FleetMap onOpenDevice={openDevice} onSessionError={onSessionError}/>
-        </Suspense>}
-        {view === "chat" && <div className="chat-page">
-          <header className="page-heading">
-            <div><h1>박서 대화</h1>
-              <div className="heading-meta">{selection ? (
-                <button className="text-button" onClick={() => openDevice(selection.device.deviceSeq)}>
-                  {selection.device.hospitalName} {selection.device.roomName} / {selection.device.deviceName}
-                  <Icon name="chevron" size={14}/>
-                </button>
-              ) : "일반 질문"}</div>
-            </div>
-            <button className="control" onClick={() => selection ? select(null) : reset()}>
-              <Icon name="plus" size={17}/>새 대화
-            </button>
-          </header>
-          <section className="panel chat-panel" aria-label="박서 대화">
-            <Chat {...chatProps}/>
-          </section>
-        </div>}
-        {view === "flow" && <Flows focused={focusFlow} onBack={() => navigate(lastView)}/>}
-      </main>
-    </div>
+        </header>
+        <section className="panel chat-panel" aria-label="박서 대화">
+          <Chat {...chatProps}/>
+        </section>
+      </div>}
+      {view === "flow" && <Flows focused={focusFlow} onBack={() => navigate(lastView)}/>}
+    </main>
   </div>;
 }
 

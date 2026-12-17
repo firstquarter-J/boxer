@@ -6,7 +6,7 @@ import {Icon} from "./icons";
 
 export type Coordinate = {lng: number; lat: number};
 export type Extent = {west: number; east: number; south: number; north: number};
-export type MapPin = Coordinate & {id: string; label: string; status: DeviceStatus};
+export type MapPin = Coordinate & {id: string; label: string; status: DeviceStatus; estimated: boolean};
 type PinGroup = {x: number; y: number; items: MapPin[]};
 export type MapFocus = Extent | Coordinate;
 
@@ -36,16 +36,26 @@ function groupVisiblePins(map: BaseMap, pins: MapPin[]) {
   return groups;
 }
 
-function focusMap(map: BaseMap, focus: MapFocus) {
+function focusMap(map: BaseMap, focus: MapFocus, area: HTMLElement) {
+  // 도구와 병원 창을 제외한 영역의 중심에 핀을 맞춘다.
+  const {clientWidth: width, clientHeight: height} = map.getContainer();
+  const left = area.offsetLeft, top = area.offsetTop;
+  const right = width - left - area.clientWidth, bottom = height - top - area.clientHeight;
   if ("lng" in focus) {
     // 병원 선택 시 주변 도로가 보이는 높이로 이동하되 더 확대해 둔 화면은 유지한다.
-    map.jumpTo({center: focus, zoom: Math.max(map.getZoom(), 16.4)});
+    map.easeTo({center: focus, zoom: Math.max(map.getZoom(), 16.4), duration: 0,
+      offset: [(left - right) / 2, (top - bottom) / 2]});
     return;
   }
   const {west, south, east, north} = focus;
-  // 상단 조작 버튼과 하단 출처 표시가 영역 끝의 병원을 가리지 않게 한다.
-  const padding = east - west >= 360 ? 0 : {top: 64, right: 28, bottom: 50, left: 28};
-  map.fitBounds([west, south, east, north], {duration: 0, padding});
+  // 세로 화면에서는 세계 지도 최소 배율에서도 경도가 잘려 한국을 포함한 아시아 쪽부터 보여준다.
+  if (east - west >= 360 && width < height) {
+    map.jumpTo({center: [115, 20], zoom: map.getMinZoom(true)});
+    return;
+  }
+  map.fitBounds([west, south, east, north], {
+    duration: 0, padding: east - west >= 360 ? 0 : {top, right, bottom, left},
+  });
 }
 
 export function FleetMapCanvas({pins, selectedId, focus, onManualMove, onGroup, onReset}: {
@@ -56,6 +66,7 @@ export function FleetMapCanvas({pins, selectedId, focus, onManualMove, onGroup, 
   onGroup: (items: MapPin[]) => void;
   onReset: () => void;
 }) {
+  const visibleArea = useRef<HTMLDivElement>(null);
   const container = useRef<HTMLDivElement>(null);
   const [map, setMap] = useState<BaseMap | null>(null);
   const [initialView, setInitialView] = useState<{center?: Coordinate; zoom?: number}>({});
@@ -118,28 +129,31 @@ export function FleetMapCanvas({pins, selectedId, focus, onManualMove, onGroup, 
   }, [map, pins]);
 
   useLayoutEffect(() => {
-    if (!map) return;
+    const area = visibleArea.current;
+    if (!map || !area) return;
     // 화면 회전 때 선택한 지역을 다시 맞추되 직접 이동한 지도를 원점으로 되돌리지 않는다.
     const start = map.on("movestart", (event) => {if (event.originalEvent) onManualMove();});
-    const resize = map.on("resize", () => {if (focus) focusMap(map, focus);});
+    const resize = new ResizeObserver(() => {if (focus) focusMap(map, focus, area);});
+    if (focus) resize.observe(area);
     const end = map.on("moveend", () => setZoom(map.getZoom()));
-    if (focus) focusMap(map, focus);
     return () => {
       start.unsubscribe();
-      resize.unsubscribe();
+      resize.disconnect();
       end.unsubscribe();
     };
   }, [map, focus, onManualMove]);
 
   return <div className="fleet-map-viewport" role="group" aria-label="병원 지도">
     <div className="fleet-map-base" ref={container}/>
+    <div className="fleet-map-visible-area" ref={visibleArea} aria-hidden="true"/>
     {map && createPortal(groups.map(({x, y, items}) => {
       const first = items[0];
       const isGroup = items.length > 1;
       const pinStatus = isGroup
         ? statusOrder.find((status) => items.some((item) => item.status === status)) : first.status;
-      const label = isGroup ? `병원 ${items.length}곳 지도 영역` : first.label;
-      return <button key={first.id} className={`fleet-map-marker ${pinStatus}${isGroup ? " cluster" : ""}`}
+      const estimated = !isGroup && first.estimated;
+      const label = isGroup ? `병원 ${items.length}곳 지도 영역` : first.label + (estimated ? " (도로 구간 추정)" : "");
+      return <button key={first.id} className={`fleet-map-marker ${pinStatus}${isGroup ? " cluster" : estimated ? " estimated" : ""}`}
         style={{left: x, top: y}} aria-label={label} title={label} type="button"
         aria-pressed={items.some(({id}) => id === selectedId)} onClick={() => onGroup(items)}>
         {isGroup ? items.length : <Icon name="pin" size={15}/>}
