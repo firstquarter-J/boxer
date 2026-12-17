@@ -25,7 +25,13 @@ def load_managed_device_rows(
         ", h.telephone AS hospitalTelephone, h.deviceAlertPhone AS hospitalDeviceAlertPhone"
         if include_contacts else ""
     )
-    coordinates = ", h.lat AS hospitalLat, h.lng AS hospitalLng" if include_coordinates else ""
+    # FLOAT를 그대로 읽으면 반환 시 유효숫자 6자리로 잘려 인접 병원이 같은 점으로 보인다.
+    # 주소 대조에 쓰는 열은 웹 스냅샷을 만들 때만 읽고 알림 감시와 분리한다.
+    coordinates = (
+        ", h.lat + 0e0 AS hospitalLat, h.lng + 0e0 AS hospitalLng, "
+        "h.address AS hospitalAddress, h.zipcode AS hospitalZipcode, h.city AS hospitalCity"
+        if include_coordinates else ""
+    )
     query = (
         "SELECT d.seq AS deviceSeq, d.deviceName, d.hospitalSeq, "
         "d.hospitalRoomSeq, h.hospitalName, hr.roomName, d.version "

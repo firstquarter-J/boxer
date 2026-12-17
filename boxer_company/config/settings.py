@@ -5,9 +5,11 @@ from pathlib import Path
 from boxer.core import settings as core_settings
 from boxer_company.config.deployment import get_deployment_profile
 
-
 # 국가 주소 기본값은 회사 배포 계약 하나로 정하고 공개 core에는 전파하지 않는다.
 _DEPLOYMENT_PROFILE = get_deployment_profile()
+
+# 한국 운영 지도의 병원별 주소와 좌표 검증본이다.
+HOSPITAL_LOCATIONS_PATH = os.getenv("BOXER_COMPANY_HOSPITAL_LOCATIONS_PATH") or "data/kr_hospital_locations.sqlite3"
 
 
 _TRUE_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
