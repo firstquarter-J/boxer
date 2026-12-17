@@ -2,13 +2,10 @@ from __future__ import annotations
 
 import re
 
-from fastapi import Request
-
-from boxer_company_api.transport.auth import CallerPrincipal, CallerRegistry
-from boxer_company_api.config.settings import CompanyApiCallerSettings
-from boxer_company_api.transport.problems import CompanyApiProblem
 from boxer_company_api.assistant.schemas import AssistantTurnInput
-
+from boxer_company_api.config.settings import CompanyApiCallerSettings
+from boxer_company_api.transport.auth import CallerPrincipal
+from boxer_company_api.transport.problems import CompanyApiProblem
 
 _REQUEST_ID_PATTERN = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"
@@ -156,16 +153,17 @@ def is_company_web_read_caller(caller: CompanyApiCallerSettings | CallerPrincipa
 
 
 def authorize_web_read(
-    request: Request,
-    caller_registry: CallerRegistry,
+    principal: CallerPrincipal,
     tenant_id: str,
     actor_id: str | None,
     capability: str,
-) -> CallerPrincipal:
-    request_id = validate_request_id(request.headers.get("X-Request-ID"))
-    principal = caller_registry.authenticate(request.headers.get("Authorization"), request_id)
+    *,
+    country: str | None,
+    request_id: str,
+) -> None:
+    # 장비 조회와 대화 모두 요청 진입 시 인증한 호출자를 같은 범위로 검증한다.
     if (
-        request.headers.get("X-Boxer-Country") != "kr"
+        country != "kr"
         or not is_company_web_read_caller(principal)
         or capability not in principal.capabilities
         or tenant_id not in principal.tenant_ids
@@ -174,8 +172,6 @@ def authorize_web_read(
         or not _matches_scope(actor_id, principal.actor_ids)
     ):
         _raise_not_allowed(request_id)
-    request.state.request_id = request_id
-    return principal
 
 
 def authorize_automation_transport(

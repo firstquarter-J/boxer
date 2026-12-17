@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 from dataclasses import replace
-from typing import Any, Callable, Protocol, cast
+from typing import Any, Protocol, cast
 
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -18,8 +19,12 @@ from boxer_company.assistant.operations import (
     match_mutation_capable_company_operation_route,
 )
 from boxer_company.assistant.routing.read import match_structured_read_route
-from boxer_company.assistant.routing.request_failure import REQUEST_FAILURE_DIAGNOSIS_ROUTE
-from boxer_company.assistant.transport_contracts import BARCODE_RECORDING_INVESTIGATION_ROUTE
+from boxer_company.assistant.routing.request_failure import (
+    REQUEST_FAILURE_DIAGNOSIS_ROUTE,
+)
+from boxer_company.assistant.transport_contracts import (
+    BARCODE_RECORDING_INVESTIGATION_ROUTE,
+)
 from boxer_company.config import settings as company_settings
 from boxer_company.devices.ssh_security import company_api_device_ssh_context
 from boxer_company_api.assistant.request_log import (
@@ -36,6 +41,7 @@ from boxer_company_api.assistant.schemas import (
 )
 from boxer_company_api.assistant.streaming import accepts_ndjson, start_turn_stream
 from boxer_company_api.config.settings import CompanyApiSettings
+from boxer_company_api.memory.service import MemoryService
 from boxer_company_api.transport.auth import CallerRegistry
 from boxer_company_api.transport.policies import (
     authorize_turn,
@@ -45,7 +51,6 @@ from boxer_company_api.transport.policies import (
 )
 from boxer_company_api.transport.problems import CompanyApiProblem
 from boxer_company_api.transport.request_guard import MutationRequestGuard
-from boxer_company_api.memory.service import MemoryService
 
 
 class AssistantRuntime(Protocol):
@@ -111,7 +116,10 @@ def execute_assistant_turn(
     )
     if turn.webContext is not None or "assistant.dashboard.read" in principal.capabilities:
         # 사내 웹 호출자는 같은 내부 경로에서도 검증된 전용 조회 경로만 쓴다.
-        authorize_web_read(request, caller_registry, turn.tenantId, turn.actorId, "assistant.turn.read")
+        authorize_web_read(
+            principal, turn.tenantId, turn.actorId, "assistant.turn.read",
+            country=request.headers.get("X-Boxer-Country"), request_id=request_id,
+        )
         if (
             turn.webContext is None
             or route_decision.route_group != "natural_language_read"

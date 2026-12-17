@@ -1,21 +1,20 @@
 """장비 현황과 장비 질문에서 쓰는 녹화 일간 요약."""
 
 from collections.abc import Sequence
-from datetime import date, datetime
+from datetime import date
 from typing import TypedDict
 
 from boxer.core import settings
 from boxer.retrieval.connectors.db import _create_db_connection
-from boxer_company.integrations.box_db import _local_date_to_utc_range, _to_local_datetime
+from boxer_company.integrations.box_db import (
+    _local_date_to_utc_range,
+    _to_local_datetime,
+)
 
 
 class DeviceRecordingSummary(TypedDict):
     recordingCount: int
     lastRecordedAt: str | None
-
-
-def device_recording_utc_range(day: date) -> tuple[datetime, datetime]:
-    return _local_date_to_utc_range(day.isoformat())
 
 
 def load_device_recording_summaries(
@@ -30,7 +29,8 @@ def load_device_recording_summaries(
     if not settings.DB_QUERY_ENABLED:
         raise RuntimeError("DB query is disabled")
 
-    start, end = device_recording_utc_range(day)
+    # 바코드 조회와 같은 현지 자정 기준을 사용한다.
+    start, end = _local_date_to_utc_range(day.isoformat())
     placeholders = ", ".join("%s" for _ in ids)
     # 장비 ID가 없는 녹화는 배정하지 않고, 조회에 성공한 경우에만 0건을 채운다.
     connection = _create_db_connection(settings.DB_QUERY_TIMEOUT_SEC)
