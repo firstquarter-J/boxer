@@ -1,9 +1,9 @@
 """기존 장비 조회를 공유하는 웹 스냅샷의 권한과 원천 경계를 확인한다."""
 
-from dataclasses import replace
-from datetime import date, datetime, timedelta, timezone
-from io import StringIO
 import json
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+from io import StringIO
 from unittest.mock import Mock
 
 from fastapi import FastAPI
@@ -29,7 +29,7 @@ def test_web_dashboard_query_detail_and_snapshot_scope(monkeypatch):
     )
     monkeypatch.setattr(dashboard, "load_managed_device_rows", load_inventory)
     redis = Mock()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     redis.load_device_and_agent_states.return_value = {
         "MB2-X00001": {
             "deviceState": {"isConnected": True, "updatedAt": now.isoformat()},
@@ -136,6 +136,7 @@ def test_inventory_reads_coordinates_only_for_opted_in_call(monkeypatch):
     monitoring_sql, params = cursor.execute.call_args.args
     assert "h.lat" not in monitoring_sql and "h.lng" not in monitoring_sql
     assert "h.telephone" in monitoring_sql and params == ("MB2-X00001",)
+    assert "h.deviceAlertPhone AS hospitalDeviceAlertPhone" in monitoring_sql
 
     inventory.load_managed_device_rows(include_coordinates=True)
     dashboard_sql, params = cursor.execute.call_args.args
