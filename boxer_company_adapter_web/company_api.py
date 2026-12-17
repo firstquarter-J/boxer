@@ -80,6 +80,7 @@ class Hospital(BaseModel):
     hospitalName: str
     lat: float | None = Field(ge=-90, le=90)
     lng: float | None = Field(ge=-180, le=180)
+    locationVerified: bool = False
     deviceCount: int
     counts: HospitalCounts
 
@@ -96,6 +97,7 @@ class Hospitals(HospitalSnapshot):
 
 
 class HospitalDetail(HospitalSnapshot):
+    verifiedAddress: str | None = None
     hospital: Hospital
     devices: list[Device]
 

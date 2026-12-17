@@ -11,6 +11,7 @@ type Hospital = {
   hospitalName: string;
   lat: number | null;
   lng: number | null;
+  locationVerified: boolean;
   deviceCount: number;
   counts: Record<DeviceStatus, number>;
 };
@@ -21,7 +22,7 @@ type CountrySnapshot = {
   sourceErrors: string[];
   hospitals: Hospital[];
 };
-type HospitalDetails = {asOf: string; sourceErrors: string[]; hospital: Hospital; devices: Device[]};
+type HospitalDetails = {verifiedAddress: string | null; asOf: string; sourceErrors: string[]; hospital: Hospital; devices: Device[]};
 type HospitalEntry = Hospital & {
   country: Country;
   key: string;
@@ -70,8 +71,10 @@ function HospitalPanel({hospital, details, error, onClose, onRetry, onOpenDevice
   return <section className="fleet-map-hospital" aria-labelledby="map-hospital-title">
     <header className="fleet-map-hospital-heading">
       <span className="fleet-map-hospital-icon"><Icon name="hospital" size={21}/></span>
-      <div><p className="fleet-map-context">{countryName(hospital.country)} 병원</p>
-        <h2 id="map-hospital-title">{summary.hospitalName}</h2></div>
+      <div><p className="fleet-map-context">{countryName(hospital.country)} 병원{summary.locationVerified && " / 박서 위치 확인"}</p>
+        <h2 id="map-hospital-title">{summary.hospitalName}</h2>
+        {details?.verifiedAddress && <p className="fleet-map-address">{details.verifiedAddress}</p>}
+      </div>
       <button className="control icon-only" type="button" aria-label="병원 상세 닫기" onClick={onClose}><Icon name="close" size={17}/></button>
     </header>
     <div className="fleet-map-hospital-metrics">
@@ -324,6 +327,9 @@ export default function FleetMap({onOpenDevice, onSessionError}: {
             onClick={() => {setFilter(unlocatedOnly ? null : "unlocated"); setLimit(pageSize);}}>
             위치 미등록 {localeNumber.format(unlocated)}곳
           </button>}
+          {countryEntries.some((item) => item.locationVerified) &&
+            <a href="https://www.data.go.kr/data/15051059/fileData.do" target="_blank" rel="noopener noreferrer"
+              title="전국 병의원 및 약국 현황 (공공누리 제1유형)">병원 위치 자료 건강보험심사평가원(2026)</a>}
         </div>
       </section>
       <aside className={`fleet-map-sidebar${selected && !compact ? " has-hospital" : ""}`} aria-label="운영 병원 탐색">

@@ -42,6 +42,7 @@
 .fleet-map-legend span,.fleet-map-count { display: inline-flex; align-items: center; gap: 5px; }
 .fleet-map-legend .attention i { background: #ffc76d; }
 .fleet-map-legend .healthy i { background: #83dbc1; }
+.fleet-map-legend a { color: #b6d8de; text-underline-offset: 3px; }
 .fleet-map-coordinate-meta { margin-left: auto; padding: 3px 6px; font-size: 11px; }
 .fleet-map-coordinate-meta[aria-pressed="true"] { color: #132f3b; background: #d1eee7; border-color: #d1eee7; }
 .fleet-map-unavailable { position: absolute; inset: 50% 12px auto; margin: auto; width: fit-content; max-width: calc(100% - 24px); transform: translateY(-50%); z-index: 3; display: flex; align-items: center; justify-content: center; gap: 8px; padding: 12px 14px; border: 1px solid #5a8188; border-radius: 9px; background: #14343ff2; color: #e1eded; text-align: center; font-size: 13px; pointer-events: none; }
@@ -74,6 +75,7 @@
 .fleet-map-inline-message { display: grid; justify-items: center; gap: 12px; padding: 20px 12px; color: var(--subtle); text-align: center; font-size: 13px; }
 .fleet-map-hospital-heading { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: 9px; padding: 13px 12px 9px; }
 .fleet-map-hospital-heading h2 { margin-top: 2px; font-size: 17px; overflow-wrap: anywhere; }
+.fleet-map-address { margin: 4px 0 0; color: var(--subtle); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
 .fleet-map-hospital-icon { width: 35px; height: 36px; border-radius: 8px; }
 .fleet-map-hospital-metrics { display: flex; flex-wrap: wrap; gap: 4px 9px; align-items: center; padding: 0 12px 8px; border-bottom: 1px solid var(--line); color: var(--subtle); font-size: 11px; }
 .fleet-map-hospital-metrics strong { flex: 0 0 100%; color: var(--ink); font-size: 12px; }
