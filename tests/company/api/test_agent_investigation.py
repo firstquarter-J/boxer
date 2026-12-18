@@ -7,7 +7,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from boxer.answering import AnswerResult
-from boxer_company.assistant import factory
 from boxer_company.config import settings
 from boxer_company_adapter_slack.api.client import (
     CompanyAssistantApiClient,
@@ -19,7 +18,6 @@ from boxer_company_api.config.settings import (
     CompanyApiCallerSettings,
     CompanyApiSettings,
 )
-from tests.company.recordings import validation_fixtures
 from tests.company.slack import agent_fixtures
 from tests.company.slack.agent_fixtures import (
     AGENT_ANSWER,
@@ -29,7 +27,6 @@ from tests.company.slack.agent_fixtures import (
     incident_history,
 )
 
-records = validation_fixtures.records
 send = agent_fixtures.send
 _TOKEN = "q" * 48
 
@@ -60,14 +57,6 @@ def client_for(runtime, *, privileged=True):
         readiness_probe=lambda: True,
     )
     return TestClient(app, headers={"Authorization": f"Bearer {_TOKEN}"})
-
-
-@pytest.fixture
-def runtime(monkeypatch):
-    monkeypatch.setattr(settings, "AGENT_ENABLED", True)
-    monkeypatch.setattr(factory.core_settings, "LLM_PROVIDER", "ollama")
-    monkeypatch.setattr(factory, "_build_s3_client", Mock(return_value=object()))
-    return factory.create_company_assistant_runtime(natural_language_read_enabled=True)
 
 
 def turn(client, request, group):
