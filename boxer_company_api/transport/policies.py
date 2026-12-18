@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import re
 
+from boxer_company_api.assistant.schemas import AssistantTurnInput
+from boxer_company_api.config.settings import is_company_web_read_caller
 from boxer_company_api.transport.auth import CallerPrincipal
 from boxer_company_api.transport.problems import CompanyApiProblem
-from boxer_company_api.assistant.schemas import AssistantTurnInput
-
 
 _REQUEST_ID_PATTERN = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"
@@ -138,6 +138,29 @@ def authorize_turn(
     ):
         _raise_not_allowed(request_id)
     return principal
+
+
+def authorize_web_read(
+    principal: CallerPrincipal,
+    tenant_id: str,
+    actor_id: str | None,
+    capability: str,
+    *,
+    country: str | None,
+    request_id: str,
+    deployment_country: str = "kr",
+) -> None:
+    # 장비 조회와 대화 모두 요청 진입 시 인증한 호출자를 같은 범위로 검증한다.
+    if (
+        country != deployment_country
+        or not is_company_web_read_caller(principal, country=deployment_country)
+        or capability not in principal.capabilities
+        or tenant_id not in principal.tenant_ids
+        or not actor_id
+        or actor_id == "*"
+        or not _matches_scope(actor_id, principal.actor_ids)
+    ):
+        _raise_not_allowed(request_id)
 
 
 def authorize_automation_transport(

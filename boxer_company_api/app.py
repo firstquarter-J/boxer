@@ -36,6 +36,7 @@ from boxer_company_api.config.runtime_security import validate_company_api_runti
 from boxer_company_api.config.settings import (
     CompanyApiSettings,
     company_api_local_readiness,
+    is_company_web_read_caller,
     load_company_api_settings,
 )
 from boxer_company_api.hpa.router import create_hpa_change_router
@@ -219,6 +220,31 @@ def create_company_api_app(
             )
         except Exception:
             return False
+
+    if (
+        api_settings.dashboard_enabled and default_providers_allowed and deployment_profile is not None
+        and (
+            deployment_profile.country == "us"
+            or (deployment_profile.country == "kr" and deployment_profile.timezone_name == "Asia/Seoul")
+        )
+    ):
+        from boxer_company.devices.dashboard import DeviceDashboard
+        from boxer_company_api.dashboard import create_dashboard_router
+
+        country = deployment_profile.country
+        tenants = {
+            tenant for caller in api_settings.callers if is_company_web_read_caller(caller, country=country)
+            for tenant in caller.tenant_ids
+        }
+        # 각 배포의 단일 조직에만 연결한다. 미국 웹 호출자는 지도 조회만 허용한다.
+        if len(tenants) == 1:
+            dashboard = DeviceDashboard(tenants.pop(), profile=deployment_profile)
+            if country == "kr":
+                from boxer_company_api.assistant.web_turns import WebRecordingTurns
+
+                app.state.device_dashboard = dashboard
+                app.state.web_recording_turns = WebRecordingTurns()
+            app.include_router(create_dashboard_router(dashboard, caller_registry, is_ready))
 
     if hpa_change_runtime is not None:
         # HPA HTTP route는 Slack payload 수집과 delivery transport만 받고,
