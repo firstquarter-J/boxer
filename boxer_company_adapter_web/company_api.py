@@ -13,6 +13,7 @@ from .state import Conversation
 
 TURN_SECONDS = 45
 READ_SECONDS = 30
+US_MAP_SECONDS = 8
 _Payload = TypeVar("_Payload", bound=BaseModel)
 Outcome = Literal["answered", "no_evidence", "needs_input", "denied", "failed"]
 Status = Literal["unknown", "attention", "healthy"]
@@ -99,6 +100,7 @@ class Hospitals(HospitalSnapshot):
 
 
 class HospitalDetail(HospitalSnapshot):
+    source: Literal["live", "directory"] = "live"
     directoryAddress: str | None = None
     locationSource: str | None = None
     locationUrl: str | None = Field(default=None, pattern=r"^https://")
@@ -111,6 +113,7 @@ class CountryHospitals(BaseModel):
     country: FleetCountry
     asOf: str | None = None
     status: Literal["ready", "unavailable"]
+    source: Literal["live", "directory"] | None = None
     sourceErrors: list[str] = Field(default_factory=list)
     hospitals: list[Hospital] = Field(default_factory=list)
 
@@ -140,27 +143,39 @@ class Turn(BaseModel):
 
 
 class CompanyApi:
-    def __init__(self, settings: WebSettings, client: httpx.AsyncClient):
+    def __init__(
+        self, settings: WebSettings, client: httpx.AsyncClient, us_client: httpx.AsyncClient | None = None,
+    ):
         self.settings = settings
-        self.client = client
+        # 세션 시작 시 서버 설정으로만 대상과 토큰을 묶는다. 데모는 모든 국가가 모의 전송을 쓴다.
+        primary = (client, settings.api_url, settings.api_token)
+        self._clients = dict.fromkeys(FLEET_COUNTRIES if settings.demo else ("kr",), primary)
+        if not settings.demo and settings.us_map_api and us_client is not None:
+            self._clients["us"] = (us_client, settings.us_map_api.url, settings.us_map_api.token)
+
+    @property
+    def map_countries(self) -> tuple[FleetCountry, ...]:
+        return tuple(self._clients)
 
     async def _post(
         self, path: str, actor: str, payload: dict, model: type[_Payload], *,
         country: FleetCountry = "kr",
     ) -> _Payload:
-        # 운영 BFF의 권한과 원천은 한국에 고정한다. 다른 나라는 메모리 데모로만 조회한다.
-        if country != "kr" and not self.settings.demo:
+        # 한국 외에는 지도 목록과 병원별 장비 조회만 허용한다.
+        if country not in self._clients or (country != "kr" and model not in (Hospitals, HospitalDetail)):
             raise WebProblem(404, "country_unavailable", "이 국가의 운영 장비 정보를 조회할 수 없습니다.")
-        request_id = uuid4().hex
-        # 응답 모델에 맞춰 대화 요청의 시간 제한과 오류 처리를 함께 선택한다.
+        client, url, token = self._clients[country]
         turns = model is Turn
         timeout = TURN_SECONDS if turns else READ_SECONDS
+        if country == "us":
+            timeout = US_MAP_SECONDS
+        request_id = uuid4().hex
         try:
             async with asyncio.timeout(timeout):
-                result = await self.client.post(
-                    self.settings.api_url + path,
+                result = await client.post(
+                    url + path,
                     headers={
-                        "Authorization": f"Bearer {self.settings.api_token}",
+                        "Authorization": f"Bearer {token}",
                         "X-Boxer-Country": country,
                         "X-Request-ID": request_id,
                     },
@@ -175,7 +190,9 @@ class CompanyApi:
             value = model.model_validate_json(result.content)
             if isinstance(value, Turn) and value.requestId != request_id:
                 raise ValueError
-            if isinstance(value, HospitalSnapshot) and value.country != country:
+            if isinstance(value, HospitalSnapshot) and (
+                value.country != country or result.headers.get("X-Boxer-Country", country) != country
+            ):
                 raise ValueError
             return value
         except (TimeoutError, httpx.TimeoutException):
@@ -219,9 +236,12 @@ class CompanyApi:
         )
 
     async def hospital(self, actor: str, country: FleetCountry, hospital_seq: int) -> HospitalDetail:
-        return await self._post(
+        value = await self._post(
             f"/internal/v1/dashboard/hospitals/{hospital_seq}", actor, {}, HospitalDetail, country=country,
         )
+        if value.hospital.hospitalSeq != hospital_seq:
+            raise WebProblem(502, "upstream_unavailable", "병원 정보를 확인할 수 없습니다.")
+        return value
 
     async def turn(
         self, actor: str, conversation_id: str, conversation: Conversation, question: str,

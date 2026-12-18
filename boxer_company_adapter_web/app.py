@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-import logging
 import secrets
-import sqlite3
 import ssl
 import time
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
 from typing import Annotated, TypeVar
 from urllib.parse import urlsplit
 
@@ -33,22 +32,19 @@ from boxer_company.access.membership import (
     LocalFileBaseAccessStore,
     StoreUnavailable,
 )
-from boxer_company.devices.overseas_locations import load_directory
 
 from .auth import IdentityRejected, exchange_identity, login_url
 from .company_api import (
-    FLEET_COUNTRIES,
     CompanyApi,
     CountryHospitals,
     FleetCountry,
-    Hospital,
-    HospitalCounts,
     HospitalDetail,
     Status,
     Turn,
     WebProblem,
 )
 from .config import WebSettings
+from .fleet_map import fleet_countries, fleet_hospital
 from .state import (
     CONVERSATION_TTL_SECONDS,
     LOGIN_TTL_SECONDS,
@@ -110,17 +106,6 @@ async def read_input(request: Request, model: type[_Input]) -> _Input:
         raise WebProblem(422, "invalid_input", "요청 내용을 확인해 주세요.") from None
 
 
-def _directory_hospital(row: sqlite3.Row) -> Hospital:
-    # 해외 명부에는 기준일의 장비 수만 있다. 한국의 실시간 상태를 붙이지 않는다.
-    count = row["device_count"]
-    return Hospital(
-        hospitalSeq=row["hospital_seq"], hospitalName=row["hospital_name"], deviceCount=count,
-        lat=row["lat"], lng=row["lng"], locationVerified=row["kind"] == "facility",
-        locationKind=row["kind"], siteCountry=row["site_country"],
-        counts=HospitalCounts(attention=0, unknown=count, healthy=0),
-    )
-
-
 def create_app(
     settings: WebSettings | None = None,
     *,
@@ -139,17 +124,27 @@ def create_app(
             raise ValueError("한국 박서 권한 경로가 필요합니다.")
         membership = LocalFileBaseAccessStore(state_path=settings.state_path)
 
-    # 사설 인증서의 신뢰 범위는 회사 API 연결에 한정한다.
-    api_verify = ssl.create_default_context(cafile=str(settings.api_ca_file)) if settings.api_ca_file else True
+    # 각 국가의 사설 인증서와 연결 풀을 분리하고 슬랙에는 기본 인증서만 사용한다.
+    def api_client(ca_file: Path | None, client_pem: Path | None = None) -> httpx.AsyncClient:
+        verify = ssl.create_default_context(cafile=ca_file) if ca_file or client_pem else True
+        if client_pem:
+            # 미국 지도 전용 클라이언트 인증서와 키는 해당 연결 풀에서만 사용한다.
+            verify.load_cert_chain(client_pem)
+        return httpx.AsyncClient(transport=company_transport, trust_env=False, verify=verify)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        async with (
-            httpx.AsyncClient(transport=slack_transport, trust_env=False, timeout=8) as slack,
-            httpx.AsyncClient(transport=company_transport, trust_env=False, verify=api_verify) as company,
-        ):
-            app.state.slack = slack
-            app.state.company = CompanyApi(settings, company)
+        async with AsyncExitStack() as stack:
+            app.state.slack = await stack.enter_async_context(
+                httpx.AsyncClient(transport=slack_transport, trust_env=False, timeout=8)
+            )
+            company = await stack.enter_async_context(api_client(settings.api_ca_file))
+            us = None
+            if settings.us_map_api and not settings.demo:
+                us = await stack.enter_async_context(
+                    api_client(settings.us_map_api.ca_file, settings.us_map_api.client_pem_file)
+                )
+            app.state.company = CompanyApi(settings, company, us)
             yield
 
     app = FastAPI(
@@ -323,55 +318,17 @@ def create_app(
         await authorize(request)
         return value
 
-    async def directory(country: FleetCountry | None = None, seq: int | None = None) -> list[sqlite3.Row]:
-        # 운영자가 지정한 지도 전용 검토본만 조회한다. 데모와 외국 회사 API는 연결하지 않는다.
-        if settings.demo or settings.overseas_locations_path is None:
-            return []
-        try:
-            return await run_in_threadpool(load_directory, settings.overseas_locations_path, country, seq)
-        except (OSError, sqlite3.Error) as exc:
-            logging.getLogger(__name__).warning("Overseas directory unavailable error_type=%s", type(exc).__name__)
-            return []
-
     @app.get("/api/fleet-map")
     async def fleet_map(request: Request) -> dict[str, list[CountryHospitals]]:
         session = await authorize(request)
-        # 운영 장비 API는 한국에 고정하고 해외 명부는 별도로 합친다.
-        query_countries: tuple[FleetCountry, ...] = FLEET_COUNTRIES if settings.demo else ("kr",)
-        snapshots = await asyncio.gather(*(
-            app.state.company.hospitals(session.user_id, country) for country in query_countries
-        ))
-        countries = {key: CountryHospitals(country=key, status="unavailable") for key in FLEET_COUNTRIES}
-        for value in snapshots:
-            countries[value.country] = CountryHospitals(
-                country=value.country, status="ready", asOf=value.asOf,
-                sourceErrors=value.sourceErrors, hospitals=value.hospitals,
-            )
-        for row in await directory():
-            snapshot = countries[row["country"]]
-            snapshot.status = "ready"
-            snapshot.asOf = row["as_of"]
-            snapshot.hospitals.append(_directory_hospital(row))
+        countries = await fleet_countries(app.state.company, session.user_id)
         await authorize(request)
-        return {"countries": list(countries.values())}
+        return {"countries": countries}
 
     @app.get("/api/fleet-map/{country}/hospitals/{hospital_seq}")
     async def map_hospital(request: Request, country: FleetCountry, hospital_seq: int) -> HospitalDetail:
         session = await authorize(request)
-        if not 0 < hospital_seq < 2**63:
-            raise WebProblem(404, "hospital_not_found", "병원 정보를 확인할 수 없습니다.")
-        if country != "kr" and not settings.demo:
-            rows = await directory(country, hospital_seq)
-            if not rows:
-                raise WebProblem(404, "hospital_not_found", "병원 정보를 확인할 수 없습니다.")
-            row = rows[0]
-            value = HospitalDetail(
-                country=country, snapshotId=f"directory-{country}-{row['as_of']}", asOf=row["as_of"],
-                sourceErrors=[], hospital=_directory_hospital(row), devices=[],
-                directoryAddress=row["address"], locationSource=row["dataset"], locationUrl=row["point_url"],
-            )
-        else:
-            value = await app.state.company.hospital(session.user_id, country, hospital_seq)
+        value = await fleet_hospital(app.state.company, session.user_id, country, hospital_seq)
         await authorize(request)
         return value
 
