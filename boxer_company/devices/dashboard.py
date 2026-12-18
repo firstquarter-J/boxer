@@ -1,4 +1,4 @@
-"""한국 사내 웹의 읽기 전용 장비 현황."""
+"""배포 국가에 고정된 사내 웹의 읽기 전용 장비 현황."""
 
 import json
 import logging
@@ -9,20 +9,15 @@ from datetime import UTC, datetime, timedelta
 from threading import Lock
 from typing import TypeVar
 from uuid import uuid4
-from zoneinfo import ZoneInfo
 
 from boxer.core import settings
 from boxer.retrieval.connectors.db import _create_db_connection
 from boxer_company.common.formatting import _positive_int
+from boxer_company.config.deployment import DeploymentProfile, get_deployment_profile
 from boxer_company.devices.health.event_log import device_health_event_log_path
 from boxer_company.devices.health.monitor_cycle import (
     _is_redis_state_stale,
     _parse_datetime,
-)
-from boxer_company.devices.hospital_locations import (
-    review_key,
-    valid_point,
-    verified_locations,
 )
 from boxer_company.devices.inventory import load_managed_device_rows
 from boxer_company.devices.notifications import (
@@ -31,9 +26,7 @@ from boxer_company.devices.notifications import (
     _parse_event_datetime,
 )
 from boxer_company.integrations.device_redis import DeviceStateRedisClient
-from boxer_company.recordings.device_summary import load_device_recording_summaries
 
-_KST = ZoneInfo("Asia/Seoul")
 _STATUSES = ("attention", "unknown", "healthy")
 _STATUS_ORDER = {status: i for i, status in enumerate(_STATUSES)}
 _SNAPSHOT_TTL = timedelta(seconds=60)
@@ -78,23 +71,27 @@ class _Hospital:
 class _Snapshot:
     snapshot_id: str
     as_of: datetime
-    source_as_of: dict[str, str]
+    source_as_of: dict[str, datetime]
     errors: tuple[str, ...]
     devices: dict[int, dict]
     hospitals: dict[int, _Hospital]
+
+    def inventory_expired(self, now: datetime) -> bool:
+        # 실패 후 만든 스냅샷에도 목록을 마지막으로 읽은 시각을 유지한다.
+        return now.astimezone(UTC) - self.source_as_of["inventory"] >= _INVENTORY_MAX_AGE
 
     def metadata(self) -> dict:
         return {
             "snapshotId": self.snapshot_id,
             "asOf": self.as_of.isoformat(),
-            "sourceAsOf": self.source_as_of,
+            "sourceAsOf": {key: value.isoformat() for key, value in self.source_as_of.items()},
             "sourceErrors": self.errors,
             "recordingDate": self.as_of.date().isoformat(),
         }
 
-    def map_metadata(self) -> dict:
+    def map_metadata(self, country: str) -> dict:
         return {
-            "country": "kr",
+            "country": country,
             "snapshotId": self.snapshot_id,
             "asOf": self.as_of.isoformat(),
             "sourceErrors": self.errors,
@@ -106,8 +103,9 @@ def _load_recent_notifications(
 ) -> dict[int, list[dict[str, str]]]:
     if not device_seqs:
         return {}
-    start = (now - _ALERT_WINDOW).astimezone(UTC).replace(tzinfo=None)
+    # 현지 시계가 앞뒤로 바뀌어도 UTC 저장 시각 기준으로 정확히 24시간을 읽는다.
     end = now.astimezone(UTC).replace(tzinfo=None)
+    start = end - _ALERT_WINDOW
     seqs = ", ".join("%s" for _ in device_seqs)
     codes = ", ".join("%s" for _ in _SUPPORTED_CODES)
     connection = _create_db_connection(settings.DB_QUERY_TIMEOUT_SEC)
@@ -129,15 +127,19 @@ def _load_recent_notifications(
         if event_at is not None:
             kind = "captureboard" if row["code"] == _CAPTUREBOARD_CONNECTION_ERROR else "recording"
             events[int(row["deviceSeq"])].append(
-                {"kind": kind, "occurredAt": event_at.astimezone(_KST).isoformat()}
+                {"kind": kind, "occurredAt": event_at.astimezone(now.tzinfo).isoformat()}
             )
     return events
 
 
 def _load_recent_led_checks(now: datetime) -> dict[tuple[int, str], str]:
-    start = now - _ALERT_WINDOW
-    events: dict[tuple[int, str], str] = {}
-    for day in (start, now):
+    end = now.astimezone(UTC)
+    start = end - _ALERT_WINDOW
+    # LED 파일은 현지 날짜로 나뉜다. 서머타임 전환일을 낀 24시간은 1~3개 파일에 걸친다.
+    first_day = start.astimezone(now.tzinfo)
+    events: dict[tuple[int, str], datetime] = {}
+    for offset in range((now.date() - first_day.date()).days + 1):
+        day = first_day + timedelta(days=offset)
         try:
             stream = device_health_event_log_path(day).open(encoding="utf-8")
         except FileNotFoundError:
@@ -164,12 +166,11 @@ def _load_recent_led_checks(now: datetime) -> dict[tuple[int, str], str]:
                 hospital_seq = _positive_int(event.get("hospitalSeq"))
                 device_name = str(event.get("deviceName") or "").strip()
                 event_at = _parse_event_datetime(event.get("createdAt"))
-                if hospital_seq and device_name and event_at is not None and start <= event_at <= now:
+                if hospital_seq and device_name and event_at is not None and start <= event_at <= end:
                     # 기존 점검 로그의 장비 이름은 병원 ID와 함께 대조한다.
                     key = (hospital_seq, device_name)
-                    stamp = event_at.astimezone(_KST).isoformat()
-                    events[key] = max(events.get(key, ""), stamp)
-    return events
+                    events[key] = max(events.get(key, start), event_at)
+    return {key: stamp.astimezone(now.tzinfo).isoformat() for key, stamp in events.items()}
 
 
 def _classify(
@@ -178,12 +179,14 @@ def _classify(
     device = state.get("deviceState") or {}
     agent = state.get("agentState") or {}
     reported = _parse_datetime(device.get("updatedAt"))
-    reported_at = reported.astimezone(_KST).isoformat() if reported is not None else None
+    reported_at = reported.astimezone(now.tzinfo).isoformat() if reported is not None else None
     if "redis" in errors:
         return "unknown", "상태 조회 불가", None
     if reported is None:
         return "unknown", "장비 보고 미확인", None
-    if reported > now or _is_redis_state_stale(device, now=now):
+    # 같은 시간대의 시각끼리 비교하면 가을에 반복되는 한 시간을 구별하지 못한다.
+    now_utc = now.astimezone(UTC)
+    if reported > now_utc or _is_redis_state_stale(device, now=now_utc):
         return "unknown", "현재 보고 시각 미확인", reported_at
     connection = (device.get("isConnected"), agent.get("isConnected"))
     if any(type(value) is not bool for value in connection):
@@ -201,21 +204,24 @@ def _classify(
 class DeviceDashboard:
     """조직별 스냅샷을 공유하고 요청이 사용하는 장비를 같은 기준으로 확인한다."""
 
-    def __init__(self, tenant_id: str) -> None:
+    def __init__(self, tenant_id: str, *, profile: DeploymentProfile | None = None) -> None:
+        # 국가와 운영 시간대는 같은 배포 설정에서 가져온다.
+        profile = profile or get_deployment_profile()
         self.tenant_id = tenant_id
+        self.country = profile.country
+        self._zone = profile.timezone
         self._lock = Lock()
         self._history: dict[str, _Snapshot] = {}
         self._current: _Snapshot | None = None
-        self._inventory_at: datetime | None = None
         self._retry_after: datetime | None = None
 
     def _collect(self, now: datetime) -> _Snapshot:
         try:
-            inventory = load_managed_device_rows(include_coordinates=True)
-            self._inventory_at = now
+            inventory = load_managed_device_rows(include_coordinates=self.country == "kr")
         except Exception as exc:
             _LOGGER.warning("Dashboard inventory unavailable error_type=%s", type(exc).__name__)
-            if self._inventory_at is None or now - self._inventory_at >= _INVENTORY_MAX_AGE:
+            previous = self._current
+            if previous is None or previous.inventory_expired(now):
                 raise DashboardUnavailable from None
             # 목록 갱신이 실패하면 이전 장비를 참고로만 남기고 현재 상태 판단을 무효화한다.
             devices = {
@@ -226,11 +232,11 @@ class DeviceDashboard:
                     "recordingCount": None,
                     "lastRecordedAt": None,
                 }
-                for seq, row in (self._current.devices.items() if self._current else ())
+                for seq, row in previous.devices.items()
             }
             return _Snapshot(
-                uuid4().hex, now, {"inventory": self._inventory_at.isoformat()},
-                ("inventory",), devices, self._current.hospitals if self._current else {},
+                uuid4().hex, now, {"inventory": previous.source_as_of["inventory"]},
+                ("inventory",), devices, previous.hospitals,
             )
 
         by_name: dict[str, list[dict]] = defaultdict(list)
@@ -242,12 +248,12 @@ class DeviceDashboard:
         names = [row["deviceName"] for row in unique]
         seqs = [int(row["deviceSeq"]) for row in unique]
         errors: list[str] = []
-        source_as_of = {"inventory": now.isoformat()}
+        source_as_of = {"inventory": now}
 
         def collect(key: str, read: Callable[[], _Source]) -> _Source | dict:
             try:
                 value = read()
-                source_as_of[key] = datetime.now(_KST).isoformat()
+                source_as_of[key] = datetime.now(self._zone)
                 return value
             except Exception as exc:
                 _LOGGER.warning(
@@ -262,13 +268,22 @@ class DeviceDashboard:
                 if names else {}
             ),
         )
-        redis_as_of = datetime.now(_KST)
+        redis_as_of = datetime.now(self._zone)
         notifications = collect("notifications", lambda: _load_recent_notifications(seqs, now))
         led_checks = collect("led", lambda: _load_recent_led_checks(now))
-        recordings = collect("recordings", lambda: load_device_recording_summaries(seqs, now.date()))
+        # 미국 지도는 현지 장비 상태만 제공한다. 위치는 웹 서버의 검토 명부에서 결합한다.
+        if self.country == "kr":
+            from boxer_company.devices import hospital_locations
+            from boxer_company.recordings.device_summary import (
+                load_device_recording_summaries,
+            )
+
+            recordings = collect("recordings", lambda: load_device_recording_summaries(seqs, now.date()))
+            locations = hospital_locations.verified_locations()
+        else:
+            recordings, locations = {}, None
         devices = {}
         hospitals: dict[int, _Hospital] = {}
-        locations = verified_locations()
         # 이름이 겹치는 장비는 대표 행만 남기고 개별 상태와 이벤트를 연결하지 않는다.
         for group in by_name.values():
             row = group[0]
@@ -299,18 +314,23 @@ class DeviceDashboard:
                 "lastReportedAt": last_reported_at,
                 "recordingCount": summary.get("recordingCount"),
                 "lastRecordedAt": summary.get("lastRecordedAt"),
-                "events": sorted(events, key=lambda event: event["occurredAt"], reverse=True),
+                "events": sorted(
+                    events, key=lambda event: datetime.fromisoformat(event["occurredAt"]), reverse=True,
+                ),
             }
             if hospital_seq:
                 # 기존에 대시보드에 포함된 장비만 병원별로 집계한다. 같은 이름의 병원은 ID로 구분한다.
                 if hospital_seq not in hospitals:
                     # 병원 번호, 이름, 주소가 검증 때와 같으면 기존 좌표의 유무와 무관하게 박서 자료를 우선한다.
-                    location = locations.get(review_key(row))
-                    if location:
-                        (lat, lng), address = location
-                    else:
-                        lat, lng = valid_point(row.get("hospitalLat"), row.get("hospitalLng")) or (None, None)
-                        address = None
+                    lat = lng = address = None
+                    if locations is not None:
+                        location = locations.get(hospital_locations.review_key(row))
+                        if location:
+                            (lat, lng), address = location
+                        else:
+                            lat, lng = hospital_locations.valid_point(
+                                row.get("hospitalLat"), row.get("hospitalLng"),
+                            ) or (None, None)
                     hospitals[hospital_seq] = _Hospital(hospital_seq, hospital_name, lat, lng, [], address)
                 hospitals[hospital_seq].device_seqs.append(seq)
         return _Snapshot(uuid4().hex, now, source_as_of, tuple(errors), devices, hospitals)
@@ -319,23 +339,30 @@ class DeviceDashboard:
         if tenant_id != self.tenant_id:
             raise DashboardUnavailable
         with self._lock:
-            now = datetime.now(_KST)
-            if self._retry_after is not None and now < self._retry_after:
+            # 만료와 재시도는 경과 시간, 자정 경계와 화면에 제공할 시각은 운영 시간대 기준이다.
+            now_utc = datetime.now(UTC)
+            now = now_utc.astimezone(self._zone)
+            if self._retry_after is not None and now_utc < self._retry_after:
                 raise DashboardUnavailable
             current = self._current
-            if current is None or now - current.as_of >= _SNAPSHOT_TTL or now.date() != current.as_of.date():
+            if (
+                current is None or now_utc - current.as_of >= _SNAPSHOT_TTL
+                or now.date() != current.as_of.date() or current.inventory_expired(now_utc)
+            ):
                 try:
                     self._current = current = self._collect(now)
                 except DashboardUnavailable:
                     # 장애 시 재호출을 합쳐 DB 연결 시도가 화면 수만큼 늘지 않게 한다.
-                    self._retry_after = datetime.now(_KST) + _SNAPSHOT_TTL
+                    self._retry_after = datetime.now(UTC) + _SNAPSHOT_TTL
                     raise
                 self._retry_after = None
-                self._history = {
-                    key: s for key, s in self._history.items()
-                    if now - s.as_of < _INVENTORY_MAX_AGE
-                }
-                self._history[current.snapshot_id] = current
+                # 선택 당시 장비와의 대조는 한국 대화에서만 사용한다.
+                if self.country == "kr":
+                    self._history = {
+                        key: s for key, s in self._history.items()
+                        if now_utc - s.as_of < _INVENTORY_MAX_AGE
+                    }
+                    self._history[current.snapshot_id] = current
             # 장비 페이징과 상세 조회는 같은 화면 기준을 유지한다. 대화는 resolve에서 이력을 대조한다.
             if snapshot_id is not None and snapshot_id != current.snapshot_id:
                 raise SnapshotExpired
@@ -381,7 +408,7 @@ class DeviceDashboard:
         snapshot = self._snapshot(tenant_id)
         hospitals = sorted(snapshot.hospitals.values(), key=lambda hospital: (hospital.name, hospital.seq))
         return {
-            **snapshot.map_metadata(),
+            **snapshot.map_metadata(self.country),
             "hospitals": [hospital.summary(snapshot.devices) for hospital in hospitals],
         }
 
@@ -391,7 +418,7 @@ class DeviceDashboard:
         if hospital is None:
             return None
         return {
-            **snapshot.map_metadata(),
+            **snapshot.map_metadata(self.country),
             "hospital": hospital.summary(snapshot.devices),
             "verifiedAddress": hospital.verified_address,
             "devices": [snapshot.devices[seq] for seq in hospital.device_seqs],
@@ -408,7 +435,7 @@ class DeviceDashboard:
         if snapshot_id is not None:
             with self._lock:
                 prior = self._history.get(snapshot_id)
-            if prior is None or datetime.now(_KST) - prior.as_of >= _INVENTORY_MAX_AGE:
+            if prior is None or datetime.now(UTC) - prior.as_of >= _INVENTORY_MAX_AGE:
                 raise SnapshotExpired
             match = prior.devices.get(device_seq)
             if match is None or "inventory" in prior.errors or match["reason"] == "장비명 식별 충돌":

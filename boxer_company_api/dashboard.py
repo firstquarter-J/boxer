@@ -43,6 +43,7 @@ def create_dashboard_router(
         authorize_web_read(
             principal, scope.tenantId, scope.actorId, "assistant.dashboard.read",
             country=request.headers.get("X-Boxer-Country"), request_id=request_id,
+            deployment_country=dashboard.country,
         )
         request.state.request_id = request_id
         if dashboard.tenant_id != scope.tenantId:
@@ -60,16 +61,19 @@ def create_dashboard_router(
         return result
 
     # 조회용 POST로 조직과 사용자의 scope를 쿼리 문자열에 기록하지 않는다.
-    @router.post("/devices/query")
     def query_devices(request: Request, query: DashboardQuery) -> dict:
         return read(request, query, lambda: dashboard.query(
             query.tenantId, search=query.search, status=query.status,
             page=query.page, snapshot_id=query.snapshotId,
         ))
 
-    @router.post("/devices/{device_seq}")
     def device_detail(request: Request, device_seq: int, scope: DashboardScope) -> dict:
         return read(request, scope, lambda: dashboard.detail(scope.tenantId, device_seq, scope.snapshotId))
+
+    # 장비 상세와 대화로 이어지는 기존 화면은 한국 배포에만 노출한다.
+    if dashboard.country == "kr":
+        router.add_api_route("/devices/query", query_devices, methods=["POST"])
+        router.add_api_route("/devices/{device_seq}", device_detail, methods=["POST"])
 
     @router.post("/hospitals/query")
     def query_hospitals(request: Request, scope: DashboardScope) -> dict:
