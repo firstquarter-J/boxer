@@ -14,11 +14,16 @@ const events: Record<string, string> = {
 };
 const sources: Record<string, string> = {
   inventory: "장비 목록",
+  directory: "명부와 일치하지 않는 병원",
   redis: "연결 상태",
   notifications: "최근 이벤트",
   led: "LED 점검",
   recordings: "녹화 기록",
 };
+
+export function unavailableSources(errors: string[]) {
+  return errors.map((source) => sources[source] ?? "기타 원천").join(", ");
+}
 
 export function DeviceStatusBadge({ status }: {status: DeviceStatus}) {
   return <span className={"status " + status}><i/>{statusLabels[status]}</span>;
@@ -187,7 +192,7 @@ export function Fleet({
     </div>
     {snapshot?.sourceErrors?.length ? <div className="notice" role="status">
       <Icon name="alert" size={17}/>일부 조회 지연
-      <span>{snapshot.sourceErrors.map((source) => sources[source] ?? "기타 원천").join(", ")}</span>
+      <span>{unavailableSources(snapshot.sourceErrors)}</span>
     </div> : null}
     {error && <p className="inline-error" role="alert">{error}</p>}
     <div className={"fleet-grid" + (device ? " has-selection" : "")}>

@@ -1,11 +1,12 @@
 import {useCallback, useEffect, useMemo, useRef, useState, type ReactNode} from "react";
 import {formatTime, recordingCountLabel, request, statusLabels, statusOrder, type Device, type DeviceStatus} from "./api";
-import {DeviceStatusBadge} from "./fleet";
+import {DeviceStatusBadge, unavailableSources} from "./fleet";
 import {FleetMapCanvas, pinExtent, type Coordinate, type Extent, type MapFocus, type MapPin} from "./fleet-map-canvas";
 import {Icon} from "./icons";
 import "./fleet-map.css";
 
 type Country = "kr" | "us" | "id" | "vn";
+type Source = "live" | "directory";
 type Hospital = {
   hospitalSeq: number;
   hospitalName: string;
@@ -20,11 +21,13 @@ type Hospital = {
 type CountrySnapshot = {
   country: Country;
   status: "ready" | "unavailable";
+  source: Source | null;
   asOf: string | null;
   sourceErrors: string[];
   hospitals: Hospital[];
 };
 type HospitalDetails = {
+  source: Source;
   verifiedAddress: string | null;
   directoryAddress?: string | null;
   locationSource?: string | null;
@@ -52,6 +55,7 @@ const countries: {id: Country; label: string; flag: string; extent: Extent}[] = 
 ];
 const localeNumber = new Intl.NumberFormat("ko-KR");
 const pageSize = 35;
+const refreshInterval = 60_000;
 
 function coordinate(item: Hospital): Coordinate | null {
   return typeof item.lng === "number" && typeof item.lat === "number" &&
@@ -75,11 +79,38 @@ const locationLabels = {
   facility: "기관 위치 확인", address: "주소 기준 위치", interpolated: "도로 구간 추정 위치", pending: "위치 미확인",
 };
 
-function deviceFacts(device: Device) {
+function deviceFacts(device: Device, country: Country) {
   return <dl className="fleet-map-device-facts">
     <div><dt>마지막 보고</dt><dd>{formatTime(device.lastReportedAt)}</dd></div>
-    <div><dt>녹화 수</dt><dd>{recordingCountLabel(device.recordingCount)}</dd></div>
+    {country === "kr"
+      ? <div><dt>녹화 수</dt><dd>{recordingCountLabel(device.recordingCount)}</dd></div>
+      : <div><dt>판정 사유</dt><dd>{device.reason}</dd></div>}
   </dl>;
+}
+
+function sourceWarning(snapshot: CountrySnapshot | HospitalDetails) {
+  if (snapshot.sourceErrors.includes("api")) return "상태 조회 실패";
+  return snapshot.sourceErrors.length ? `${unavailableSources(snapshot.sourceErrors)} 조회 불가` : "";
+}
+
+function updateLabel(snapshot: CountrySnapshot) {
+  if (snapshot.status !== "ready") return sourceWarning(snapshot) || "조회 불가";
+  if (snapshot.source === "directory") return [sourceWarning(snapshot), "명부 기준"].filter(Boolean).join(", ");
+  return [formatTime(snapshot.asOf, true), sourceWarning(snapshot)].filter(Boolean).join(" ");
+}
+
+function MapSources({snapshots}: {snapshots: CountrySnapshot[]}) {
+  const directory = snapshots.filter((item) => item.source === "directory" && !item.sourceErrors.length);
+  const current = snapshots.filter((item) => !directory.includes(item));
+  return <>
+    {current.length > 0 && <div className="fleet-map-updates">
+      {current.map((item) => <span key={item.country} className={item.sourceErrors.length || item.status !== "ready" ? "warning" : ""}>
+        {countryName(item.country)} {updateLabel(item)}
+      </span>)}
+      {current.some((item) => item.source === "live") && <span>(한국 시간)</span>}
+    </div>}
+    {directory.length > 0 && <div>{directory.map(({country}) => countryName(country)).join(", ")} 장비 수는 등록 명부 기준</div>}
+  </>;
 }
 
 function HospitalPanel({hospital, details, error, onClose, onRetry, onOpenDevice}: {
@@ -92,6 +123,8 @@ function HospitalPanel({hospital, details, error, onClose, onRetry, onOpenDevice
 }) {
   const summary = details?.hospital ?? hospital;
   const kind = summary.locationKind;
+  // 미국 병원은 검토한 위치와 현재 장비 상태를 함께 표시한다.
+  const live = details?.source === "live";
   const address = details?.verifiedAddress || details?.directoryAddress;
   return <section className="fleet-map-hospital" aria-labelledby="map-hospital-title">
     <header className="fleet-map-hospital-heading">
@@ -103,22 +136,34 @@ function HospitalPanel({hospital, details, error, onClose, onRetry, onOpenDevice
       </div>
       <button className="control icon-only" type="button" aria-label="병원 상세 닫기" onClick={onClose}><Icon name="close" size={17}/></button>
     </header>
-    <div className="fleet-map-hospital-metrics">
+    {!error && <div className="fleet-map-hospital-metrics">
       <strong>장비 {localeNumber.format(summary.deviceCount)}대</strong>
-      {!kind && statusOrder.map((status) => <span key={status} className={`fleet-map-count ${status}`}>
+      {live && statusOrder.map((status) => <span key={status} className={`fleet-map-count ${status}`}>
         <i/>{statusLabels[status]} {localeNumber.format(summary.counts[status])}
       </span>)}
-    </div>
+    </div>}
     <div className="fleet-map-hospital-body">
       {error ? <div className="fleet-map-inline-message" role="alert"><p>{error}</p>
         <button className="control" onClick={onRetry}>상세 새로고침</button>
       </div> : !details ? <p className="fleet-map-inline-message" role="status">병원 상세 조회 중</p> : <>
         <div className="fleet-map-detail-meta">
-          <span>{kind ? "명부 기준" : "조회 기준"} {formatTime(details.asOf)} (한국 시간)</span>
-          {details.sourceErrors.length > 0 && <span>일부 상태 정보 조회 불가</span>}
+          <span>{live ? "조회 기준" : "명부 기준"} {formatTime(details.asOf)} (한국 시간)</span>
+          {details.sourceErrors.length > 0 && <span>{sourceWarning(details)}</span>}
         </div>
-        {kind ? <div className="fleet-map-directory-info">
-          <p>해외 장비 실시간 정보 미연결</p>
+        {live && (details.devices.length ? <ul className="fleet-map-devices">
+          {details.devices.map((device) => <li key={device.deviceSeq} className="fleet-map-device">
+            <div className="fleet-map-device-top">
+              <div><strong>{device.deviceName}</strong>{device.roomName && <p>{device.roomName}</p>}</div>
+              <DeviceStatusBadge status={device.status}/>
+            </div>
+            {deviceFacts(device, hospital.country)}
+            {hospital.country === "kr" && <button className="text-button" onClick={() => onOpenDevice(device.deviceSeq)}>
+              장비 상세<Icon name="chevron" size={13}/>
+            </button>}
+          </li>)}
+        </ul> : <p className="fleet-map-inline-message">등록 장비 없음</p>)}
+        {(!live || details.locationUrl) && <div className="fleet-map-directory-info">
+          {!live && !details.sourceErrors.length && <p>해외 장비 실시간 정보 미연결</p>}
           {details.locationUrl && <a href={details.locationUrl} target="_blank" rel="noopener noreferrer">
             위치 출처 {details.locationSource?.replace(/ \/ [a-f0-9-]{36}$/i, "")}
           </a>}
@@ -127,18 +172,7 @@ function HospitalPanel({hospital, details, error, onClose, onRetry, onOpenDevice
               © OpenStreetMap contributors
             </a>
           </p>}
-        </div> : details.devices.length ? <ul className="fleet-map-devices">
-          {details.devices.map((device) => <li key={device.deviceSeq} className="fleet-map-device">
-            <div className="fleet-map-device-top">
-              <div><strong>{device.deviceName}</strong>{device.roomName && <p>{device.roomName}</p>}</div>
-              <DeviceStatusBadge status={device.status}/>
-            </div>
-            {deviceFacts(device)}
-            {hospital.country === "kr" && <button className="text-button" onClick={() => onOpenDevice(device.deviceSeq)}>
-              장비 상세<Icon name="chevron" size={13}/>
-            </button>}
-          </li>)}
-        </ul> : <p className="fleet-map-inline-message">등록 장비 없음</p>}
+        </div>}
       </>}
     </div>
   </section>;
@@ -190,6 +224,7 @@ export default function FleetMap({onOpenDevice, onSessionError}: {
   const [details, setDetails] = useState<HospitalDetails | null>(null);
   const [detailError, setDetailError] = useState("");
   const [detailRevision, setDetailRevision] = useState(0);
+  const retryDetail = useRef(false);
   const compact = useCompactMap();
   const [listOpen, setListOpen] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
@@ -229,32 +264,49 @@ export default function FleetMap({onOpenDevice, onSessionError}: {
 
   useEffect(() => {
     const abort = new AbortController();
-    void request<{countries: CountrySnapshot[]}>("/api/fleet-map", {signal: abort.signal}).then(({countries}) => {
-      if (!abort.signal.aborted) setSnapshots(countries);
-    }).catch((error: unknown) => {
-      if (abort.signal.aborted) return;
-      onSessionError(error);
-      setFailure(error instanceof Error ? error.message : "운영 지도를 불러올 수 없습니다.");
-    }).finally(() => {
-      if (!abort.signal.aborted) setLoading(false);
-    });
-    return () => abort.abort();
+    let timer: number | undefined;
+    let next = 0;
+    let pending = false;
+    // 탭을 숨기면 예약을 멈추고, 복귀 때 갱신 시각이 지난 경우만 바로 조회한다.
+    function schedule() {
+      window.clearTimeout(timer);
+      if (document.hidden || pending) return;
+      if (Date.now() < next) timer = window.setTimeout(schedule, next - Date.now());
+      else void refresh();
+    }
+    async function refresh() {
+      pending = true;
+      setLoading(true);
+      try {
+        const result = await request<{countries: CountrySnapshot[]}>("/api/fleet-map", {signal: abort.signal});
+        if (abort.signal.aborted) return;
+        setSnapshots(result.countries);
+        // 직전 상세 조회 실패 또는 미국 API 장애 때는 같은 기준 시각이어도 다시 시도한다.
+        if (retryDetail.current) setDetailRevision((value) => value + 1);
+        setFailure("");
+      } catch (error) {
+        if (abort.signal.aborted) return;
+        onSessionError(error);
+        // 갱신 실패 시 직전 정상 핀을 계속 노출하지 않는다. 선택과 검색 조건은 복귀용으로 유지한다.
+        setSnapshots([]);
+        setFailure(error instanceof Error ? error.message : "운영 지도를 불러올 수 없습니다.");
+      } finally {
+        if (!abort.signal.aborted) {
+          setLoading(false);
+          pending = false;
+          next = Date.now() + refreshInterval;
+          schedule();
+        }
+      }
+    }
+    schedule();
+    document.addEventListener("visibilitychange", schedule);
+    return () => {
+      abort.abort();
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", schedule);
+    };
   }, [onSessionError, revision]);
-
-  useEffect(() => {
-    if (!selected) return;
-    const abort = new AbortController();
-    void request<HospitalDetails>(
-      `/api/fleet-map/${selected.country}/hospitals/${selected.hospitalSeq}`, {signal: abort.signal},
-    ).then((value) => {
-      if (!abort.signal.aborted) setDetails(value);
-    }).catch((error: unknown) => {
-      if (abort.signal.aborted) return;
-      onSessionError(error);
-      setDetailError(error instanceof Error ? error.message : "장비 목록을 불러올 수 없습니다.");
-    });
-    return () => abort.abort();
-  }, [onSessionError, selected, detailRevision]);
 
   useEffect(() => {
     if (directory.current) directory.current.scrollTop = 0;
@@ -269,6 +321,39 @@ export default function FleetMap({onOpenDevice, onSessionError}: {
       searchName: (item.siteCountry === "mx" ? "멕시코 " + item.hospitalName : item.hospitalName).toLocaleLowerCase("ko-KR"),
     })) : []), [snapshots]);
   const entriesById = useMemo(() => new Map(entries.map((item) => [item.key, item])), [entries]);
+  const currentHospital = selected && entriesById.get(selected.key);
+  const selectedSnapshot = currentHospital && summaries.get(currentHospital.country);
+  // 같은 스냅샷을 다시 받아도 진행 중인 요청과 이미 가져온 상세는 재사용한다.
+  const detailSource = selectedSnapshot?.source;
+  const detailAsOf = selectedSnapshot?.asOf;
+  const detailIssues = selectedSnapshot?.sourceErrors.join(",");
+  useEffect(() => {
+    retryDetail.current = false;
+    if (!selected || !detailSource) {
+      setDetails(null);
+      return;
+    }
+    const abort = new AbortController();
+    setDetailError("");
+    // 장애 발생과 복구 모두 이전 원천의 상태를 새 응답이 오기 전에 비운다.
+    setDetails((previous) => !detailIssues && previous?.source === detailSource && !previous.sourceErrors.length
+      ? previous : null);
+    void request<HospitalDetails>(
+      `/api/fleet-map/${selected.country}/hospitals/${selected.hospitalSeq}`, {signal: abort.signal},
+    ).then((value) => {
+      if (abort.signal.aborted) return;
+      retryDetail.current = value.sourceErrors.includes("api") || value.source !== detailSource;
+      setDetails(value);
+    }).catch((error: unknown) => {
+      if (abort.signal.aborted) return;
+      onSessionError(error);
+      retryDetail.current = true;
+      setDetails(null);
+      setDetailError(error instanceof Error ? error.message : "장비 목록을 불러올 수 없습니다.");
+    });
+    return () => abort.abort();
+  }, [onSessionError, selected, detailSource, detailAsOf, detailIssues, detailRevision]);
+
   const countryEntries = useMemo(() => country === null ? entries : entries.filter((item) => item.country === country),
     [country, entries]);
   const unlocated = useMemo(() => countryEntries.filter((item) => !item.location).length, [countryEntries]);
@@ -281,6 +366,7 @@ export default function FleetMap({onOpenDevice, onSessionError}: {
   const visibleEntries = !filter ? matching : matching.filter((item) =>
     filter === "unlocated" ? !item.location : filter.has(item.key));
   const chosenSnapshot = country && summaries.get(country);
+  const visibleSnapshots = snapshots.filter((item) => !country || item.country === country);
 
   function resetCamera(next: Country | null) {
     if (!next) {
@@ -332,14 +418,18 @@ export default function FleetMap({onOpenDevice, onSessionError}: {
       ? {lng: extent.west, lat: extent.south} : extent);
   }
 
-  const mapUnavailable = country && chosenSnapshot?.status === "unavailable" && !loading && !failure;
+  const mapUnavailable = chosenSnapshot?.status === "unavailable" && !failure;
   const knownList = country ? chosenSnapshot?.status === "ready" : snapshots.some(({status}) => status === "ready");
+  const scopeLabel = country ? countryName(country)
+    : snapshots.some((item) => item.status !== "ready" || item.sourceErrors.includes("directory")) ? "조회 가능" : "전체 국가";
   const panel = selected && <HospitalDrawer compact={compact} onClose={() => setSelected(null)}>
-    <HospitalPanel hospital={selected} details={details} error={detailError} onOpenDevice={onOpenDevice}
+    <HospitalPanel hospital={currentHospital ?? selected} details={currentHospital ? details : null}
+      error={currentHospital ? detailError : "선택한 병원 조회 불가"} onOpenDevice={onOpenDevice}
       onClose={() => setSelected(null)} onRetry={() => {
         setDetailError("");
         setDetails(null);
-        setDetailRevision((value) => value + 1);
+        if (currentHospital) setDetailRevision((value) => value + 1);
+        else setRevision((value) => value + 1);
       }}/>
   </HospitalDrawer>;
 
@@ -379,7 +469,7 @@ export default function FleetMap({onOpenDevice, onSessionError}: {
         {countries.map(({id, label, flag}) => {
           const snapshot = summaries.get(id);
           const caption = snapshot?.status === "ready"
-            ? `병원 ${localeNumber.format(snapshot.hospitals.length)}곳 / 장비 ${deviceTotal(snapshot.hospitals)}대`
+            ? `병원 ${localeNumber.format(snapshot.hospitals.length)}곳 / 장비 ${deviceTotal(snapshot.hospitals)}대 / ${updateLabel(snapshot)}`
             : snapshot ? "데이터 미연결" : loading ? "현황 조회 중" : "조회 불가";
           return <button className="fleet-map-country" key={id} title={caption} aria-pressed={country === id && !seoulFocused}
             onClick={() => chooseCountry(country === id && !seoulFocused ? null : id)}>
@@ -395,23 +485,18 @@ export default function FleetMap({onOpenDevice, onSessionError}: {
     </button>
     {failure && <p className="inline-error" role="alert">{failure}</p>}
     {mapUnavailable && <div className="fleet-map-unavailable" role="status"><Icon name="pin" size={19}/>
-      <span>{countryName(country)} 운영 데이터 미연결</span></div>}
+      <span>{scopeLabel} {sourceWarning(chosenSnapshot) || "운영 데이터 미연결"}</span></div>}
     <section className="fleet-map-summary" aria-label="운영 현황">
       <header>
         <h1>마미박스 운영 지도</h1>
-        <button aria-label="새로고침" title="새로고침" disabled={loading} onClick={() => {
-          setLoading(true);
-          setFailure("");
-          setFilter(null);
-          setSelected(null);
-          setRevision((value) => value + 1);
-        }}><Icon name="refresh" size={16}/></button>
+        <button aria-label="새로고침" title="새로고침" disabled={loading}
+          onClick={() => setRevision((value) => value + 1)}><Icon name="refresh" size={16}/></button>
       </header>
-      {knownList && <p>{country ? countryName(country) : "전체 국가"} 병원 <b>{localeNumber.format(countryEntries.length)}</b>곳
+      {knownList && <p>{scopeLabel} 병원 <b>{localeNumber.format(countryEntries.length)}</b>곳
         <span>장비 <b>{deviceCount}</b>대</span></p>}
-      {hasDirectory && <div className="fleet-map-directory-note">
-        해외 장비 수는 등록 명부 기준
-        {countryEntries.some((item) => item.locationKind === "interpolated") && " / 점선 핀은 추정 위치"}
+      {visibleSnapshots.length > 0 && <div className="fleet-map-directory-note">
+        <MapSources snapshots={visibleSnapshots}/>
+        {countryEntries.some((item) => item.locationKind === "interpolated") && <div>점선 핀은 추정 위치</div>}
       </div>}
       <div className="fleet-map-legend" aria-label="지도 표시 기준">
         {statusOrder.map((status) => <span key={status} className={status}><i/>{statusLabels[status]}</span>)}
@@ -453,9 +538,10 @@ export default function FleetMap({onOpenDevice, onSessionError}: {
             </p>}
             {limit < visibleEntries.length && <button className="fleet-map-more" onClick={() => setLimit(limit + pageSize)}>병원 더 보기</button>}
           </div>
-          {chosenSnapshot?.status === "ready" && <footer>
-            조회 기준 {formatTime(chosenSnapshot.asOf)} (한국 시간)
-            {chosenSnapshot.sourceErrors.length > 0 && <span>일부 상태 정보 조회 불가</span>}
+          {visibleSnapshots.length > 0 && <footer>
+            {chosenSnapshot?.status === "ready" && !chosenSnapshot.sourceErrors.length
+              ? <span>{chosenSnapshot.source === "live" ? "조회" : "명부"} 기준 {formatTime(chosenSnapshot.asOf)} (한국 시간)</span>
+              : <MapSources snapshots={visibleSnapshots}/>}
           </footer>}
         </section>
       )}
