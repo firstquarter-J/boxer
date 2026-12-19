@@ -1,0 +1,67 @@
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from boxer_company.devices.fleet_history import FleetHistory
+
+
+def _site(count: int, seq: int = 1) -> dict:
+    return {"hospitalSeq": seq, "hospitalName": f"병원{seq}", "deviceCount": count, "metrics": {}}
+
+
+def test_playback_preserves_scope_and_real_observation_times_across_dst(tmp_path):
+    path = tmp_path / "history.db"
+    history = FleetHistory(path, country="us", tenant_id="T1")
+    assert history.bounds() == (None, None)
+    zone = ZoneInfo("America/Los_Angeles")
+    first = datetime(2026, 11, 1, 1, 59, tzinfo=zone)
+    second = datetime(2026, 11, 1, 1, 0, tzinfo=zone, fold=1)
+    history.record(first, [_site(2), _site(1, 2)], [])
+    history.record(second, [_site(2)], ["notifications"])
+    # 재시작 뒤 같은 관측 또는 지연된 수집이 이미 저장된 상태를 바꾸면 안 된다.
+    reopened = FleetHistory(path, country="us", tenant_id="T1")
+    reopened.record(second, [], [])
+    reopened.record(first, [], [])
+    assert reopened.bounds() == (first.isoformat(), second.isoformat())
+    assert reopened.at(first)["hospitals"] == [_site(2), _site(1, 2)]
+    frame = reopened.at(second.astimezone(UTC) + timedelta(seconds=10))
+    assert frame["hospitals"] == [_site(2)] and frame["sourceErrors"] == ["notifications"]
+    assert frame["asOf"] == second.isoformat() and len(frame["snapshotId"]) == 32
+    with pytest.raises(ValueError, match="scope"):
+        FleetHistory(path, country="kr", tenant_id="T1")
+    with pytest.raises(ValueError, match="scope"):
+        FleetHistory(path, country="us", tenant_id="T2")
+
+
+def test_count_movements_exclude_observation_gaps_and_incomplete_inventory(tmp_path):
+    history = FleetHistory(tmp_path / "history.db", country="kr", tenant_id="T1")
+    start = datetime(2026, 12, 1, tzinfo=UTC)
+    # 녹화만 누락된 1분 전후의 증감은 유지하고, 장비 목록이 누락된 3분 전후만 제외한다.
+    errors = {1: ["recordings"], 3: ["inventory"]}
+    for minute, count in enumerate([2, 5, 4, 1, 3, 0, 1]):
+        history.record(start + timedelta(minutes=minute), [_site(count)] if count else [],
+                       errors.get(minute, []))
+    assert history.summary(start + timedelta(minutes=1)) == {1: {"added": 3, "removed": 0}}
+    assert history.at(start + timedelta(minutes=8)) is None
+    history.record(start + timedelta(minutes=9), [_site(7)], [])
+    assert history.summary(start + timedelta(minutes=9)) == {1: {"added": 3, "removed": 1}}
+    assert history.summary(start + timedelta(days=30, minutes=1)) == {1: {"added": 0, "removed": 1}}
+
+
+def test_retention_keeps_unchanged_hospital_and_prior_movements_at_oldest_frame(tmp_path):
+    history = FleetHistory(tmp_path / "history.db", country="kr", tenant_id="T1")
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    first_move = start + timedelta(minutes=1)
+    boundary = start + timedelta(minutes=2)
+    last = boundary + timedelta(days=90)
+    history.record(start, [_site(1), _site(2, 2)], [])
+    history.record(first_move, [_site(1), _site(3, 2)], [])
+    history.record(boundary, [_site(1), _site(1, 2)], [])
+    # 만료한 관측의 병원 정보는 재생할 수 없어도 그때의 증가는 첫 재생 시점의 30일 합계에 포함된다.
+    history.record(last, [_site(3)], [])
+    assert history.bounds() == (boundary.isoformat(), last.isoformat())
+    assert history.at(first_move) is None
+    assert history.at(boundary)["hospitals"] == [_site(1), _site(1, 2)]
+    assert history.summary(boundary) == {2: {"added": 1, "removed": 2}}
+    assert history.at(last)["hospitals"] == [_site(3)]

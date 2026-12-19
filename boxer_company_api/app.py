@@ -244,7 +244,12 @@ def create_company_api_app(
 
                 app.state.device_dashboard = dashboard
                 app.state.web_recording_turns = WebRecordingTurns()
-            app.include_router(create_dashboard_router(dashboard, caller_registry, is_ready))
+            if api_settings.fleet_history_path:
+                from boxer_company_api.fleet_sampling import register_monitor
+
+                register_monitor(app, dashboard, api_settings.fleet_history_path, is_ready)
+            planner = getattr(runtime, "plan_fleet_filter", None) if api_settings.natural_language_read_enabled else None
+            app.include_router(create_dashboard_router(dashboard, caller_registry, is_ready, planner))
 
     if hpa_change_runtime is not None:
         # HPA HTTP route는 Slack payload 수집과 delivery transport만 받고,
