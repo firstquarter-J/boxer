@@ -26,10 +26,10 @@ def load_managed_device_rows(
         if include_contacts else ""
     )
     # FLOAT를 그대로 읽으면 반환 시 유효숫자 6자리로 잘려 인접 병원이 같은 점으로 보인다.
-    # 주소 대조에 쓰는 열은 웹 스냅샷을 만들 때만 읽고 알림 감시와 분리한다.
+    # 한국 지도에서만 주소와 순회 기준의 무료병원 여부(핑크 적용일 유무)를 조회한다.
     coordinates = (
         ", h.lat + 0e0 AS hospitalLat, h.lng + 0e0 AS hospitalLng, "
-        "h.address AS hospitalAddress, h.zipcode AS hospitalZipcode, h.city AS hospitalCity"
+        "h.address AS hospitalAddress, h.zipcode AS hospitalZipcode, h.city AS hospitalCity, h.isPinkBarcode"
         if include_coordinates else ""
     )
     query = (
