@@ -13,7 +13,7 @@ _SCOPE = {"tenantId": "T1", "actorId": "U1", "channel": "web"}
 _PATH = "/internal/v1/dashboard/hospitals"
 
 
-@pytest.mark.parametrize("country", ["kr", "us"])
+@pytest.mark.parametrize("country", ["kr", "us", "vn"])
 def test_record_and_replay_with_country_scoped_web_caller(monkeypatch, tmp_path, web_client, country):
     monkeypatch.setattr("boxer_company_api.app._deployment_matches_process", lambda _: True)
     now = datetime(2026, 12, 4, 1, tzinfo=UTC)
@@ -46,6 +46,12 @@ def test_record_and_replay_with_country_scoped_web_caller(monkeypatch, tmp_path,
 
     with web_client(country, history_path=tmp_path / "history.db") as client:
         # 첫 HTTP 요청 전 관측이 시작되어야 한다. 화면 조회는 같은 시각의 수집 결과를 공유한다.
+        if country == "vn":
+            # 운영 API의 전체 라우터를 등록한 뒤 권한으로만 막는 실수를 감지한다.
+            assert {route.path for route in client.app.routes} == {
+                "/health/live", "/health/ready", _PATH + "/query", _PATH + "/{hospital_seq}",
+            }
+            assert client.post(_PATH + "/query", headers={"X-Boxer-Country": "id"}, json=_SCOPE).status_code == 403
         assert sampling.wait(3)
         first = client.post(_PATH + "/query", json=_SCOPE).json()
         assert first["asOf"] == first["historyStart"] == first["historyEnd"]

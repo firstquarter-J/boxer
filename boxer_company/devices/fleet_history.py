@@ -11,6 +11,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
+from boxer_company.config.deployment import DEPLOYMENT_COUNTRIES
+
 _SECOND = 1_000_000
 _DAY = 86_400 * _SECOND
 _MAX_GAP = 120 * _SECOND
@@ -53,7 +55,7 @@ class FleetHistory:
     """한 파일은 한 국가와 조직에만 할당한다. 운영 DB에는 쓰지 않는다."""
 
     def __init__(self, path: Path, *, country: str, tenant_id: str) -> None:
-        if not path.is_absolute() or country not in {"kr", "us"} or not tenant_id.strip():
+        if not path.is_absolute() or country not in DEPLOYMENT_COUNTRIES or not tenant_id.strip():
             raise ValueError("fleet_history_config_invalid")
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if path.parent.is_symlink() or path.parent.stat().st_mode & 0o022:

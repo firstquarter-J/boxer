@@ -14,7 +14,11 @@ from uuid import uuid4
 from boxer.core import settings
 from boxer.retrieval.connectors.db import _create_db_connection
 from boxer_company.common.formatting import _positive_int
-from boxer_company.config.deployment import DeploymentProfile, get_deployment_profile
+from boxer_company.config.deployment import (
+    FLEET_ONLY_COUNTRIES,
+    DeploymentProfile,
+    get_deployment_profile,
+)
 from boxer_company.devices.health.event_log import device_health_event_log_path
 from boxer_company.devices.health.monitor_cycle import (
     _is_redis_state_stale,
@@ -281,8 +285,11 @@ class DeviceDashboard:
         )
         redis_as_of = datetime.now(self._zone)
         notifications = collect("notifications", lambda: _load_recent_notifications(seqs, now))
-        led_checks = collect("led", lambda: _load_recent_led_checks(now))
-        # 미국은 관제를 명시적으로 활성화한 경우에만 병원 단위 녹화 합계를 제공한다.
+        # 지도 전용 서버에는 LED 점검 프로세스가 없다. 다른 배포에서 남은 로그를 장비와 연결하지 않는다.
+        led_checks = {}
+        if self.country not in FLEET_ONLY_COUNTRIES:
+            led_checks = collect("led", lambda: _load_recent_led_checks(now))
+        # 해외는 관제를 명시적으로 활성화한 경우에만 병원 단위 녹화 합계를 제공한다.
         recordings = {}
         if self.country == "kr" or self.monitor:
             from boxer_company.recordings.device_summary import (

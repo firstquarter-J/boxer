@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Mapping
 from urllib.parse import urlsplit
 
 from boxer_company.config.deployment import (
+    FLEET_ONLY_COUNTRIES,
     load_deployment_profile,
     validate_deployment_settings,
 )
@@ -64,7 +65,7 @@ _REQUIRED_TURN_CAPABILITY = "assistant.turn.read"
 _DASHBOARD_CAPABILITY = "assistant.dashboard.read"
 _WEB_READ_CAPABILITIES = {
     "kr": frozenset({_REQUIRED_TURN_CAPABILITY, _DASHBOARD_CAPABILITY}),
-    "us": frozenset({_DASHBOARD_CAPABILITY}),
+    **{country: frozenset({_DASHBOARD_CAPABILITY}) for country in {"us", *FLEET_ONLY_COUNTRIES}},
 }
 _SCHEDULER_AUTOMATION_SLACK_CAPABILITIES = frozenset(
     {
@@ -167,7 +168,10 @@ def load_company_api_settings(
     source = env if env is not None else os.environ
     # provider 조립 전에 국가 경계를 검증하고 환경값을 오류 응답에 싣지 않는다.
     try:
-        deployment_profile = validate_deployment_settings(source, role="api")
+        country = str(source.get("BOXER_COMPANY_COUNTRY", "")).strip().lower()
+        deployment_profile = validate_deployment_settings(
+            source, role="fleet" if country in FLEET_ONLY_COUNTRIES else "api",
+        )
         deployment_error = None
     except ValueError:
         deployment_error = "company_deployment_configuration_invalid"
@@ -310,6 +314,17 @@ def load_company_api_settings(
             **assistant_options,
             **deployment_options,
         )
+
+    # 지도 전용 배포에는 단일 조직의 웹 읽기 호출자만 등록한다.
+    # 스케줄러, 슬랙, 상담 런타임이 필요한 설정으로 동작을 넓히지 않는다.
+    if country in FLEET_ONLY_COUNTRIES and (
+        len(callers) != 1 or not is_company_web_read_caller(callers[0], country=country)
+        or not assistant_options["dashboard_enabled"]
+        or not Path(assistant_options["fleet_history_path"]).is_absolute()
+        or not all(source.get(key) for key in ("DB_USERNAME", "DB_PASSWORD", "DB_DATABASE"))
+        or host != "127.0.0.1"
+    ):
+        deployment_error = "company_deployment_configuration_invalid"
 
     automation_caller_error = (
         _validate_automation_slack_caller(

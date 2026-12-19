@@ -1,9 +1,12 @@
 from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from boxer_company.devices import dashboard
 from boxer_company.devices.fleet_history import FleetHistory
+from boxer_company.devices.fleet_monitor import FleetMonitor
 
 
 def _site(count: int, seq: int = 1) -> dict:
@@ -32,6 +35,26 @@ def test_playback_preserves_scope_and_real_observation_times_across_dst(tmp_path
         FleetHistory(path, country="kr", tenant_id="T1")
     with pytest.raises(ValueError, match="scope"):
         FleetHistory(path, country="us", tenant_id="T2")
+
+
+def test_fleet_only_sampling_skips_local_led_log_and_keeps_country_scope(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOXER_COMPANY_COUNTRY", "vn")
+    monkeypatch.setenv("BOXER_COMPANY_TIMEZONE", "Asia/Ho_Chi_Minh")
+    monkeypatch.setenv("AWS_REGION", "ap-southeast-1")
+    monkeypatch.setattr(dashboard, "load_managed_device_rows", lambda **_: [])
+    led = Mock()
+    monkeypatch.setattr(dashboard, "_load_recent_led_checks", led)
+    path = tmp_path / "history.db"
+    history = FleetHistory(path, country="vn", tenant_id="T1")
+    service = dashboard.DeviceDashboard("T1", monitor=FleetMonitor(history))
+    observed = service.sample()
+    led.assert_not_called()
+    frame = history.at(observed)
+    assert frame["asOf"] == observed.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).isoformat()
+    assert frame["sourceErrors"] == []
+    # 같은 UTC+7 지역도 관측 이력 파일을 공유할 수 없다.
+    with pytest.raises(ValueError, match="scope"):
+        FleetHistory(path, country="id", tenant_id="T1")
 
 
 def test_count_movements_exclude_observation_gaps_and_incomplete_inventory(tmp_path):

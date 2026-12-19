@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from boxer_company.config.deployment import (
     load_deployment_profile,
+    sms_sending_enabled,
     validate_deployment_settings,
 )
 from boxer_company_api.app import (
@@ -82,6 +83,46 @@ class DeploymentProfileTests(unittest.TestCase):
         # provider만 남은 설정도 발송 가능성이 있으므로 미국 startup을 닫는다.
         with self.assertRaisesRegex(ValueError, "configuration_invalid"):
             validate_deployment_settings(self._us_env(DEVICE_HEALTH_MONITOR_SMS_PROVIDER="solapi"), role="api")
+
+    def test_fleet_only_countries_require_local_sources_and_reject_other_roles(self) -> None:
+        vn = {
+            "BOXER_COMPANY_COUNTRY": "vn", "BOXER_COMPANY_TIMEZONE": "Asia/Ho_Chi_Minh",
+            "AWS_REGION": "ap-southeast-1", "DB_QUERY_ENABLED": "true",
+            "DB_HOST": "box.cluster-ro-example.ap-southeast-1.rds.amazonaws.com",
+            "DEVICE_STATE_REDIS_HOST": "reader.example.apse1.cache.amazonaws.com",
+        }
+        indonesia = {
+            "BOXER_COMPANY_COUNTRY": "id", "BOXER_COMPANY_TIMEZONE": "Asia/Jakarta",
+            "AWS_REGION": "ap-southeast-3", "DB_QUERY_ENABLED": "true",
+            "DB_HOST": "box.cluster-ro-example.ap-southeast-3.rds.amazonaws.com",
+            "DEVICE_STATE_REDIS_HOST": "reader.example.apse3.cache.amazonaws.com",
+        }
+        for env in (vn, indonesia):
+            self.assertEqual(validate_deployment_settings(env, role="fleet").country, env["BOXER_COMPANY_COUNTRY"])
+            self.assertFalse(sms_sending_enabled(env))
+        for role, env in (("api", vn), ("slack", indonesia), ("fleet", self._us_env())):
+            with self.subTest(role=role), self.assertRaisesRegex(ValueError, "configuration_invalid"):
+                validate_deployment_settings(env, role=role)
+
+        # 두 나라의 현지 시각이 같아도 시간대, DB와 Redis는 서로 바꿀 수 없다.
+        for key, value in (
+            ("BOXER_COMPANY_TIMEZONE", indonesia["BOXER_COMPANY_TIMEZONE"]),
+            ("AWS_REGION", indonesia["AWS_REGION"]),
+            ("DB_HOST", indonesia["DB_HOST"]),
+            ("DB_HOST", vn["DB_HOST"].replace("cluster-ro-", "cluster-")),
+            ("DEVICE_STATE_REDIS_HOST", indonesia["DEVICE_STATE_REDIS_HOST"]),
+            ("DB_HOST", vn["DB_HOST"] + " "),  # 커넥터가 RDS 호스트로 간주하지 않는 입력
+            ("DB_QUERY_ENABLED", "false"),
+            ("DEVICE_STATE_REDIS_HOST", ""),
+            ("BOXER_COMPANY_SMS_ENABLED", "true"),
+            ("BOXER_COMPANY_API_AUTOMATION_SCHEDULER_ENABLED", "true"),
+            ("DAILY_DEVICE_ROUND_AUTO_UPDATE_AGENT", "true"),
+            ("DEVICE_HEALTH_MONITOR_ENABLED", "true"),
+            ("MDA_GRAPHQL_URL", "https://mdaapi.kr.mmtalkbox.com/graphql"),
+        ):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "configuration_invalid"):
+                validate_deployment_settings({**vn, key: value}, role="fleet")
+
 
 class DeploymentCountryAdmissionTests(unittest.TestCase):
     @staticmethod

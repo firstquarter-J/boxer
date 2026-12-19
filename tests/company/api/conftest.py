@@ -25,7 +25,7 @@ def runtime(monkeypatch):
 
 @pytest.fixture
 def web_client():
-    # 지도와 대화 모두 운영 설정 검증을 거친다. 미국은 지도 권한만 등록한다.
+    # 지도와 대화 모두 운영 설정 검증을 거친다. 해외는 지도 권한만 등록한다.
     def create(country="kr", *, assistant=None, history_path=""):
         token = "x" * 48
         capabilities = ["assistant.dashboard.read"]
@@ -43,6 +43,18 @@ def web_client():
                 "actorIds": ["U1", "U2"], "capabilities": capabilities,
             }]),
         }
+        if country in {"vn", "id"}:
+            region, zone, cache_region = (
+                ("ap-southeast-1", "Asia/Ho_Chi_Minh", "apse1") if country == "vn"
+                else ("ap-southeast-3", "Asia/Jakarta", "apse3")
+            )
+            env.update(
+                AWS_REGION=region, BOXER_COMPANY_TIMEZONE=zone,
+                BOXER_COMPANY_NATURAL_LANGUAGE_READ_ENABLED="false", DB_QUERY_ENABLED="true",
+                DB_HOST=f"test.cluster-ro-example.{region}.rds.amazonaws.com",
+                DB_USERNAME="test", DB_PASSWORD="test", DB_DATABASE="test",
+                DEVICE_STATE_REDIS_HOST=f"example.{cache_region}.cache.amazonaws.com",
+            )
         app = create_company_api_app(
             settings=load_company_api_settings(env), assistant_runtime=assistant if assistant is not None else Mock(),
             readiness_probe=lambda: True, hpa_change_coordinator=None,

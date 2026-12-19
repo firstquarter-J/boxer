@@ -16,6 +16,7 @@ from boxer.observability.request_log import (
     _save_request_log_record,
 )
 from boxer_company.automation.service import build_default_automation_cycle_service
+from boxer_company.config.deployment import FLEET_ONLY_COUNTRIES, DeploymentProfile
 from boxer_company.devices.health.acknowledgement import claim_device_health_alert_acknowledgement
 from boxer_company.hpa.coordinator import HpaChangeCoordinator, create_hpa_change_coordinator
 from boxer_company_api.assistant import request_log
@@ -82,6 +83,133 @@ _REQUEST_ID_PATTERN = re.compile(
 )
 
 
+def _create_http_app(
+    deployment_profile: DeploymentProfile | None,
+    is_ready: Callable[[], bool],
+    memory_status: Callable[[], Any] | None = None,
+) -> FastAPI:
+    """국가 경계, 요청 ID와 상태 확인은 지도 전용 배포와 일반 API에서 동일하게 유지한다."""
+    app = FastAPI(
+        title="Boxer Company API",
+        openapi_url=None,
+        docs_url=None,
+        redoc_url=None,
+    )
+    install_problem_handlers(app)
+
+    @app.middleware("http")
+    async def _transport_headers(
+        request: Request,
+        call_next: Callable[[Request], Any],
+    ) -> Any:
+        started_at = time.monotonic()
+        supplied_request_id = request.headers.get("X-Request-ID")
+        request.state.request_id = (
+            supplied_request_id.strip()
+            if (
+                isinstance(supplied_request_id, str)
+                and _REQUEST_ID_PATTERN.fullmatch(
+                    supplied_request_id.strip()
+                )
+            )
+            else uuid4().hex
+        )
+        supplied_country = request.headers.get("X-Boxer-Country")
+        if request.url.path.startswith("/internal/") and (
+            deployment_profile is None
+            or (
+                supplied_country is not None
+                and supplied_country != deployment_profile.country
+            )
+            or (
+                deployment_profile.country != "kr"
+                and supplied_country is None
+            )
+        ):
+            # 인증, payload 해석과 mutation 전에 거부해 잘못 연결된 봇의 실행을 막는다.
+            response = problem_response(
+                CompanyApiProblem(
+                    status=403 if deployment_profile is not None else 503,
+                    code=("deployment_country_mismatch" if deployment_profile is not None
+                          else "service_not_ready"),
+                    request_id=request.state.request_id,
+                )
+            )
+        else:
+            response = await call_next(request)
+        response.headers["X-Request-ID"] = request.state.request_id
+        response.headers["Cache-Control"] = "no-store"
+        if deployment_profile is not None:
+            response.headers["X-Boxer-Country"] = deployment_profile.country
+            response.headers["X-Boxer-Timezone"] = deployment_profile.timezone_name
+        traceparent = getattr(request.state, "traceparent", None)
+        if isinstance(traceparent, str) and traceparent:
+            response.headers["traceparent"] = traceparent
+        if response.status_code >= 400:
+            emit_api_event(
+                "company_api_request_rejected",
+                request_id=request.state.request_id,
+                status=response.status_code,
+                duration_ms=int(
+                    (time.monotonic() - started_at) * 1_000
+                ),
+            )
+        return response
+
+    @app.get("/health/live")
+    def liveness() -> dict[str, str]:
+        # liveness는 프로세스 event loop만 확인하고 dependency probe를 호출하지 않는다.
+        return {
+            "status": "ok",
+            "service": _SERVICE_NAME,
+        }
+
+    @app.get("/health/ready")
+    def readiness(request: Request) -> dict[str, Any]:
+        if not is_ready():
+            raise CompanyApiProblem(
+                status=503,
+                code="service_not_ready",
+                request_id=request.state.request_id,
+                retryable=True,
+            )
+        return {
+            "status": "ready",
+            "service": _SERVICE_NAME,
+            "checks": {
+                "authentication": "ok",
+                "runtime": "ok",
+                "configuration": "ok",
+                **({"memory": memory_status()} if memory_status else {}),
+            },
+        }
+
+    return app
+
+
+def _create_fleet_app(
+    settings: CompanyApiSettings, profile: DeploymentProfile | None, allowed: bool,
+) -> FastAPI:
+    """현지 읽기 전용 API는 병원 조회 두 경로와 상태 확인만 등록한다."""
+    from boxer_company.devices.dashboard import DeviceDashboard
+    from boxer_company_api.dashboard import create_dashboard_router
+    from boxer_company_api.fleet_sampling import register_monitor
+
+    def ready() -> bool:
+        return allowed
+
+    app = _create_http_app(profile, ready)
+    if profile is None or not allowed:
+        return app
+    # 검증된 웹 호출자가 가진 단일 조직에만 관측 이력을 묶는다. 대화 모델은 생성하지 않는다.
+    caller, = settings.callers
+    tenant, = caller.tenant_ids
+    dashboard = DeviceDashboard(tenant, profile=profile)
+    register_monitor(app, dashboard, settings.fleet_history_path, ready)
+    app.include_router(create_dashboard_router(dashboard, CallerRegistry(settings), ready))
+    return app
+
+
 def create_company_api_app(
     *,
     settings: CompanyApiSettings | None = None,
@@ -119,6 +247,9 @@ def create_company_api_app(
         api_settings.authentication_configured
         and _deployment_matches_process(api_settings)
     )
+    if api_settings.deployment_country in FLEET_ONLY_COUNTRIES:
+        return _create_fleet_app(api_settings, deployment_profile, default_providers_allowed)
+
     runtime, default_runtime_ready = _resolve_runtime(
         api_settings,
         assistant_runtime,
@@ -193,16 +324,6 @@ def create_company_api_app(
             db_path=api_settings.request_log_path,
         ) if default_providers_allowed else not api_settings.request_log_enabled,
     }
-    app = FastAPI(
-        title="Boxer Company API",
-        openapi_url=None,
-        docs_url=None,
-        redoc_url=None,
-    )
-    install_problem_handlers(app)
-    app.add_middleware(MemoryLiveRequestBodyLimitMiddleware)
-    app.include_router(create_memory_router(service=memory_runtime, caller_registry=caller_registry))
-
     def is_ready() -> bool:
         if (
             deployment_profile is None
@@ -220,6 +341,12 @@ def create_company_api_app(
             )
         except Exception:
             return False
+
+    app = _create_http_app(
+        deployment_profile, is_ready, memory_runtime.status if api_settings.memory_enabled else None,
+    )
+    app.add_middleware(MemoryLiveRequestBodyLimitMiddleware)
+    app.include_router(create_memory_router(service=memory_runtime, caller_registry=caller_registry))
 
     if (
         api_settings.dashboard_enabled and default_providers_allowed and deployment_profile is not None
@@ -263,93 +390,6 @@ def create_company_api_app(
         )
         # SQLite connection은 app shutdown 때 닫고 Slack process에는 복제하지 않는다.
         app.add_event_handler("shutdown", hpa_change_runtime.close)
-
-    @app.middleware("http")
-    async def _transport_headers(
-        request: Request,
-        call_next: Callable[[Request], Any],
-    ) -> Any:
-        started_at = time.monotonic()
-        supplied_request_id = request.headers.get("X-Request-ID")
-        request.state.request_id = (
-            supplied_request_id.strip()
-            if (
-                isinstance(supplied_request_id, str)
-                and _REQUEST_ID_PATTERN.fullmatch(
-                    supplied_request_id.strip()
-                )
-            )
-            else uuid4().hex
-        )
-        supplied_country = request.headers.get("X-Boxer-Country")
-        if request.url.path.startswith("/internal/") and (
-            deployment_profile is None
-            or (
-                supplied_country is not None
-                and supplied_country != deployment_profile.country
-            )
-            or (
-                deployment_profile.country == "us"
-                and supplied_country is None
-            )
-        ):
-            # 인증, payload 해석과 mutation 전에 거부해 잘못 연결된 봇의 실행을 막는다.
-            response = problem_response(
-                CompanyApiProblem(
-                    status=403 if deployment_profile is not None else 503,
-                    code=("deployment_country_mismatch" if deployment_profile is not None
-                          else "service_not_ready"),
-                    request_id=request.state.request_id,
-                )
-            )
-        else:
-            response = await call_next(request)
-        response.headers["X-Request-ID"] = request.state.request_id
-        response.headers["Cache-Control"] = "no-store"
-        if deployment_profile is not None:
-            response.headers["X-Boxer-Country"] = deployment_profile.country
-            response.headers["X-Boxer-Timezone"] = deployment_profile.timezone_name
-        traceparent = getattr(request.state, "traceparent", None)
-        if isinstance(traceparent, str) and traceparent:
-            response.headers["traceparent"] = traceparent
-        if response.status_code >= 400:
-            emit_api_event(
-                "company_api_request_rejected",
-                request_id=request.state.request_id,
-                status=response.status_code,
-                duration_ms=int(
-                    (time.monotonic() - started_at) * 1_000
-                ),
-            )
-        return response
-
-    @app.get("/health/live")
-    def liveness() -> dict[str, str]:
-        # liveness는 프로세스 event loop만 확인하고 dependency probe를 호출하지 않는다.
-        return {
-            "status": "ok",
-            "service": _SERVICE_NAME,
-        }
-
-    @app.get("/health/ready")
-    def readiness(request: Request) -> dict[str, Any]:
-        if not is_ready():
-            raise CompanyApiProblem(
-                status=503,
-                code="service_not_ready",
-                request_id=request.state.request_id,
-                retryable=True,
-            )
-        return {
-            "status": "ready",
-            "service": _SERVICE_NAME,
-            "checks": {
-                "authentication": "ok",
-                "runtime": "ok",
-                "configuration": "ok",
-                **({"memory": memory_runtime.status()} if api_settings.memory_enabled else {}),
-            },
-        }
 
     @app.post(_TURN_PATH, response_model=None)
     def answer_turn(
@@ -526,13 +566,14 @@ def _deployment_matches_process(settings: CompanyApiSettings) -> bool:
         loaded = company_settings._DEPLOYMENT_PROFILE
         if (loaded.country, loaded.aws_region, loaded.timezone_name) != expected:
             return False
-        if current.country == "us":
+        if current.country != "kr":
             from boxer.core import settings as core_settings
 
-            # import 후 env만 바꾼 경우도 미국 source를 가리킨다는 증거가 될 수 없다.
+            # import 이후 환경만 바뀌어도 다른 국가의 DB나 Redis를 계속 참조하지 않도록 검사한다.
             if (
                 core_settings.AWS_REGION != current.aws_region
                 or core_settings.DB_HOST != os.environ.get("DB_HOST", "").strip()
+                or company_settings.DEVICE_STATE_REDIS_HOST != os.environ.get("DEVICE_STATE_REDIS_HOST", "").strip()
                 or company_settings.MDA_GRAPHQL_URL != os.environ.get("MDA_GRAPHQL_URL", "").strip()
             ):
                 return False
