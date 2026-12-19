@@ -1,0 +1,118 @@
+/* 지도 위 도구는 검색과 국가 선택 아래에서만 펼치고 지도 이동 영역을 유지한다. */
+.fleet-map-page { --ops-top: calc(var(--map-top) + var(--tools-height) + 9px); --panel-top: calc(var(--ops-top) + 49px); }
+.ops-switch, .ops-drawer, .ops-time-label {
+  position: absolute; left: var(--edge); color: var(--ink); box-shadow: var(--map-shadow);
+  background: var(--paper); border: 1px solid var(--line); border-radius: 12px;
+}
+.ops-switch {
+  top: var(--ops-top); display: flex; padding: 4px; gap: 1px; max-width: calc(100% - 2 * var(--edge));
+  overflow-x: auto; scrollbar-width: none; align-items: stretch; height: 40px;
+}
+.ops-switch button, .ops-drawer > header button, .ops-examples button, .ops-chips button, .ops-chips span,
+.ops-result button, .ops-visits button, .ops-show, .ops-query form button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px; font: inherit;
+  background: transparent; padding: 6px 10px; border: none; border-radius: 8px; color: var(--subtle);
+}
+.ops-switch button { white-space: nowrap; font-size: 12px; font-weight: 660; }
+.ops-switch button:hover, .ops-drawer > header button:hover, .ops-row:is(button):hover { color: var(--accent); background: var(--accent-light); }
+.ops-switch button[aria-pressed=true] { background: var(--map-surface); color: white; }
+.ops-switch button:last-child[aria-pressed=true] { background: #2353a0; }
+.ops-switch button:focus-visible { outline-offset: -2px; }
+.ops-drawer {
+  display: flex; flex-direction: column; width: var(--panel-width); top: var(--panel-top); overflow: hidden;
+  max-height: calc(100% - var(--panel-top) - var(--map-bottom)); font-size: 13px; line-height: 1.5;
+}
+.ops-drawer > header { display:flex; align-items:center; justify-content:space-between; border-bottom: 1px solid var(--line); padding: 9px 10px 9px 15px; }
+.ops-drawer h2 { font-size: 16px; }
+.ops-drawer h3 { margin-bottom: 4px; font-size: 14px; }
+.ops-scroller { padding: 12px; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.ops-scroller > p, .ops-section p, .ops-warning p { color: var(--subtle); font-size: 12px; margin-bottom: 8px; }
+.ops-scroller p[role=alert] { font-size: 12px; color: #922840; margin-top: 5px; }
+.ops-query form, .ops-visits form { display: flex; align-items: stretch; gap: 6px; }
+.ops-query input, .ops-visits select { flex: 1; width: 0; min-width: 0; border: 1px solid #c8dadb; border-radius: 8px; color: var(--ink); background: #fff; font: inherit; padding: 8px; }
+.ops-query form button, .ops-visits button, .ops-show { color: white; background: var(--accent); font-weight: 620; }
+.ops-show, .ops-fit { width: 100%; margin: 9px 0 3px; min-height: 34px; }
+.ops-fit { position: sticky; bottom: 0; }
+.ops-examples, .ops-chips, .ops-toggle { display: flex; gap: 5px; flex-wrap: wrap; margin: 8px 0; }
+.ops-chips, .ops-section { border-top: 1px solid var(--line); padding-top: 11px; margin-top: 12px; }
+.ops-examples button { border: 0; background: none; padding: 2px; color: var(--accent); font-size: 11px; }
+.ops-examples button:hover { text-decoration: underline; }
+.ops-chips button,.ops-chips span { padding: 4px 8px; font-weight: 620; border: 1px solid var(--line); font-size: 12px; }
+.ops-chips button[aria-pressed=true], .ops-row[aria-pressed=true], .ops-chips button:hover {
+  background: var(--accent-light); color: var(--accent); border-color: #97c7bf;
+}
+.ops-toggle { font-size: 12px; align-items: center; }
+.ops-toggle input { accent-color: var(--accent); }
+.ops-result { display:flex; flex-wrap: wrap; gap: 4px 8px; align-items:center; justify-content: space-between; margin: 10px 0 5px; }
+.ops-result b { font-size: 18px; }
+.ops-result button { background: var(--accent-light); color: var(--accent); font-size: 11px; text-align: left; }
+.ops-warning { padding: 10px; border-radius: 8px; background: var(--warn-light); color: var(--warn); font-size: 12px; }
+.ops-row {
+  width: 100%; display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 8px 3px;
+  text-align: left; color: var(--ink); background: none; border: 0; border-bottom: 1px solid #e2eaed; font-size: 12px;
+}
+.ops-row span { overflow-wrap: anywhere; }
+.ops-row b, .ops-row time { color: var(--accent); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+.ops-site, .ops-visits { margin: 8px 11px; padding: 9px; background: var(--wash); color: var(--subtle); border-radius: 7px; font-size: 12px; }
+.ops-site p { color: var(--warn); font-weight: 660; }
+.ops-visits summary { color: var(--accent); cursor: pointer; font-weight: 700; }
+.ops-visits form { margin: 8px 0; }
+.ops-device-version { margin-top: 5px; color: var(--subtle); font-size: 11px; }
+.fleet-map-legend .critical i { background: #ff6885; }
+.fleet-map-legend .servicing i { background: #c594fa; }
+.fleet-map-legend .updating i { background: #82beff; }
+.fleet-map-list-pin.critical { color: #a7203b; background: #fff0f3; }
+.fleet-map-list-pin.servicing { color: #7041ad; background: #efe2ff; }
+.fleet-map-list-pin.updating { color: #1c58aa; background: #dfebff; }
+.fleet-map-legend .ops-ramp i { width: 90px; border-radius: 3px; background: linear-gradient(to right,#087d71,#1968ab,#233879); }
+.ops-playback { position: absolute; bottom: var(--map-bottom); left: var(--edge); width: min(470px, calc(100% - 2 * var(--edge) - 58px)); }
+.ops-playback > p, .ops-playback > span, .ops-time-label { display: block; color: white; font-size: 12px; padding: 7px 12px; border-radius: 9px; background: var(--map-surface); }
+.ops-time-label { top: var(--panel-top); pointer-events: none; }
+.ops-playback > p button { color: white; border: 0; background: none; text-decoration: underline; }
+.has-replay .fleet-map-summary { display: none; }
+.has-panel .ops-time-label { left: auto; right: var(--edge); }
+.has-replay .ops-drawer, .has-replay .fleet-map-sidebar { max-height: calc(100% - var(--panel-top) - var(--map-bottom) - 140px); }
+.has-replay .fleet-map-visible-area { bottom: 184px; }
+@media (max-width: 650px) {
+  .fleet-map-page { --ops-top: calc(var(--map-top) + 95px); }
+  .ops-query input { font-size: 16px; }
+  .ops-switch { scrollbar-width: thin; padding: 3px; }
+  .ops-switch button { padding: 3px 8px; }
+  .ops-drawer { max-height: min(52dvh, calc(100% - var(--panel-top) - var(--map-bottom) - 32px)); }
+  .ops-drawer > header { padding: 6px 8px 6px 13px; }
+  .ops-drawer .ops-scroller { padding: 10px; }
+  .ops-playback { width: calc(100% - 2 * var(--edge)); }
+  .has-replay .fleet-map-zoom, .has-replay .fleet-map-screen { bottom: calc(var(--map-bottom) + 166px); }
+  .has-replay .ops-drawer, .has-replay .fleet-map-sidebar { max-height: calc(100% - var(--panel-top) - var(--map-bottom) - 170px); }
+  .has-panel .ops-time-label { display: none; }
+  .has-ops .fleet-map-visible-area { top: min(calc(var(--panel-top) + 52dvh + 10px), 78%); }
+  .fleet-map-legend { max-width: 344px; }
+}
+@media (max-height: 520px) {
+  .has-replay .ops-drawer, .has-replay .fleet-map-sidebar { max-height: calc(100% - var(--panel-top) - 15px); }
+  .has-replay.has-panel .ops-playback { display: none; }
+  .ops-switch { height: 34px; }
+  .ops-time-label { display: none; }
+}
+.ops-journey {
+  position: absolute; left: var(--edge); bottom: var(--map-bottom); padding: 9px 14px;
+  color: white; background: #102d39f7; font-size: 13px; border: 0; border-radius: 10px; box-shadow: var(--map-shadow);
+}
+.fleet-map-summary .ops-quick {
+  display: block; color: #fff; padding: 4px 9px; background: #ffffff16; font-size: 12px;
+  border-radius: 6px; margin: 4px 0 8px;
+}
+.fleet-map-visible-area { bottom: min(204px, 30%); }
+@media (max-width: 510px) {
+  .fleet-map-page { --panel-top: calc(var(--ops-top) + 75px); }
+  .ops-switch {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); width: calc(100% - var(--edge) * 2);
+    height: 67px; overflow: visible;
+  }
+  .ops-switch button { padding: 2px; font-size: clamp(10px, 3.25vw, 12px); }
+  .ops-switch button svg { display: none; }
+  .has-ops .fleet-map-screen, .has-ops .fleet-map-zoom { display: none; }
+  .has-ops .ops-drawer { max-height: min(48dvh, calc(100% - var(--panel-top) - var(--map-bottom) - 40px)); }
+  .has-ops.has-replay .ops-drawer { max-height: calc(100% - var(--panel-top) - var(--map-bottom) - 170px); }
+  .has-ops.has-replay .fleet-map-visible-area { top: 60%; bottom: 24%; }
+}

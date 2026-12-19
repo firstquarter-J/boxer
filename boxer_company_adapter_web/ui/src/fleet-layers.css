@@ -1,0 +1,40 @@
+.fleet-map-marker.critical { --marker-fill: #b82342; --marker-ink: #fff; }
+.fleet-map-marker.updating { --marker-fill: #1c58aa; --marker-ink: #fff; }
+.fleet-map-marker.servicing { --marker-fill: #7041ad; --marker-ink: #fff; }
+.fleet-map-marker.measured { --marker-ink: #fff; }
+.fleet-map-marker:is(.critical, .updating, .servicing, .measured):not(:hover, [aria-pressed="true"]) {
+  border-color: white;
+  box-shadow: 0 0 0 3px #1430581c, 0 3px 9px #0a263c5e;
+}
+.fleet-map-marker.pulse::after {
+  content: ""; position: absolute; inset: -5px; border-radius: inherit;
+  pointer-events: none; border: 2px solid var(--marker-fill);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .fleet-map-marker.pulse::after { animation: fleet-signal 1.55s ease-out 3; }
+  @keyframes fleet-signal {
+    0% { transform: scale(.84); opacity: 1; }
+    100% { transform: scale(1.52); opacity: 0; }
+  }
+}
+
+/* 직선 경로와 방문 순번이 기존 핀 선택과 지도 이동을 가로막지 않는다. */
+.fleet-map-trip { position: absolute; inset: 0; pointer-events: none; }
+.fleet-map-trip span {
+  position: absolute; z-index: 2; transform: translate(3px, 4px);
+  display: grid; place-items: center; min-width: 21px; height: 21px; padding: 0 5px;
+  background: #2947a5; color: white; border: 1.5px solid white; border-radius: 12px;
+  font: 750 11px/1 system-ui, sans-serif; font-variant-numeric: tabular-nums;
+  white-space: nowrap; box-shadow: 0 1px 4px #13294f65;
+}
+.fleet-map-trip span:first-of-type { background: #183a56; }
+
+.fleet-prospect {
+  position: absolute; z-index: 4; pointer-events: none; transform: translate(-50%, -50%) rotate(45deg);
+  width: 18px; height: 18px; border: 2px solid white; background: #863f14; box-shadow: 0 2px 5px #13294f65;
+}
+.fleet-prospect span {
+  position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%) rotate(-45deg) translateY(-34px);
+  background: #743713; color: white; border-radius: 8px; padding: 6px 10px;
+  white-space: nowrap; font-size: 12px; font-weight: 700; max-width: min(65vw, 280px); overflow: hidden; text-overflow: ellipsis;
+}

@@ -103,7 +103,7 @@ function Console({session, onSessionError}: {
         {view === "fleet" && selection && <Chat {...chatProps} compact/>}
       </Fleet>
       {view === "map" && <Suspense fallback={<p className="loading-caption" role="status">운영 지도 불러오는 중</p>}>
-        <FleetMap onOpenDevice={openDevice} onSessionError={onSessionError}/>
+        <FleetMap csrf={session.csrfToken ?? ""} onOpenDevice={openDevice} onSessionError={onSessionError}/>
       </Suspense>}
       {view === "chat" && <div className="chat-page">
         <header className="page-heading">

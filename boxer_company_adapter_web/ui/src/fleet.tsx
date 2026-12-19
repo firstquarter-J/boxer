@@ -19,6 +19,7 @@ const sources: Record<string, string> = {
   notifications: "최근 이벤트",
   led: "LED 점검",
   recordings: "녹화 기록",
+  baseline: "평균 녹화량", weekly: "주간 알림", updates: "업데이트", history: "과거 관측",
 };
 
 export function unavailableSources(errors: string[]) {
