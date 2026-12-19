@@ -9,6 +9,21 @@ from boxer_company.devices import fleet_metrics
 from boxer_company.recordings import device_summary
 
 
+def test_missing_time_index_does_not_report_zero_recordings(monkeypatch):
+    monkeypatch.setenv("BOXER_COMPANY_COUNTRY", "id")
+    monkeypatch.setenv("BOXER_COMPANY_TIMEZONE", "Asia/Jakarta")
+    monkeypatch.setenv("AWS_REGION", "ap-southeast-3")
+    monkeypatch.setattr(device_summary.settings, "DB_QUERY_ENABLED", True)
+    db = MagicMock()
+    monkeypatch.setattr(device_summary, "_create_db_connection", lambda _: db)
+    cursor = db.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = None
+    now = datetime(2026, 12, 20, tzinfo=UTC)
+    assert device_summary.load_device_recording_summaries([1], now.date()) == {}
+    assert device_summary.load_recording_baselines([1], now) == {}
+    cursor.fetchall.assert_not_called()
+
+
 def test_us_recordings_compare_local_clock_across_dst_and_keep_zero(monkeypatch):
     monkeypatch.setenv("BOXER_COMPANY_COUNTRY", "us")
     monkeypatch.setenv("BOXER_COMPANY_TIMEZONE", "America/Los_Angeles")
