@@ -1,17 +1,22 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import json
 import os
-from pathlib import Path
 import re
 import stat
 import tempfile
-from typing import Any, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Mapping
 from urllib.parse import urlsplit
 
-from boxer_company.config.deployment import load_deployment_profile, validate_deployment_settings
+from boxer_company.config.deployment import (
+    load_deployment_profile,
+    validate_deployment_settings,
+)
 
+if TYPE_CHECKING:
+    from boxer_company_api.transport.auth import CallerPrincipal
 
 _DEFAULT_HOST = "127.0.0.1"
 _DEFAULT_PORT = 8010
@@ -56,6 +61,11 @@ _CAPABILITY_PATTERN = re.compile(
 )
 _ALLOWED_CHANNELS = frozenset({"slack", "web", "api"})
 _REQUIRED_TURN_CAPABILITY = "assistant.turn.read"
+_DASHBOARD_CAPABILITY = "assistant.dashboard.read"
+_WEB_READ_CAPABILITIES = {
+    "kr": frozenset({_REQUIRED_TURN_CAPABILITY, _DASHBOARD_CAPABILITY}),
+    "us": frozenset({_DASHBOARD_CAPABILITY}),
+}
 _SCHEDULER_AUTOMATION_SLACK_CAPABILITIES = frozenset(
     {
         "assistant.turn.read",
@@ -95,6 +105,16 @@ class CompanyApiCallerSettings:
     capabilities: frozenset[str]
 
 
+def is_company_web_read_caller(
+    caller: CompanyApiCallerSettings | CallerPrincipal, *, country: str,
+) -> bool:
+    # 기동 시 호출자 등록과 요청별 판정 모두 단일 조직, 웹 전용 권한을 요구한다.
+    return (
+        caller.channels == {"web"} and len(caller.tenant_ids) == 1
+        and "*" not in caller.tenant_ids and caller.capabilities == _WEB_READ_CAPABILITIES.get(country)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class CompanyApiSettings:
     host: str
@@ -116,6 +136,7 @@ class CompanyApiSettings:
     operations_enabled: bool = True
     natural_language_read_enabled: bool = False
     dashboard_enabled: bool = False
+    fleet_history_path: str = ""
     request_log_enabled: bool = False
     request_log_path: str = _DEFAULT_REQUEST_LOG_SQLITE_PATH
     # 운영 점검이 reporter flag의 resolved 집합을 원문 env 없이 볼 수 있게
@@ -164,6 +185,7 @@ def load_company_api_settings(
         "natural_language_read_enabled": str(
             source.get("BOXER_COMPANY_NATURAL_LANGUAGE_READ_ENABLED", "false")
         ).strip().lower() in _TRUE_VALUES,
+        "fleet_history_path": str(source.get("BOXER_COMPANY_API_FLEET_HISTORY_PATH", "")).strip(),
         "dashboard_enabled": str(
             source.get("BOXER_COMPANY_API_DASHBOARD_ENABLED", "")
         ).strip().lower() in _TRUE_VALUES,
@@ -253,7 +275,7 @@ def load_company_api_settings(
 
     try:
         parsed = json.loads(raw_registry)
-        callers = _parse_caller_registry(parsed)
+        callers = _parse_caller_registry(parsed, country=deployment_options["deployment_country"])
     except (TypeError, ValueError, json.JSONDecodeError):
         return CompanyApiSettings(
             host=host,
@@ -1065,6 +1087,8 @@ def _secure_json_object_file(path: Path) -> bool:
 
 def _parse_caller_registry(
     payload: Any,
+    *,
+    country: str,
 ) -> tuple[CompanyApiCallerSettings, ...]:
     if not isinstance(payload, list) or not payload:
         raise ValueError("caller registry must be a non-empty list")
@@ -1074,6 +1098,12 @@ def _parse_caller_registry(
     tokens: set[str] = set()
     for item in payload:
         caller = _parse_caller(item)
+        # 지도 권한은 등록 시점부터 요청 검사와 동일한 국가별 계약을 적용한다.
+        if _DASHBOARD_CAPABILITY in caller.capabilities:
+            if not is_company_web_read_caller(caller, country=country):
+                raise ValueError("invalid dashboard caller scope")
+        elif _REQUIRED_TURN_CAPABILITY not in caller.capabilities:
+            raise ValueError("caller lacks the required turn capability")
         if caller.caller_id in caller_ids or caller.token in tokens:
             raise ValueError("caller registry contains a duplicate")
         caller_ids.add(caller.caller_id)
@@ -1170,8 +1200,6 @@ def _parse_caller(payload: Any) -> CompanyApiCallerSettings:
         payload.get("capabilities"),
         pattern=_CAPABILITY_PATTERN,
     )
-    if _REQUIRED_TURN_CAPABILITY not in capabilities:
-        raise ValueError("caller lacks the required turn capability")
     return CompanyApiCallerSettings(
         caller_id=caller_id,
         token=token,

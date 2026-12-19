@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 
 from boxer_company_api.assistant.schemas import AssistantTurnInput
-from boxer_company_api.config.settings import CompanyApiCallerSettings
+from boxer_company_api.config.settings import is_company_web_read_caller
 from boxer_company_api.transport.auth import CallerPrincipal
 from boxer_company_api.transport.problems import CompanyApiProblem
 
@@ -23,8 +23,6 @@ _CHANNEL_CONTEXT_SOURCES = {
     "api": frozenset(),
 }
 _TURN_CAPABILITY = "assistant.turn.read"
-_DASHBOARD_CAPABILITY = "assistant.dashboard.read"
-_WEB_READ_CAPABILITIES = frozenset({_TURN_CAPABILITY, _DASHBOARD_CAPABILITY})
 _DEVICE_PROBE_CAPABILITY = "assistant.device.probe"
 _DEVICE_SSH_OPEN_CAPABILITY = "assistant.device.ssh.open"
 _OPERATION_EXECUTE_CAPABILITY = "assistant.operation.execute"
@@ -142,16 +140,6 @@ def authorize_turn(
     return principal
 
 
-def is_company_web_read_caller(caller: CompanyApiCallerSettings | CallerPrincipal) -> bool:
-    # 사내 웹 token은 한 조직에 묶고 Slack과 실행 권한을 함께 등록할 수 없다.
-    return (
-        caller.channels == frozenset({"web"})
-        and len(caller.tenant_ids) == 1
-        and "*" not in caller.tenant_ids
-        and caller.capabilities == _WEB_READ_CAPABILITIES
-    )
-
-
 def authorize_web_read(
     principal: CallerPrincipal,
     tenant_id: str,
@@ -160,11 +148,12 @@ def authorize_web_read(
     *,
     country: str | None,
     request_id: str,
+    deployment_country: str = "kr",
 ) -> None:
     # 장비 조회와 대화 모두 요청 진입 시 인증한 호출자를 같은 범위로 검증한다.
     if (
-        country != "kr"
-        or not is_company_web_read_caller(principal)
+        country != deployment_country
+        or not is_company_web_read_caller(principal, country=deployment_country)
         or capability not in principal.capabilities
         or tenant_id not in principal.tenant_ids
         or not actor_id

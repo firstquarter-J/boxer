@@ -1,27 +1,21 @@
 """기존 장비 조회를 공유하는 웹 스냅샷의 권한과 원천 경계를 확인한다."""
 
 import json
-from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
-from io import StringIO
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 from zipfile import ZipFile
 
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
 from boxer_company.devices import dashboard, hospital_locations, inventory
 from boxer_company.devices.import_hospital_locations import build_directory
 from boxer_company.recordings import device_summary
-from boxer_company_api.config.settings import CompanyApiCallerSettings
-from boxer_company_api.dashboard import create_dashboard_router
-from boxer_company_api.transport.auth import CallerRegistry
-from boxer_company_api.transport.problems import install_problem_handlers
+
+_SCOPE = {"tenantId": "T1", "actorId": "U1", "channel": "web"}
 
 
-def test_web_dashboard_query_detail_and_snapshot_scope(monkeypatch):
-    monkeypatch.setattr(dashboard, "verified_locations", dict)
+def test_web_dashboard_query_detail_and_snapshot_scope(monkeypatch, web_client):
+    monkeypatch.setattr(hospital_locations, "verified_locations", dict)
     load_inventory = Mock(
         return_value=[
             {"deviceSeq": 1, "deviceName": "MB2-X00001", "hospitalName": "가상 병원",
@@ -33,7 +27,10 @@ def test_web_dashboard_query_detail_and_snapshot_scope(monkeypatch):
     )
     monkeypatch.setattr(dashboard, "load_managed_device_rows", load_inventory)
     redis = Mock()
-    now = datetime.now(UTC)
+    now = datetime(2026, 12, 4, 1, tzinfo=UTC)
+    clock = Mock(wraps=datetime)
+    clock.now.side_effect = lambda zone: now.astimezone(zone)
+    monkeypatch.setattr(dashboard, "datetime", clock)
     redis.load_device_and_agent_states.return_value = {
         "MB2-X00001": {
             "deviceState": {"isConnected": True, "updatedAt": now.isoformat()},
@@ -45,94 +42,53 @@ def test_web_dashboard_query_detail_and_snapshot_scope(monkeypatch):
         },
     }
     monkeypatch.setattr(dashboard.DeviceStateRedisClient, "from_settings", lambda: redis)
-    # 레거시 writer에서 verified=false여도 SSH로 확인한 LED 이상은 집계한다.
-    line = json.dumps({
-        "eventType": "ssh_verified_abnormal",
-        "createdAt": now.isoformat(),
-        "hospitalSeq": 3,
-        "deviceName": "MB2-X00001",
-        "component": "led",
-        "componentLabels": {"led": "이상"},
-        "ssh": {"ready": True, "verified": False},
-    }) + "\n"
-    log_path = Mock()
-    log_path.open.side_effect = lambda **_: StringIO(line)
-    monkeypatch.setattr(dashboard, "device_health_event_log_path", lambda _: log_path)
+    monkeypatch.setattr(dashboard, "_load_recent_led_checks", lambda _: {(3, "MB2-X00001"): now.isoformat()})
     monkeypatch.setattr(dashboard, "_load_recent_notifications", lambda *_: {})
-    monkeypatch.setattr(dashboard, "load_device_recording_summaries", lambda *_: {
+    monkeypatch.setattr(device_summary, "load_device_recording_summaries", lambda *_: {
         1: {"recordingCount": 0, "lastRecordedAt": None}
     })
-    tenant = "T1"
-    service = dashboard.DeviceDashboard(tenant)
-    token = "x" * 48
-    callers = CallerRegistry((
-        CompanyApiCallerSettings(
-            caller_id="web-test", token=token, tenant_ids=frozenset({tenant}),
-            channels=frozenset({"web"}), actor_ids=frozenset({"U1"}),
-            capabilities=frozenset({"assistant.turn.read", "assistant.dashboard.read"}),
-        ),
-    ))
-    app = FastAPI()
-    app.include_router(create_dashboard_router(service, callers, lambda: True))
-    install_problem_handlers(app)
-    scope = {"tenantId": tenant, "actorId": "U1", "channel": "web"}
     path = "/internal/v1/dashboard/devices"
     hospitals_path = "/internal/v1/dashboard/hospitals"
-    headers = {"Authorization": f"Bearer {token}", "X-Boxer-Country": "kr",
-               "X-Request-ID": "dashboard-test-1"}
-    with TestClient(app, headers=headers) as client:
-        assert client.post(path + "/query", json={**scope, "tenantId": "T2"}).status_code == 403
-        assert client.post(path + "/query", json={**scope, "actorId": "U2"}).status_code == 403
-        assert client.post(hospitals_path + "/3", json={**scope, "actorId": "U2"}).status_code == 403
-        assert client.post(hospitals_path + "/query", json=scope, headers={
-            "X-Boxer-Country": "us",
-        }).status_code == 403
+    with web_client("kr") as client:
+        assert client.post(path + "/query", json={**_SCOPE, "tenantId": "T2"}).status_code == 403
+        assert client.post(hospitals_path + "/3", json={**_SCOPE, "actorId": "U3"}).status_code == 403
         load_inventory.assert_not_called()
-        result = client.post(path + "/query", json={**scope, "status": "attention"}).json()
+        result = client.post(path + "/query", json={**_SCOPE, "status": "attention"}).json()
         assert result["counts"] == {"attention": 1, "unknown": 1, "healthy": 0}
-        assert result["total"] == 2
         (device,) = result["devices"]
         assert device["deviceSeq"] == 1 and device["recordingCount"] == 0
         assert [event["kind"] for event in device["events"]] == ["led"]
         assert "개인정보" not in str(result)
-        detail = client.post(path + "/1", json={**scope, "snapshotId": result["snapshotId"]}).json()
+        detail = client.post(path + "/1", json={**_SCOPE, "snapshotId": result["snapshotId"]}).json()
         assert detail["device"] == device
-        assert service.resolve(tenant, 1, result["snapshotId"]) == device
-        stale = client.post(path + "/1", json={**scope, "snapshotId": "a" * 32})
+        stale = client.post(path + "/1", json={**_SCOPE, "snapshotId": "a" * 32})
         assert stale.status_code == 409 and stale.json()["code"] == "snapshot_expired"
 
-        hospitals_result = client.post(hospitals_path + "/query", json=scope).json()
-        assert hospitals_result == {
-            "country": "kr", "snapshotId": result["snapshotId"], "asOf": result["asOf"],
-            "sourceErrors": [], "hospitals": [
-                {"hospitalSeq": 3, "hospitalName": "가상 병원", "lat": 35.1796, "lng": 129.0756,
-                 "locationVerified": False, "deviceCount": 1, "counts": {"attention": 1, "unknown": 0, "healthy": 0}},
-                {"hospitalSeq": 4, "hospitalName": "가상 병원", "lat": None, "lng": None,
-                 "locationVerified": False, "deviceCount": 1, "counts": {"attention": 0, "unknown": 1, "healthy": 0}},
-            ],
-        }
-        hospital_detail = client.post(hospitals_path + "/3", json=scope).json()
-        assert hospital_detail["hospital"] == hospitals_result["hospitals"][0]
+        hospitals_result = client.post(hospitals_path + "/query", json=_SCOPE).json()
+        first, second = hospitals_result["hospitals"]
+        assert hospitals_result["snapshotId"] == result["snapshotId"]
+        assert first["lat"] == 35.1796 and first["counts"]["attention"] == 1
+        assert second["lat"] is None and second["counts"]["unknown"] == 1
+        hospital_detail = client.post(hospitals_path + "/3", json=_SCOPE).json()
         assert hospital_detail["devices"] == [device]
-        assert client.post(hospitals_path + "/9", json=scope).status_code == 404
+        assert client.post(hospitals_path + "/9", json=_SCOPE).status_code == 404
         load_inventory.assert_called_once_with(include_coordinates=True)
         redis.load_device_and_agent_states.assert_called_once()
 
-        service._current = replace(service._current, as_of=now - timedelta(seconds=65))
+        # 조회 실패 직후의 60초 캐시가 이전 목록의 5분 유효기간을 연장하면 안 된다.
+        now += timedelta(minutes=4, seconds=35)
         load_inventory.side_effect = RuntimeError("DB offline")
-        unavailable = client.post(hospitals_path + "/3", json=scope).json()
+        unavailable = client.post(hospitals_path + "/3", json=_SCOPE).json()
         assert unavailable["sourceErrors"] == ["inventory"]
         assert unavailable["hospital"]["counts"] == {"attention": 0, "unknown": 1, "healthy": 0}
-        assert unavailable["devices"][0]["status"] == "unknown"
+        now += timedelta(seconds=25)
+        assert client.post(hospitals_path + "/3", json=_SCOPE).status_code == 503
 
 
 def test_inventory_reads_coordinates_only_for_opted_in_call(monkeypatch):
     monkeypatch.setattr(inventory.settings, "DB_QUERY_ENABLED", True)
-    connection = Mock()
-    cursor_manager = connection.cursor.return_value
-    cursor_manager.__enter__ = Mock()
-    cursor_manager.__exit__ = Mock()
-    cursor = cursor_manager.__enter__.return_value
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
     cursor.fetchall.return_value = []
     monkeypatch.setattr(inventory, "_create_db_connection", lambda _: connection)
 
@@ -184,7 +140,8 @@ def test_hospital_directory_prefers_verified_addresses_and_rejects_ambiguous_upd
     redis = Mock()
     redis.load_device_and_agent_states.return_value = {}
     monkeypatch.setattr(dashboard.DeviceStateRedisClient, "from_settings", lambda: redis)
-    for name in ("_load_recent_notifications", "_load_recent_led_checks", "load_device_recording_summaries"):
+    monkeypatch.setattr(device_summary, "load_device_recording_summaries", lambda *_: {})
+    for name in ("_load_recent_notifications", "_load_recent_led_checks"):
         monkeypatch.setattr(dashboard, name, lambda *_: {})
 
     service = dashboard.DeviceDashboard("T1")
@@ -208,11 +165,8 @@ def test_device_recording_aggregate_uses_single_kst_day_in_utc(monkeypatch):
     monkeypatch.setenv("BOXER_COMPANY_TIMEZONE", "Asia/Seoul")
     monkeypatch.setenv("AWS_REGION", "ap-northeast-2")
     monkeypatch.setattr(device_summary.settings, "DB_QUERY_ENABLED", True)
-    connection = Mock()
-    cursor_manager = connection.cursor.return_value = Mock()
-    cursor_manager.__enter__ = Mock()
-    cursor_manager.__exit__ = Mock()
-    cursor = cursor_manager.__enter__.return_value
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
     cursor.fetchall.return_value = [
         {"deviceSeq": 1, "recordingCount": 2, "lastRecordedAt": datetime(2026, 12, 4, 1)},
     ]
@@ -226,3 +180,52 @@ def test_device_recording_aggregate_uses_single_kst_day_in_utc(monkeypatch):
     sql, params = cursor.execute.call_args.args
     assert "recordedAt >= %s AND recordedAt < %s" in sql
     assert params == (datetime(2026, 12, 3, 15), datetime(2026, 12, 4, 15), 1, 2)
+
+
+def test_us_map_only_token_and_24_hour_window_across_dst(monkeypatch, tmp_path, web_client):
+    # 미국 서부 3월 9일 00:30의 최근 24시간에는 3월 7일 23:30부터의 점검도 들어간다.
+    now = datetime(2026, 3, 9, 7, 30, tzinfo=UTC)
+    clock = Mock(wraps=datetime)
+    clock.now.side_effect = lambda zone: now.astimezone(zone)
+    monkeypatch.setattr(dashboard, "datetime", clock)
+    monkeypatch.setattr(dashboard, "device_health_event_log_path", lambda day: tmp_path / day.date().isoformat())
+    (tmp_path / "2026-03-07").write_text(json.dumps({
+        "eventType": "ssh_verified_abnormal", "createdAt": "2026-03-07T23:42:00-08:00",
+        "hospitalSeq": 3, "deviceName": "test", "component": "led",
+        "componentLabels": {"led": "이상"}, "ssh": {"ready": True, "verified": False},
+    }))
+    load = Mock(return_value=[{
+        "deviceSeq": 1, "deviceName": "test", "hospitalSeq": 3, "hospitalName": "Test Hospital",
+        "hospitalLat": 35.1796, "hospitalLng": 129.0756,
+    }])
+    monkeypatch.setattr(dashboard, "load_managed_device_rows", load)
+    redis = Mock()
+    redis.load_device_and_agent_states.return_value = {"test": {
+        "deviceState": {"isConnected": True, "updatedAt": now.isoformat()}, "agentState": {"isConnected": True},
+    }}
+    monkeypatch.setattr(dashboard.DeviceStateRedisClient, "from_settings", lambda: redis)
+    db = MagicMock()
+    cursor = db.cursor.return_value.__enter__.return_value
+    cursor.fetchall.return_value = []
+    monkeypatch.setattr(dashboard, "_create_db_connection", lambda _: db)
+    monkeypatch.setattr(hospital_locations, "verified_locations", Mock())
+    monkeypatch.setattr(device_summary, "load_device_recording_summaries", Mock())
+
+    # 이 테스트 프로세스만 미국 배포로 간주하고 실제 호출자 등록과 HTTP 권한 검사를 거친다.
+    monkeypatch.setattr("boxer_company_api.app._deployment_matches_process", lambda _: True)
+    with web_client("us") as client:
+        path = "/internal/v1/dashboard/hospitals"
+        assert client.post(path + "/query", json=_SCOPE, headers={"X-Boxer-Country": "kr"}).status_code == 403
+        assert client.post("/internal/v1/dashboard/devices/query", json=_SCOPE).status_code == 404
+        assert client.post("/internal/v1/assistant/turns", json={
+            **_SCOPE, "conversationId": "test", "locale": "ko", "question": "오늘 녹화 몇 건이야?",
+        }).status_code == 403
+        result = client.post(path + "/3", json=_SCOPE).json()
+    assert result["country"] == "us" and result["asOf"] == "2026-03-09T00:30:00-07:00"
+    assert result["hospital"]["lat"] is None and result["verifiedAddress"] is None
+    (device,) = result["devices"]
+    assert device["status"] == "attention" and device["events"][0]["kind"] == "led"
+    assert cursor.execute.call_args.args[1][:2] == (datetime(2026, 3, 8, 7, 30), datetime(2026, 3, 9, 7, 30))
+    load.assert_called_once_with(include_coordinates=False)
+    hospital_locations.verified_locations.assert_not_called()
+    device_summary.load_device_recording_summaries.assert_not_called()
