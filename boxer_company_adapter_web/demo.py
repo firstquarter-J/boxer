@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
+from datetime import datetime, timedelta
 
 import httpx
 
+from boxer_company.devices.fleet_query import interpret
+
 _AS_OF = "2026-12-04T15:00:00+09:00"
+_END = datetime.fromisoformat(_AS_OF)
+_START = _END - timedelta(days=1)
 _TODAY = _AS_OF[:10]
 _YESTERDAY = "2026-12-03"
 _SNAPSHOT = "demo-20261204"
@@ -20,12 +26,19 @@ _EVENTS = {
     1: [{"kind": "capture_board", "occurredAt": f"{_TODAY}T14:25:14+09:00"}],
     2: [{"kind": "led_missing", "occurredAt": f"{_TODAY}T13:55:21+09:00"}],
     3: [{"kind": "recording", "occurredAt": f"{_TODAY}T11:44:06+09:00"}],
+    9: [{"kind": "captureboard", "occurredAt": f"{_TODAY}T14:48:00+09:00"}],
 }
 _RECORDINGS = {
     _TODAY: ((1, "10:20:31"), (2, "12:05:28"), (1, "10:05:12"), (0, None),
-             (3, "13:12:26"), (7, "14:21:10"), (2, "09:36:31"), (4, "11:53:15")),
+             (3, "13:12:26"), (7, "14:21:10"), (2, "09:36:31"), (4, "11:53:15"),
+             (0, None), (1, "10:15:41"), (15, "14:55:34")),
     _YESTERDAY: ((1, "09:40:31"), (0, None), (2, "12:05:37"), (1, "09:12:10"),
-                 (3, "12:06:35"), (4, "13:25:44"), (3, "11:35:14"), (2, "10:39:01")),
+                 (3, "12:06:35"), (4, "13:25:44"), (3, "11:35:14"), (2, "10:39:01"),
+                 (10, "13:56:07"), (8, "14:26:02"), (12, "14:51:20")),
+}
+_REGIONS = {
+    "kr": ("서울 용산구", "부산 부산진구", "대구 중구", "대전 서구", "서울 중구", "서울 마포구", "서울 강남구"),
+    "us": ("로스앤젤레스", "뉴욕"), "id": ("자카르타", "수라바야"), "vn": ("하노이", "호찌민"),
 }
 # 번호와 예시 좌표는 국가별로 관리한다. 해외 병원의 모의 장비 상태는 좌표 뒤에 방 순서대로 둔다.
 _MAP_HOSPITALS = {
@@ -34,6 +47,9 @@ _MAP_HOSPITALS = {
         (2, "한별여성병원", 35.1595, 129.0554),
         (3, "푸른산부인과", 35.8714, 128.6014),
         (4, "온빛여성병원", 36.3504, 127.3845),
+        (5, "서울늘봄 데모병원", 37.5637, 126.9864),
+        (6, "마포햇살 데모병원", 37.5492, 126.9484),
+        (7, "강남별빛 데모병원", 37.4994, 127.0328),
     ),
     "us": (
         (1, "로스앤젤레스 데모 클리닉", 34.0522, -118.2437, "healthy", "attention"),
@@ -67,13 +83,17 @@ def _build_devices() -> list[dict]:
         (6, 3, "1진료실", "healthy", "14:59:44", None),
         (7, 2, "2진료실", "healthy", "14:59:51", None),
         (8, 4, "1진료실", "healthy", "14:59:53", None),
+        (9, 5, "1진료실", "attention", "14:59:19", "연결 끊김 보고"),
+        (10, 6, "2진료실", "attention", "14:59:39", "연결 끊김 보고"),
+        (11, 7, "1진료실", "healthy", "14:59:48", None),
     )
     values = []
     for seq, hospital, room, status, reported, reason in rows:
         count, last = _recordings(seq, _TODAY)
         values.append({
             "deviceSeq": seq, "deviceName": f"MB2-X{seq:05d}", "hospitalName": names[hospital],
-            "roomName": room, "version": "2.11.317", "status": status, "reason": reason or _REASONS[status],
+            "roomName": room, "version": "2.11.321" if seq == 11 else "2.11.317",
+            "status": status, "reason": reason or _REASONS[status],
             "lastReportedAt": f"{_TODAY}T{reported}+09:00", "recordingCount": count,
             "lastRecordedAt": last, "events": _EVENTS.get(seq, []),
         })
@@ -90,21 +110,88 @@ def _counts(devices: list[dict]) -> dict[str, int]:
     return counts
 
 
-def _map_response(country: str, path: str) -> httpx.Response:
+def _recordings_until(seq: int, moment: datetime) -> int:
+    # 예시의 하루 합계와 마지막 녹화 시각은 그대로 두고 그 이전 녹화만 오전 9시부터 분산한다.
+    total, last = _recordings(seq, moment.date().isoformat())
+    if last is None or moment >= datetime.fromisoformat(last):
+        return total
+    start = moment.replace(hour=9, minute=0)
+    if moment < start or total == 1:
+        return 0
+    elapsed = (moment - start) / (datetime.fromisoformat(last) - start)
+    return 1 + int((total - 1) * elapsed)
+
+
+def _map_metrics(country: str, seq: int, devices: list[dict], moment: datetime) -> dict:
+    kr = country == "kr"
+    stamp = moment.isoformat()
+    offline = {5: f"{_TODAY}T14:56:00+09:00", 6: f"{_TODAY}T14:58:00+09:00"}.get(seq) if kr else None
+    since = None
+    versions = {}
+    for device in devices:
+        if device["status"] == "attention":
+            start = (device["events"][0]["occurredAt"] if device["events"]
+                     else offline or f"{_TODAY}T14:52:00+09:00")
+            if stamp < start:
+                device["status"] = "healthy"
+            else:
+                since = min(since or start, start)
+        if kr and device["deviceSeq"] == 11 and stamp < f"{_TODAY}T14:10:00+09:00":
+            device["version"] = "2.11.317"
+        version = versions.setdefault(device["version"], {"count": 0, "attention": 0, "unknown": 0})
+        version["count"] += 1
+        version["unknown"] += int(device["status"] == "unknown")
+        version["attention"] += int(device["status"] == "attention")
+
+    alerts = Counter()
+    if kr and seq in (1, 5):
+        # 이번 주 이전 발생분과 오늘의 신규 이벤트를 구분한다.
+        alerts["captureboard"] = (2 if seq == 1 else 1) + int(bool(since))
+    elif kr and seq == 3 and since:
+        alerts["recording"] = 1
+    elif not kr and since:
+        alerts["captureboard"] = 1
+    updates = {}
+    if kr and seq == 7 and stamp >= f"{_TODAY}T14:10:00+09:00":
+        updates["success"] = 1
+        versions["2.11.321"]["changed"] = 1
+    if kr and seq in (4, 5, 6) and stamp >= f"{_TODAY}T14:57:00+09:00":
+        updates["failed" if seq == 5 else "requested"] = 1
+    return {
+        "region": _REGIONS[country][seq - 1], "contract": ("free" if seq % 2 else "paid") if kr else None,
+        "recordings": sum(_recordings_until(row["deviceSeq"], moment) for row in devices) if kr else None,
+        "baseline": max(0, min(9, moment.hour - 9)) * 1.5 if kr else None,
+        "openNow": 9 <= moment.hour < 18 if kr else None,
+        "versions": versions, "alerts": dict(alerts), "attentionSince": since,
+        "disconnected": int(offline is not None and stamp >= offline),
+        "offlineSince": offline if offline and stamp >= offline else None,
+        "updates": updates, "added": int(kr and seq == 7), "removed": int(kr and seq == 2),
+    }
+
+
+def _map_response(country: str, path: str, at: str | None = None) -> httpx.Response:
     rows = _MAP_HOSPITALS.get(country, ())
     if not rows:
         return httpx.Response(404, json={"code": "not_found"})
+    moment = _END
+    if at is not None:
+        requested = datetime.fromisoformat(at)
+        if not requested.tzinfo or requested < _START or requested > _END:
+            return httpx.Response(404, json={"code": "not_found"})
+        moment = requested.astimezone(_END.tzinfo).replace(second=0, microsecond=0)
+    snapshot = _SNAPSHOT if country == "kr" else f"{_SNAPSHOT}-{country}"
     base = {
         "country": country,
         # 한국 지도 장비를 선택하면 기존 장비와 같은 스냅샷으로 대화를 연다.
-        "snapshotId": _SNAPSHOT if country == "kr" else f"{_SNAPSHOT}-{country}",
-        "asOf": _AS_OF,
+        "snapshotId": snapshot if at is None else f"{snapshot}-{int(moment.timestamp())}",
+        "asOf": moment.isoformat(), "historyStart": _START.isoformat(), "historyEnd": _AS_OF,
         "sourceErrors": [],
     }
     hospitals = []
     for seq, name, lat, lng, *states in rows:
         if country == "kr":
-            devices = [device for device in _DEVICES if device["hospitalName"] == name]
+            # 재생용 상태 변경이 이후 실시간 조회나 대화에 남지 않도록 사본에서만 계산한다.
+            devices = [device.copy() for device in _DEVICES if device["hospitalName"] == name]
         else:
             devices = []
             for room, status in enumerate(states, start=1):
@@ -115,10 +202,11 @@ def _map_response(country: str, path: str) -> httpx.Response:
                     "status": status, "reason": _REASONS[status],
                     "lastReportedAt": _AS_OF if status != "unknown" else None, "events": [],
                 })
+        metrics = _map_metrics(country, seq, devices, moment)
         hospital = {
             "hospitalSeq": seq, "hospitalName": name, "lat": lat, "lng": lng,
             "deviceCount": len(devices),
-            "counts": _counts(devices),
+            "counts": _counts(devices), "metrics": metrics,
         }
         if path.endswith(f"/{seq}"):
             return httpx.Response(200, json={**base, "hospital": hospital, "devices": devices})
@@ -142,7 +230,9 @@ class DemoCompanyApi:
         if snapshot and snapshot != _SNAPSHOT:
             return httpx.Response(409, json={"code": "snapshot_expired"})
         if path.startswith("/internal/v1/dashboard/hospitals/"):
-            return _map_response(request.headers["X-Boxer-Country"], path)
+            if body.get("mapQuestion"):
+                return httpx.Response(200, json=interpret(body["mapQuestion"]))
+            return _map_response(request.headers["X-Boxer-Country"], path, body.get("at"))
 
         base = {
             "snapshotId": _SNAPSHOT, "asOf": _AS_OF, "sourceErrors": [],
