@@ -7,6 +7,8 @@ from typing import TypedDict
 from boxer.core import settings
 from boxer.retrieval.connectors.db import _create_db_connection
 from boxer_company.config.deployment import (
+    FLEET_ONLY_COUNTRIES,
+    get_deployment_profile,
     localize_wall_datetime,
     report_local_datetime,
 )
@@ -40,6 +42,17 @@ def _recording_rows(
     connection = _create_db_connection(settings.DB_QUERY_TIMEOUT_SEC)
     try:
         with connection.cursor() as cursor:
+            if get_deployment_profile().country in FLEET_ONLY_COUNTRIES:
+                # 현지 스키마에서 deviceSeq만으로 집계하면 관측할 때마다 녹화 이력 전체를 읽는다.
+                # 시간 범위로 시작하는 인덱스가 없는 동안은 두 집계 모두 미확인으로 반환한다.
+                # 빈 ID 목록으로 반환해야 상위 계층이 장비별 녹화 0건으로 채우지 않는다.
+                cursor.execute(
+                    "SELECT 1 FROM information_schema.statistics "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'recordings' "
+                    "AND SEQ_IN_INDEX = 1 AND COLUMN_NAME = 'recordedAt' AND IS_VISIBLE = 'YES' LIMIT 1"
+                )
+                if not cursor.fetchone():
+                    return (), []
             cursor.execute(
                 f"SELECT deviceSeq, COUNT(*) AS recordingCount{latest} "
                 f"FROM recordings WHERE ({ranges}) "
