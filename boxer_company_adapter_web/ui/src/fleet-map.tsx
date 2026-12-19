@@ -149,7 +149,7 @@ function HospitalPanel({hospital, details, error, onClose, onRetry, onOpenDevice
 }) {
   const summary = details?.hospital ?? hospital;
   const kind = summary.locationKind;
-  // 미국 병원은 검토한 위치와 현재 장비 상태를 함께 표시한다.
+  // 해외 병원은 검토한 위치와 해당 국가의 장비 상태를 함께 표시한다.
   const live = details?.source === "live";
   const historical = hospital.source === "history";
   const address = details?.verifiedAddress || details?.directoryAddress;
@@ -193,7 +193,7 @@ function HospitalPanel({hospital, details, error, onClose, onRetry, onOpenDevice
           </li>)}
         </ul> : <p className="fleet-map-inline-message">등록 장비 없음</p>)}
         {(!live || details.locationUrl) && <div className="fleet-map-directory-info">
-          {!live && !details.sourceErrors.length && <p>해외 장비 실시간 정보 미연결</p>}
+          {!live && <p>{siteLabel(hospital)} 장비 상태 미확인 / 등록 명부 기준</p>}
           {details.locationUrl && <a href={details.locationUrl} target="_blank" rel="noopener noreferrer">
             위치 출처 {details.locationSource?.replace(/ \/ [a-f0-9-]{36}$/i, "")}
           </a>}
@@ -331,7 +331,7 @@ export default function FleetMap({onOpenDevice, onSessionError, csrf}: {
         setHoursOk(result.hoursAvailable);
         if (at === null) setRanges(result.countries.flatMap(c => c.historyStart && c.historyEnd
           ? [{country: c.country, start: Date.parse(c.historyStart), end: rangeEnd(c.historyEnd)}] : []));
-        // 직전 상세 조회 실패 또는 미국 API 장애 때는 같은 기준 시각이어도 다시 시도한다.
+        // 직전 상세 조회 실패 또는 해외 API 장애 때는 같은 기준 시각이어도 다시 시도한다.
         if (retryDetail.current) setDetailRevision((value) => value + 1);
         setFailure("");
       } catch (error) {

@@ -8,16 +8,16 @@ from uuid import uuid4
 import httpx
 from pydantic import BaseModel, Field
 
-from .config import WebSettings
+from .config import OverseasCountry, WebSettings
 from .state import Conversation
 
 TURN_SECONDS = 45
 READ_SECONDS = 30
-US_MAP_SECONDS = 8
+OVERSEAS_MAP_SECONDS = 8
 _Payload = TypeVar("_Payload", bound=BaseModel)
 Outcome = Literal["answered", "no_evidence", "needs_input", "denied", "failed"]
 Status = Literal["unknown", "attention", "healthy"]
-FleetCountry = Literal["kr", "us", "id", "vn"]
+FleetCountry = Literal["kr", OverseasCountry]
 FLEET_COUNTRIES: tuple[FleetCountry, ...] = get_args(FleetCountry)
 
 
@@ -183,14 +183,19 @@ class Turn(BaseModel):
 
 class CompanyApi:
     def __init__(
-        self, settings: WebSettings, client: httpx.AsyncClient, us_client: httpx.AsyncClient | None = None,
+        self, settings: WebSettings, client: httpx.AsyncClient,
+        map_clients: dict[OverseasCountry, httpx.AsyncClient] | None = None,
     ):
         self.settings = settings
         # 세션 시작 시 서버 설정으로만 대상과 토큰을 묶는다. 데모는 모든 국가가 모의 전송을 쓴다.
         primary = (client, settings.api_url, settings.api_token)
         self._clients = dict.fromkeys(FLEET_COUNTRIES if settings.demo else ("kr",), primary)
-        if not settings.demo and settings.us_map_api and us_client is not None:
-            self._clients["us"] = (us_client, settings.us_map_api.url, settings.us_map_api.token)
+        if not settings.demo:
+            for country, api in settings.map_apis.items():
+                # 설정한 국가의 전용 연결이 없으면 한국이나 다른 나라의 인증서로 우회하지 않는다.
+                if not map_clients or country not in map_clients:
+                    raise ValueError(f"{country} 지도 API 연결이 필요합니다.")
+                self._clients[country] = (map_clients[country], api.url, api.token)
 
     @property
     def map_countries(self) -> tuple[FleetCountry, ...]:
@@ -206,8 +211,8 @@ class CompanyApi:
         client, url, token = self._clients[country]
         turns = model is Turn
         timeout = TURN_SECONDS if turns else READ_SECONDS
-        if country == "us":
-            timeout = US_MAP_SECONDS
+        if country != "kr":
+            timeout = OVERSEAS_MAP_SECONDS
         request_id = uuid4().hex
         try:
             async with asyncio.timeout(timeout):

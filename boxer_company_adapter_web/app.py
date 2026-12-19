@@ -137,7 +137,7 @@ def create_app(
     def api_client(ca_file: Path | None, client_pem: Path | None = None) -> httpx.AsyncClient:
         verify = ssl.create_default_context(cafile=ca_file) if ca_file or client_pem else True
         if client_pem:
-            # 미국 지도 전용 클라이언트 인증서와 키는 해당 연결 풀에서만 사용한다.
+            # 해외 지도 전용 클라이언트 인증서와 키는 해당 국가의 연결 풀에서만 사용한다.
             verify.load_cert_chain(client_pem)
         return httpx.AsyncClient(transport=company_transport, trust_env=False, verify=verify)
 
@@ -148,12 +148,11 @@ def create_app(
                 httpx.AsyncClient(transport=slack_transport, trust_env=False, timeout=8)
             )
             company = await stack.enter_async_context(api_client(settings.api_ca_file))
-            us = None
-            if settings.us_map_api and not settings.demo:
-                us = await stack.enter_async_context(
-                    api_client(settings.us_map_api.ca_file, settings.us_map_api.client_pem_file)
-                )
-            app.state.company = CompanyApi(settings, company, us)
+            map_clients = {}
+            if not settings.demo:
+                for country, api in settings.map_apis.items():
+                    map_clients[country] = await stack.enter_async_context(api_client(api.ca_file, api.client_pem_file))
+            app.state.company = CompanyApi(settings, company, map_clients)
             app.state.visits = None
             if settings.demo or settings.visits_path:
                 app.state.visits = VisitBook(settings.visits_path, settings.workspace_id)

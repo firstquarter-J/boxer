@@ -1,10 +1,14 @@
 import asyncio
 import json
+import os
 import time
+from datetime import datetime
 from pathlib import Path
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 from joserfc import jwt
 from joserfc.jwk import RSAKey
@@ -15,8 +19,8 @@ from boxer_company.access.membership import (
 )
 from boxer_company.devices.overseas_locations import build_directory
 from boxer_company_adapter_web.app import create_app
-from boxer_company_adapter_web.company_api import CompanyApi
-from boxer_company_adapter_web.config import MapApiSettings, WebSettings
+from boxer_company_adapter_web.company_api import WebProblem
+from boxer_company_adapter_web.config import WebSettings
 from boxer_company_adapter_web.demo import DemoCompanyApi
 from boxer_company_adapter_web.fleet_map import fleet_countries, fleet_hospital
 
@@ -28,10 +32,14 @@ _WORKSPACE = "TTEST"
 def _build_directory(path: Path):
     reviews = path.with_suffix(".jsonl")
     with reviews.open("w") as out:
-        for country, lat, lng in (("us", 34, -118), ("id", -6, 106), ("vn", 21, 105)):
+        for country, name, lat, lng in (
+            ("us", "로스앤젤레스 데모 클리닉", 34, -118),
+            ("id", "자카르타 데모 클리닉", -6, 106),
+            ("vn", "하노이 데모 클리닉", 21, 105),
+        ):
             print(json.dumps({
                 "country": country, "site_country": country, "hospital_seq": 1,
-                "hospital_name": "로스앤젤레스 데모 클리닉" if country == "us" else country,
+                "hospital_name": name,
                 "fingerprint": "a" * 64, "device_count": 4, "kind": "address", "address": "test " + country,
                 "listed_address": "internal", "lat": lat, "lng": lng, "method": "test",
                 "provider_name": country, "dataset": "test", "address_url": None, "point_url": "https://example.org/",
@@ -103,7 +111,7 @@ def test_slack_login_rejects_other_workspace_and_rechecks_revocation(tmp_path: P
         assert detail["directoryAddress"] == "test us" and detail["devices"] == []
         # 명부 전용 국가는 정상 저장하고, 장비 목록 장애로 이전 병원을 반환한 경우만 거부한다.
         headers = {"Origin": _ORIGIN, "X-CSRF-Token": client.get("/api/session").json()["csrfToken"]}
-        visit = {"hospitalName": "id", "action": "visited", "revision": 0}
+        visit = {"hospitalName": "자카르타 데모 클리닉", "action": "visited", "revision": 0}
         assert client.post("/api/fleet-map/id/hospitals/1/visits", json=visit, headers=headers).status_code == 200
         visit["hospitalName"] = "미래해봄병원"
         assert client.post("/api/fleet-map/kr/hospitals/1/visits", json=visit, headers=headers).status_code == 503
@@ -133,37 +141,71 @@ def test_demo_dialog_is_bound_to_session_and_origin(tmp_path: Path):
         assert client.post(path, json={"question": "그럼 어제는?"}, headers=headers).status_code == 404
 
 
-def test_live_us_map_separates_api_credentials_and_preserves_reviewed_locations(tmp_path: Path):
-    settings = WebSettings(
-        origin=_ORIGIN, workspace_id=_WORKSPACE, ui_path=tmp_path, api_url="https://kr.test",
-        api_token="k" * 48, us_map_api=MapApiSettings("https://us.test", "u" * 48),
-        overseas_locations_path=tmp_path / "locations.sqlite3",
-    )
+def _map_env(tmp_path: Path):
+    env = {
+        "BOXER_BASE_ACCESS_STATE_PATH": str(tmp_path / "access.json"),
+        "BOXER_COMPANY_WEB_ORIGIN": _ORIGIN, "BOXER_COMPANY_WEB_WORKSPACE_ID": _WORKSPACE,
+        "BOXER_COMPANY_WEB_CLIENT_ID": "123.456", "BOXER_COMPANY_WEB_CLIENT_SECRET": "synthetic",
+        "BOXER_COMPANY_WEB_API_URL": "https://kr.test", "BOXER_COMPANY_WEB_API_TOKEN": "k" * 48,
+        "BOXER_COMPANY_WEB_OVERSEAS_LOCATIONS_PATH": str(tmp_path / "locations.sqlite3"),
+    }
+    for country in ("us", "id", "vn"):
+        prefix = f"BOXER_COMPANY_WEB_{country.upper()}_API_"
+        env[prefix + "URL"] = f"https://{country}.test"
+        env[prefix + "TOKEN"] = country[0] * 48
+        for suffix in ("CA_FILE", "CLIENT_PEM_FILE"):
+            path = tmp_path / f"{country}-{suffix}.pem"
+            path.touch()
+            env[prefix + suffix] = str(path)
+    return env
+
+
+def test_map_rejects_incomplete_mtls_and_shared_credentials(tmp_path: Path):
+    env = _map_env(tmp_path)
+    incomplete = {**env, "BOXER_COMPANY_WEB_ID_API_CLIENT_PEM_FILE": ""}
+    with patch.dict(os.environ, incomplete, clear=True), pytest.raises(ValueError, match="ID_API"):
+        WebSettings.from_env()
+    shared = {**env, "BOXER_COMPANY_WEB_VN_API_TOKEN": env["BOXER_COMPANY_WEB_ID_API_TOKEN"]}
+    with patch.dict(os.environ, shared, clear=True), pytest.raises(ValueError, match="국가별"):
+        WebSettings.from_env()
+
+
+def test_live_map_separates_api_credentials_and_preserves_reviewed_locations(tmp_path: Path):
+    with patch.dict(os.environ, _map_env(tmp_path), clear=True):
+        settings = WebSettings.from_env()
     _build_directory(settings.overseas_locations_path)
     demo = DemoCompanyApi()
     failed = None
+    at = None
 
     async def respond(request: httpx.Request):
         country = request.headers["X-Boxer-Country"]
-        assert country in ("us", "kr") and request.url.host == f"{country}.test"
+        assert request.url.host == f"{country}.test"
         assert request.headers["Authorization"] == "Bearer " + country[0] * 48
-        assert json.loads(request.content) == {"tenantId": _WORKSPACE, "actorId": _USER, "channel": "web"}
+        body = {"tenantId": _WORKSPACE, "actorId": _USER, "channel": "web"}
+        if at:
+            body["at"] = at.isoformat()
+        assert json.loads(request.content) == body
         if country == failed:
             return httpx.Response(503)
         return await demo(request)
 
     async def check():
-        nonlocal failed
-        async with (
-            httpx.AsyncClient(transport=httpx.MockTransport(respond)) as kr,
-            httpx.AsyncClient(transport=httpx.MockTransport(respond)) as us,
-        ):
-            company = CompanyApi(settings, kr, us)
+        nonlocal failed, at
+        app = create_app(settings, company_transport=httpx.MockTransport(respond))
+        async with app.router.lifespan_context(app):
+            company = app.state.company
             failed = "kr"
             korea, america, indonesia, vietnam = await fleet_countries(company, _USER)
             assert korea.status == "unavailable" and america.source == "live"
-            assert indonesia.source == vietnam.source == "directory"
-            # 미국 응답은 두 곳이지만 검토한 한 곳만 명부의 좌표와 최신 대수로 표시한다.
+            # 국가별 동일 번호 병원은 해당 명부의 좌표와 해당 API의 장비만 결합한다.
+            for snapshot, lng in ((indonesia, 106), (vietnam, 105)):
+                (site,) = snapshot.hospitals
+                assert snapshot.source == "live" and site.lng == lng
+                detail = await fleet_hospital(company, _USER, snapshot.country, 1)
+                assert detail.hospital == site and detail.devices[0].hospitalName == site.hospitalName
+                with pytest.raises(WebProblem, match="hospital_not_found"):
+                    await fleet_hospital(company, _USER, snapshot.country, 2)
             (clinic,) = america.hospitals
             assert clinic.deviceCount == 2 and clinic.counts.attention == 1 and clinic.lng == -118
             detail = await fleet_hospital(company, _USER, "us", 1)
@@ -173,8 +215,22 @@ def test_live_us_map_separates_api_credentials_and_preserves_reviewed_locations(
             assert korea.source == "live" and america.source == "directory" and america.sourceErrors == ["api"]
             detail = await fleet_hospital(company, _USER, "us", 1)
             assert detail.source == "directory" and detail.hospital.counts.unknown == 4 and not detail.devices
+            # 장애 국가의 과거 관측을 현재 명부나 실시간 자료로 채우지 않는다.
+            at = datetime.fromisoformat(vietnam.historyStart)
+            _, america, indonesia, vietnam = await fleet_countries(company, _USER, at)
+            assert america.status == "unavailable" and america.sourceErrors == ["api"] and not america.hospitals
+            assert indonesia.source == vietnam.source == "history"
+            assert vietnam.asOf == at.isoformat() and vietnam.hospitals[0].lng == 105
 
-    asyncio.run(check())
+    # 실제 네트워크 없이 국가별로 분리된 CA와 클라이언트 인증서의 조합을 확인한다.
+    with patch("boxer_company_adapter_web.app.ssl") as tls:
+        contexts = {tmp_path / f"{country}-CA_FILE.pem": Mock() for country in ("us", "id", "vn")}
+        tls.create_default_context.side_effect = lambda *, cafile: contexts[cafile]
+        asyncio.run(check())
+        for country in ("us", "id", "vn"):
+            contexts[tmp_path / f"{country}-CA_FILE.pem"].load_cert_chain.assert_called_once_with(
+                tmp_path / f"{country}-CLIENT_PEM_FILE.pem"
+            )
 
 
 def test_map_refinement_replay_and_visit_conflict(tmp_path):

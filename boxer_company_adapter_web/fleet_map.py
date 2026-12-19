@@ -100,8 +100,8 @@ def _country_hospitals(
 
     hospitals = snapshot.hospitals
     errors = snapshot.sourceErrors
-    if country == "us" and not demo:
-        # 명부와 장비 수를 중복 집계하지 않고 현재 운영 중인 검토 병원만 결합한다.
+    if country != "kr" and not demo:
+        # 해외 실시간과 과거 관측 모두 해당 국가 명부의 번호와 병원명이 일치하는 항목만 표시한다.
         live = {item.hospitalSeq: item for item in hospitals}
         hospitals = []
         for row in records:
