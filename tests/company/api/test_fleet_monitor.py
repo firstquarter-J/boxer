@@ -38,9 +38,8 @@ def test_record_and_replay_with_country_scoped_web_caller(monkeypatch, tmp_path,
     redis = Mock()
     redis.load_device_and_agent_states.return_value = {}
     monkeypatch.setattr(dashboard.DeviceStateRedisClient, "from_settings", lambda: redis)
-    recordings = Mock(return_value={1: {"recordingCount": 2, "lastRecordedAt": now.isoformat()}})
-    monkeypatch.setattr(device_summary, "load_device_recording_summaries", recordings)
-    monkeypatch.setattr(fleet_metrics, "load_recording_baselines", lambda *_: {1: 12.5})
+    recordings = Mock()
+    monkeypatch.setattr(device_summary, "load_recording_summary", recordings)
     monkeypatch.setattr(fleet_metrics, "load_weekly_alerts", lambda *_: {1: {"captureboard": 2}})
     monkeypatch.setattr(fleet_metrics, "load_update_states", lambda *_: {"test-device": "success"})
 
@@ -50,30 +49,29 @@ def test_record_and_replay_with_country_scoped_web_caller(monkeypatch, tmp_path,
         first = client.post(_PATH + "/query", json=_SCOPE).json()
         assert first["asOf"] == first["historyStart"] == first["historyEnd"]
         metrics = first["hospitals"][0]["metrics"]
-        assert metrics["recordings"] == 2 and metrics["baseline"] == 12.5
+        assert not {"recordings", "baseline"} & metrics.keys()
         assert metrics["alerts"] == {"captureboard": 2} and metrics["updates"] == {"success": 1}
         assert metrics["contract"] == ("paid" if country == "kr" else None)
-        question = client.post(_PATH + "/query", json={**_SCOPE, "mapQuestion": "녹화가 없는 병원"})
-        detail = client.post(_PATH + "/3", json=_SCOPE).json()["devices"][0]
+        detail = client.post(_PATH + "/3", json=_SCOPE).json()
+        assert "todayRecordings" not in detail
+        assert not {"recordingCount", "lastRecordedAt"} & detail["devices"][0].keys()
+        question = client.post(_PATH + "/query", json={**_SCOPE, "mapQuestion": "녹화 실패가 있는 병원"})
         if country == "kr":
-            assert question.json()["filter"] == "zero" and detail["recordingCount"] == 2
+            assert question.json()["filter"] == "recording"
+            volume = client.post(_PATH + "/query", json={**_SCOPE, "mapQuestion": "녹화가 없는 병원"})
+            assert volume.json()["filter"] == "unsupported"
         else:
             assert question.status_code == 403
-            assert detail["recordingCount"] is None and detail["lastRecordedAt"] is None
 
-        # 다음 관측에서 원천이 중단돼도 과거 재생은 저장된 병원 집계만 사용한다.
+        # 다음 관측에서 버전이 바뀌어도 과거 재생은 저장된 병원 집계만 사용한다.
         now += timedelta(minutes=1)
         version = "2.11.321"
         events[1] = [{"kind": "captureboard", "occurredAt": (now - timedelta(seconds=15)).isoformat()}]
-        recordings.side_effect = RuntimeError("unavailable")
         current = client.post(_PATH + "/query", json=_SCOPE).json()
-        assert "recordings" in current["sourceErrors"]
-        assert current["hospitals"][0]["metrics"]["recordings"] is None
         replay = {**_SCOPE, "at": first["asOf"]}
         assert client.post(_PATH + "/query", json={**replay, "actorId": "U3"}).status_code == 403
         previous = client.post(_PATH + "/query", json=replay).json()
         assert previous["hospitals"] == first["hospitals"] and "test-device" not in str(previous)
-        assert recordings.call_count == 2
 
         # 변경 전에 발생한 기존 알림은 새 버전의 후속 알림에 포함하지 않는다.
         stats = current["hospitals"][0]["metrics"]["versions"][version]
@@ -82,3 +80,4 @@ def test_record_and_replay_with_country_scoped_web_caller(monkeypatch, tmp_path,
         events[1].append({"kind": "captureboard", "occurredAt": (now - timedelta(seconds=10)).isoformat()})
         current = client.post(_PATH + "/query", json=_SCOPE).json()
         assert current["hospitals"][0]["metrics"]["versions"][version]["afterAlert"] == 1
+        recordings.assert_not_called()

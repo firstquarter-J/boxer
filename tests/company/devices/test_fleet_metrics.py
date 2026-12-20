@@ -1,33 +1,8 @@
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
-from unittest.mock import MagicMock
-
-import pytest
 
 from boxer_company.devices import fleet_metrics
-from boxer_company.recordings import device_summary
-
-
-def test_us_recordings_compare_local_clock_across_dst_and_keep_zero(monkeypatch):
-    monkeypatch.setenv("BOXER_COMPANY_COUNTRY", "us")
-    monkeypatch.setenv("BOXER_COMPANY_TIMEZONE", "America/Los_Angeles")
-    monkeypatch.setenv("AWS_REGION", "us-east-1")
-    monkeypatch.setattr(device_summary.settings, "DB_QUERY_ENABLED", True)
-    db = MagicMock()
-    cursor = db.cursor.return_value.__enter__.return_value
-    monkeypatch.setattr(device_summary, "_create_db_connection", lambda _: db)
-    cursor.fetchall.return_value = [{"deviceSeq": 1, "recordingCount": 9}]
-
-    # 3월 15일 오전 10시의 비교 대상에는 서머타임 시작일 오전 10시가 포함된다.
-    now = datetime(2026, 3, 15, 17, tzinfo=UTC)
-    assert fleet_metrics.load_recording_baselines([1, 2], now) == {1: 2.25, 2: 0}
-    assert cursor.execute.call_args.args[1][:4] == (
-        datetime(2026, 3, 8, 8), datetime(2026, 3, 8, 17),
-        datetime(2026, 3, 1, 8), datetime(2026, 3, 1, 18),
-    )
-    with pytest.raises(ValueError):
-        fleet_metrics.load_recording_baselines([1], now.replace(hour=9, minute=30))
 
 
 def test_update_requires_post_request_version_and_does_not_assume_failure(monkeypatch):

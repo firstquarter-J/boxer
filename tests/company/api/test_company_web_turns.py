@@ -61,10 +61,10 @@ def test_selected_device_followup_queries_a_new_day_in_korea(records, runtime, m
     ))
     monkeypatch.setattr(runtime._deps.read_agent.engine, "answer", model)
     load = Mock(side_effect=(
-        {61: {"recordingCount": 1, "lastRecordedAt": "2026-12-16T10:20:31+09:00"}},
-        {61: {"recordingCount": 0, "lastRecordedAt": None}},
+        {"recordingCount": 1, "lastRecordedAt": "2026-12-16T10:20:31+09:00"},
+        {"recordingCount": 0, "lastRecordedAt": None},
     ))
-    monkeypatch.setattr(web_read, "load_device_recording_summaries", load)
+    monkeypatch.setattr(web_read, "load_recording_summary", load)
     with _client(runtime) as client:
         resolve = Mock(return_value={"deviceName": "MB2-X00001"})
         monkeypatch.setattr(client.app.state.device_dashboard, "resolve", resolve)
