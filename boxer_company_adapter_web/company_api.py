@@ -6,7 +6,7 @@ from typing import Literal, TypeVar, get_args
 from uuid import uuid4
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
 from .config import OverseasCountry, WebSettings
 from .state import Conversation
@@ -46,8 +46,6 @@ class Device(BaseModel):
     status: Status
     reason: str
     lastReportedAt: str | None = None
-    recordingCount: int | None = None
-    lastRecordedAt: str | None = None
     events: list[DeviceEvent]
 
 
@@ -56,7 +54,6 @@ class Snapshot(BaseModel):
     asOf: str
     sourceErrors: list[str]
     sourceAsOf: dict[str, str] = Field(default_factory=dict)
-    recordingDate: str | None = None
 
 
 class Devices(Snapshot):
@@ -66,8 +63,18 @@ class Devices(Snapshot):
     nextPage: int | None = None
 
 
+class TodayRecordings(BaseModel):
+    count: int = Field(ge=0, strict=True)
+    queriedAt: AwareDatetime
+
+
+class DeviceRecordings(TodayRecordings):
+    lastRecordedAt: AwareDatetime | None = None
+
+
 class DeviceDetail(Snapshot):
     device: Device
+    todayRecordings: DeviceRecordings | None = None
 
 
 class HospitalCounts(BaseModel):
@@ -87,8 +94,6 @@ class VersionCount(BaseModel):
 class FleetMetrics(BaseModel):
     region: str | None = None
     contract: Literal["paid", "free"] | None = None
-    recordings: int | None = None
-    baseline: float | None = None
     alerts: dict[Literal["captureboard", "recording"], int] | None = None
     updates: dict[Literal["requested", "success", "failed"], int] | None = None
     versions: dict[str, VersionCount] = Field(default_factory=dict)
@@ -144,6 +149,7 @@ class HospitalDetail(HospitalSnapshot):
     verifiedAddress: str | None = None
     hospital: Hospital
     devices: list[Device]
+    todayRecordings: TodayRecordings | None = None
 
 
 class CountryHospitals(BaseModel):
@@ -268,11 +274,19 @@ class CompanyApi:
     async def devices(self, actor: str, **query) -> Devices:
         return await self._post("/internal/v1/dashboard/devices/query", actor, query, Devices)
 
-    async def device(self, actor: str, device_seq: int, snapshot_id: str | None) -> DeviceDetail:
-        return await self._post(
-            f"/internal/v1/dashboard/devices/{device_seq}",
-            actor, {"snapshotId": snapshot_id}, DeviceDetail,
+    async def device(
+        self, actor: str, device_seq: int, snapshot_id: str | None, *, include_recordings: bool = False,
+    ) -> DeviceDetail:
+        # 대화 생성 시 장비와 스냅샷만 검증한다. 녹화 조회는 상세에서 요청한 경우로 한정한다.
+        payload: dict = {"snapshotId": snapshot_id}
+        if include_recordings:
+            payload["includeRecordings"] = True
+        value = await self._post(
+            f"/internal/v1/dashboard/devices/{device_seq}", actor, payload, DeviceDetail,
         )
+        if value.device.deviceSeq != device_seq or (snapshot_id and value.snapshotId != snapshot_id):
+            raise WebProblem(502, "upstream_unavailable", "장비 정보를 확인할 수 없습니다.")
+        return value
 
     async def map_intent(self, actor: str, question: str) -> MapIntent:
         return await self._post(
@@ -290,9 +304,12 @@ class CompanyApi:
                 raise WebProblem(404, "missing_history", "해당 시점의 관측 기록이 없습니다.")
         return value
 
-    async def hospital(self, actor: str, country: FleetCountry, hospital_seq: int) -> HospitalDetail:
+    async def hospital(
+        self, actor: str, country: FleetCountry, hospital_seq: int, *, include_recordings: bool = False,
+    ) -> HospitalDetail:
         value = await self._post(
-            f"/internal/v1/dashboard/hospitals/{hospital_seq}", actor, {}, HospitalDetail, country=country,
+            f"/internal/v1/dashboard/hospitals/{hospital_seq}", actor,
+            {"includeRecordings": True} if include_recordings else {}, HospitalDetail, country=country,
         )
         if value.hospital.hospitalSeq != hospital_seq:
             raise WebProblem(502, "upstream_unavailable", "병원 정보를 확인할 수 없습니다.")

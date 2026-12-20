@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 
 import httpx
 
+from boxer_company.config.deployment import load_deployment_profile
 from boxer_company.devices.fleet_query import interpret
 
 _AS_OF = "2026-12-04T15:00:00+09:00"
@@ -36,6 +37,8 @@ _RECORDINGS = {
                  (3, "12:06:35"), (4, "13:25:44"), (3, "11:35:14"), (2, "10:39:01"),
                  (10, "13:56:07"), (8, "14:26:02"), (12, "14:51:20")),
 }
+# 해외 데모에는 장비별 녹화 이력이 없어 병원별 예시 합계만 제공한다.
+_OVERSEAS_COUNTS = {"us": (5, 3), "id": (2, 0), "vn": (0, 4)}
 _REGIONS = {
     "kr": ("서울 용산구", "부산 부산진구", "대구 중구", "대전 서구", "서울 중구", "서울 마포구", "서울 강남구"),
     "us": ("로스앤젤레스", "뉴욕"), "id": ("자카르타", "수라바야"), "vn": ("하노이", "호찌민"),
@@ -89,13 +92,11 @@ def _build_devices() -> list[dict]:
     )
     values = []
     for seq, hospital, room, status, reported, reason in rows:
-        count, last = _recordings(seq, _TODAY)
         values.append({
             "deviceSeq": seq, "deviceName": f"MB2-X{seq:05d}", "hospitalName": names[hospital],
             "roomName": room, "version": "2.11.321" if seq == 11 else "2.11.317",
             "status": status, "reason": reason or _REASONS[status],
-            "lastReportedAt": f"{_TODAY}T{reported}+09:00", "recordingCount": count,
-            "lastRecordedAt": last, "events": _EVENTS.get(seq, []),
+            "lastReportedAt": f"{_TODAY}T{reported}+09:00", "events": _EVENTS.get(seq, []),
         })
     return values
 
@@ -108,18 +109,6 @@ def _counts(devices: list[dict]) -> dict[str, int]:
     for device in devices:
         counts[device["status"]] += 1
     return counts
-
-
-def _recordings_until(seq: int, moment: datetime) -> int:
-    # 예시의 하루 합계와 마지막 녹화 시각은 그대로 두고 그 이전 녹화만 오전 9시부터 분산한다.
-    total, last = _recordings(seq, moment.date().isoformat())
-    if last is None or moment >= datetime.fromisoformat(last):
-        return total
-    start = moment.replace(hour=9, minute=0)
-    if moment < start or total == 1:
-        return 0
-    elapsed = (moment - start) / (datetime.fromisoformat(last) - start)
-    return 1 + int((total - 1) * elapsed)
 
 
 def _map_metrics(country: str, seq: int, devices: list[dict], moment: datetime) -> dict:
@@ -159,8 +148,6 @@ def _map_metrics(country: str, seq: int, devices: list[dict], moment: datetime) 
         updates["failed" if seq == 5 else "requested"] = 1
     return {
         "region": _REGIONS[country][seq - 1], "contract": ("free" if seq % 2 else "paid") if kr else None,
-        "recordings": sum(_recordings_until(row["deviceSeq"], moment) for row in devices) if kr else None,
-        "baseline": max(0, min(9, moment.hour - 9)) * 1.5 if kr else None,
         "openNow": 9 <= moment.hour < 18 if kr else None,
         "versions": versions, "alerts": dict(alerts), "attentionSince": since,
         "disconnected": int(offline is not None and stamp >= offline),
@@ -169,11 +156,12 @@ def _map_metrics(country: str, seq: int, devices: list[dict], moment: datetime) 
     }
 
 
-def _map_response(country: str, path: str, at: str | None = None) -> httpx.Response:
+def _map_response(country: str, path: str, body: dict) -> httpx.Response:
     rows = _MAP_HOSPITALS.get(country, ())
     if not rows:
         return httpx.Response(404, json={"code": "not_found"})
     moment = _END
+    at = body.get("at")
     if at is not None:
         requested = datetime.fromisoformat(at)
         if not requested.tzinfo or requested < _START or requested > _END:
@@ -209,6 +197,13 @@ def _map_response(country: str, path: str, at: str | None = None) -> httpx.Respo
             "counts": _counts(devices), "metrics": metrics,
         }
         if path.endswith(f"/{seq}"):
+            if body.get("includeRecordings"):
+                count = (
+                    sum(_recordings(row["deviceSeq"], _TODAY)[0] for row in devices)
+                    if country == "kr" else _OVERSEAS_COUNTS[country][seq - 1]
+                )
+                zone = load_deployment_profile({"BOXER_COMPANY_COUNTRY": country}).timezone
+                base["todayRecordings"] = {"count": count, "queriedAt": _END.astimezone(zone).isoformat()}
             return httpx.Response(200, json={**base, "hospital": hospital, "devices": devices})
         hospitals.append(hospital)
     if path.endswith("/query"):
@@ -232,12 +227,11 @@ class DemoCompanyApi:
         if path.startswith("/internal/v1/dashboard/hospitals/"):
             if body.get("mapQuestion"):
                 return httpx.Response(200, json=interpret(body["mapQuestion"]))
-            return _map_response(request.headers["X-Boxer-Country"], path, body.get("at"))
+            return _map_response(request.headers["X-Boxer-Country"], path, body)
 
         base = {
             "snapshotId": _SNAPSHOT, "asOf": _AS_OF, "sourceErrors": [],
-            "sourceAsOf": {"devices": _AS_OF, "states": _AS_OF, "events": _AS_OF, "recordings": _AS_OF},
-            "recordingDate": _TODAY,
+            "sourceAsOf": {"devices": _AS_OF, "states": _AS_OF, "events": _AS_OF},
         }
         if path == "/internal/v1/dashboard/devices/query":
             search = body.get("search", "").casefold().split()
@@ -258,6 +252,9 @@ class DemoCompanyApi:
         seq = int(path.rsplit("/", maxsplit=1)[-1])
         if not 1 <= seq <= len(_DEVICES):
             return httpx.Response(404, json={"code": "device_not_found"})
+        if body.get("includeRecordings"):
+            count, last = _recordings(seq, _TODAY)
+            base["todayRecordings"] = {"count": count, "queriedAt": _AS_OF, "lastRecordedAt": last}
         return httpx.Response(200, json={**base, "device": _DEVICES[seq - 1]})
 
     def turn(self, request: httpx.Request, body: dict) -> httpx.Response:

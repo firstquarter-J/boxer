@@ -74,6 +74,7 @@ def test_slack_login_rejects_other_workspace_and_rechecks_revocation(tmp_path: P
         assert request.headers["X-Boxer-Country"] == "kr"
         response = await demo_company(request)
         if request.url.path.endswith("/hospitals/1"):
+            assert "includeRecordings" not in json.loads(request.content)  # 현장 기록의 병원 확인
             return httpx.Response(200, json={**response.json(), "sourceErrors": ["inventory"]})
         if revoke_during_query:
             # 조회하는 동안 권한이 회수되면 이미 받은 지도 데이터도 반환하지 않는다.
@@ -107,8 +108,9 @@ def test_slack_login_rejects_other_workspace_and_rechecks_revocation(tmp_path: P
         # 미국 API가 없는 환경에서 동일한 번호의 한국 장비가 노출되지 않는다.
         assert client.get("/api/fleet-map/us/hospitals/1").status_code == 404
         _build_directory(settings.overseas_locations_path)
-        detail = client.get("/api/fleet-map/us/hospitals/1").json()
+        detail = client.get("/api/fleet-map/us/hospitals/1?includeRecordings=true").json()
         assert detail["directoryAddress"] == "test us" and detail["devices"] == []
+        assert detail["todayRecordings"] is None
         # 명부 전용 국가는 정상 저장하고, 장비 목록 장애로 이전 병원을 반환한 경우만 거부한다.
         headers = {"Origin": _ORIGIN, "X-CSRF-Token": client.get("/api/session").json()["csrfToken"]}
         visit = {"hospitalName": "자카르타 데모 클리닉", "action": "visited", "revision": 0}
@@ -126,6 +128,14 @@ def test_demo_dialog_is_bound_to_session_and_origin(tmp_path: Path):
     with TestClient(app, base_url=settings.origin) as client:
         session = client.get("/api/session").json()
         detail = client.get("/api/fleet-map/kr/hospitals/1").json()
+        assert "todayRecordings" not in detail
+        assert {"recordings", "baseline"}.isdisjoint(detail["hospital"]["metrics"])
+        assert {"recordingCount", "lastRecordedAt"}.isdisjoint(detail["devices"][0])
+        hospital = client.get("/api/fleet-map/kr/hospitals/1?includeRecordings=true").json()
+        assert hospital["todayRecordings"] == {"count": 4, "queriedAt": detail["asOf"]}
+        device = client.get("/api/devices/4?includeRecordings=true").json()
+        assert device["todayRecordings"] == {"count": 0, "queriedAt": detail["asOf"], "lastRecordedAt": None}
+        assert "recordingDate" not in device
         payload = {"deviceSeq": detail["devices"][0]["deviceSeq"], "snapshotId": detail["snapshotId"]}
         headers = {"Origin": settings.origin, "X-CSRF-Token": session["csrfToken"]}
         assert client.post("/api/conversations", json=payload).status_code == 403
@@ -185,6 +195,8 @@ def test_live_map_separates_api_credentials_and_preserves_reviewed_locations(tmp
         body = {"tenantId": _WORKSPACE, "actorId": _USER, "channel": "web"}
         if at:
             body["at"] = at.isoformat()
+        if country == "us" and request.url.path.endswith("/hospitals/1"):
+            body["includeRecordings"] = True
         assert json.loads(request.content) == body
         if country == failed:
             return httpx.Response(503)
@@ -208,13 +220,15 @@ def test_live_map_separates_api_credentials_and_preserves_reviewed_locations(tmp
                     await fleet_hospital(company, _USER, snapshot.country, 2)
             (clinic,) = america.hospitals
             assert clinic.deviceCount == 2 and clinic.counts.attention == 1 and clinic.lng == -118
-            detail = await fleet_hospital(company, _USER, "us", 1)
+            detail = await fleet_hospital(company, _USER, "us", 1, include_recordings=True)
             assert detail.hospital == clinic and len(detail.devices) == 2 and detail.directoryAddress == "test us"
+            assert detail.todayRecordings.count == 5
             failed = "us"
             korea, america, *_ = await fleet_countries(company, _USER)
             assert korea.source == "live" and america.source == "directory" and america.sourceErrors == ["api"]
-            detail = await fleet_hospital(company, _USER, "us", 1)
+            detail = await fleet_hospital(company, _USER, "us", 1, include_recordings=True)
             assert detail.source == "directory" and detail.hospital.counts.unknown == 4 and not detail.devices
+            assert detail.todayRecordings is None
             # 장애 국가의 과거 관측을 현재 명부나 실시간 자료로 채우지 않는다.
             at = datetime.fromisoformat(vietnam.historyStart)
             _, america, indonesia, vietnam = await fleet_countries(company, _USER, at)

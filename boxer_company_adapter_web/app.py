@@ -39,6 +39,7 @@ from boxer_company.access.membership import (
 from .auth import IdentityRejected, exchange_identity, login_url
 from .company_api import (
     CompanyApi,
+    DeviceDetail,
     FleetCountry,
     HospitalDetail,
     MapIntent,
@@ -322,13 +323,16 @@ def create_app(
         request: Request,
         device_seq: int,
         snapshotId: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+        includeRecordings: bool = False,
     ):
         session = await authorize(request)
         if not 0 < device_seq < 2**63:
             raise WebProblem(404, "device_not_found", "장비 정보를 확인할 수 없습니다.")
-        value = await app.state.company.device(session.user_id, device_seq, snapshotId)
+        value = await app.state.company.device(
+            session.user_id, device_seq, snapshotId, include_recordings=includeRecordings,
+        )
         await authorize(request)
-        return value
+        return _public_detail(value, includeRecordings)
 
     @app.get("/api/fleet-map")
     async def fleet_map(request: Request, at: AwareDatetime | None = None):
@@ -374,11 +378,15 @@ def create_app(
             raise WebProblem(503, "visit_failed", "현장 기록 저장에 실패했습니다.") from None
 
     @app.get("/api/fleet-map/{country}/hospitals/{hospital_seq}")
-    async def map_hospital(request: Request, country: FleetCountry, hospital_seq: int) -> HospitalDetail:
+    async def map_hospital(
+        request: Request, country: FleetCountry, hospital_seq: int, includeRecordings: bool = False,
+    ):
         session = await authorize(request)
-        value = await fleet_hospital(app.state.company, session.user_id, country, hospital_seq)
+        value = await fleet_hospital(
+            app.state.company, session.user_id, country, hospital_seq, include_recordings=includeRecordings,
+        )
         await authorize(request)
-        return value
+        return _public_detail(value, includeRecordings)
 
     @app.post("/api/conversations")
     async def create_conversation(request: Request):
@@ -445,6 +453,11 @@ def create_app(
     if (settings.ui_path / "assets").is_dir():
         app.mount("/assets", StaticFiles(directory=settings.ui_path / "assets"))
     return app
+
+
+def _public_detail(detail: DeviceDetail | HospitalDetail, include_recordings: bool) -> dict:
+    # 일반 상세에는 집계 필드를 생략한다. 요청했지만 조회할 수 없으면 null로 실제 0건과 구분한다.
+    return detail.model_dump(mode="json", exclude=None if include_recordings else {"todayRecordings"})
 
 
 def _public_turn(result: Turn) -> dict:

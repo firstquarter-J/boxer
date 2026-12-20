@@ -136,13 +136,13 @@ async def fleet_countries(company: CompanyApi, actor: str, at: datetime | None =
 
 
 async def fleet_hospital(
-    company: CompanyApi, actor: str, country: FleetCountry, seq: int,
+    company: CompanyApi, actor: str, country: FleetCountry, seq: int, *, include_recordings: bool = False,
 ) -> HospitalDetail:
     missing = WebProblem(404, "hospital_not_found", "병원 정보를 확인할 수 없습니다.")
     if not 0 < seq < 2**63:
         raise missing
     if country == "kr" or company.settings.demo:
-        return await company.hospital(actor, country, seq)
+        return await company.hospital(actor, country, seq, include_recordings=include_recordings)
 
     rows = await _directory(company.settings, country, seq)
     if not rows:
@@ -152,7 +152,7 @@ async def fleet_hospital(
     errors = []
     if country in company.map_countries:
         try:
-            live = await company.hospital(actor, country, seq)
+            live = await company.hospital(actor, country, seq, include_recordings=include_recordings)
         except WebProblem as exc:
             if exc.status < 500:
                 raise
@@ -164,6 +164,7 @@ async def fleet_hospital(
         snapshotId=live.snapshotId if live else f"directory-{country}-{row['as_of']}",
         asOf=live.asOf if live else row["as_of"], sourceErrors=live.sourceErrors if live else errors,
         hospital=_directory_hospital(row, live.hospital if live else None), devices=live.devices if live else [],
+        todayRecordings=live.todayRecordings if live else None,
         directoryAddress=row["address"], locationSource=row["dataset"], locationUrl=row["point_url"],
     )
 
