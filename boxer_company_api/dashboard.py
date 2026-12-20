@@ -4,14 +4,13 @@ from collections.abc import Callable
 from typing import Literal
 
 from fastapi import APIRouter, Request
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 from boxer_company.devices.dashboard import (
     DashboardUnavailable,
     DeviceDashboard,
     SnapshotExpired,
 )
-from boxer_company.devices.fleet_query import interpret
 from boxer_company_api.transport.auth import CallerRegistry
 from boxer_company_api.transport.policies import authorize_web_read, validate_request_id
 from boxer_company_api.transport.problems import CompanyApiProblem
@@ -27,21 +26,8 @@ class DashboardScope(BaseModel):
 
 
 class DetailQuery(DashboardScope):
-    # 목록 수집, 방문 기록 확인, 대화 시작은 녹화 집계를 실행하지 않는다.
+    # 목록, 기본 상세 조회와 대화 시작은 녹화 집계를 실행하지 않는다.
     includeRecordings: bool = False
-
-
-class HospitalQuery(DashboardScope):
-    # 프록시의 병원 목록 POST 한 경로에서 재생 시각 또는 지도 필터 해석만 받는다.
-    at: AwareDatetime | None = Field(None, strict=False)
-    mapQuestion: str | None = Field(None, min_length=1, max_length=250)
-
-    @field_validator("at", mode="before")
-    @classmethod
-    def timestamp_only(cls, value):
-        if value is not None and (not isinstance(value, str) or "T" not in value):
-            raise ValueError("시각과 시간대가 필요합니다.")
-        return value
 
 
 class DashboardQuery(DashboardScope):
@@ -51,7 +37,7 @@ class DashboardQuery(DashboardScope):
 
 
 def create_dashboard_router(
-    dashboard: DeviceDashboard, caller_registry: CallerRegistry, is_ready: Callable[[], bool], planner: Callable | None = None,
+    dashboard: DeviceDashboard, caller_registry: CallerRegistry, is_ready: Callable[[], bool],
 ) -> APIRouter:
     router = APIRouter(prefix="/internal/v1/dashboard")
 
@@ -64,12 +50,6 @@ def create_dashboard_router(
             country=request.headers.get("X-Boxer-Country"), request_id=request_id,
             deployment_country=dashboard.country,
         )
-        if isinstance(scope, HospitalQuery) and scope.mapQuestion is not None:
-            authorize_web_read(
-                principal, scope.tenantId, scope.actorId, "assistant.turn.read",
-                country=request.headers.get("X-Boxer-Country"), request_id=request_id,
-                deployment_country=dashboard.country,
-            )
         request.state.request_id = request_id
         if dashboard.tenant_id != scope.tenantId:
             raise CompanyApiProblem(status=403, code="caller_not_allowed")
@@ -103,14 +83,8 @@ def create_dashboard_router(
         router.add_api_route("/devices/{device_seq}", device_detail, methods=["POST"])
 
     @router.post("/hospitals/query")
-    def query_hospitals(request: Request, scope: HospitalQuery) -> dict:
-        def lookup():
-            if scope.mapQuestion:
-                if scope.at is not None:
-                    raise CompanyApiProblem(status=422, code="validation_failed")
-                return interpret(scope.mapQuestion, planner)
-            return dashboard.query_hospitals(scope.tenantId, scope.at)
-        return read(request, scope, lookup)
+    def query_hospitals(request: Request, scope: DashboardScope) -> dict:
+        return read(request, scope, lambda: dashboard.query_hospitals(scope.tenantId))
 
     @router.post("/hospitals/{hospital_seq}")
     def hospital_detail(request: Request, hospital_seq: int, scope: DetailQuery) -> dict:

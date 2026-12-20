@@ -2,13 +2,12 @@
 
 import json
 import logging
-import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from threading import Lock
-from typing import TYPE_CHECKING, TypeVar
+from typing import TypeVar
 from uuid import uuid4
 
 from boxer.core import settings
@@ -20,16 +19,13 @@ from boxer_company.devices.health.monitor_cycle import (
     _is_redis_state_stale,
     _parse_datetime,
 )
+from boxer_company.devices.health.status_snapshot import read_connections
 from boxer_company.devices.inventory import load_managed_device_rows
 from boxer_company.devices.notifications import (
     _CAPTUREBOARD_CONNECTION_ERROR,
     _SUPPORTED_CODES,
     _parse_event_datetime,
 )
-from boxer_company.integrations.device_redis import DeviceStateRedisClient
-
-if TYPE_CHECKING:
-    from .fleet_monitor import FleetMonitor
 
 _STATUSES = ("attention", "unknown", "healthy")
 _STATUS_ORDER = {status: i for i, status in enumerate(_STATUSES)}
@@ -57,7 +53,6 @@ class _Hospital:
     lng: float | None
     device_seqs: list[int]
     verified_address: str | None
-    metrics: dict = field(default_factory=dict)
 
     def summary(self, devices: Mapping[int, dict]) -> dict:
         counts = Counter(devices[seq]["status"] for seq in self.device_seqs)
@@ -68,7 +63,6 @@ class _Hospital:
             "lng": self.lng,
             "locationVerified": self.verified_address is not None,
             "deviceCount": len(self.device_seqs),
-            **({"metrics": self.metrics} if self.metrics else {}),
             "counts": {status: counts[status] for status in _STATUSES},
         }
 
@@ -207,12 +201,9 @@ def _classify(
 
 
 class DeviceDashboard:
-    """조직별 스냅샷을 공유하고 요청이 사용하는 장비를 같은 기준으로 확인한다."""
+    """인증된 조회에서만 스냅샷을 만들고 지도와 장비 화면이 60초간 공유한다."""
 
-    def __init__(
-        self, tenant_id: str, *, profile: DeploymentProfile | None = None, monitor: "FleetMonitor | None" = None,
-    ) -> None:
-        self.monitor = monitor
+    def __init__(self, tenant_id: str, *, profile: DeploymentProfile | None = None) -> None:
         # 국가와 운영 시간대는 같은 배포 설정에서 가져온다.
         profile = profile or get_deployment_profile()
         self.tenant_id = tenant_id
@@ -243,8 +234,7 @@ class DeviceDashboard:
             }
             return _Snapshot(
                 uuid4().hex, now, {"inventory": previous.source_as_of["inventory"]},
-                ("inventory",), devices,
-                {seq: replace(site, metrics={}) for seq, site in previous.hospitals.items()},
+                ("inventory",), devices, previous.hospitals,
             )
 
         by_name: dict[str, list[dict]] = defaultdict(list)
@@ -253,7 +243,6 @@ class DeviceDashboard:
             if name and _positive_int(row.get("deviceSeq")):
                 by_name[name.casefold()].append({**row, "deviceName": name})
         unique = [group[0] for group in by_name.values() if len(group) == 1]
-        names = [row["deviceName"] for row in unique]
         seqs = [int(row["deviceSeq"]) for row in unique]
         errors: list[str] = []
         source_as_of = {"inventory": now}
@@ -270,12 +259,8 @@ class DeviceDashboard:
                 errors.append(key)
                 return {}
 
-        redis = collect(
-            "redis", lambda: (
-                DeviceStateRedisClient.from_settings().load_device_and_agent_states(names)
-                if names else {}
-            ),
-        )
+        # 기존 LED 점검의 연결 상태를 사용하고 공용 Redis에 웹 조회를 추가하지 않는다.
+        redis = collect("redis", lambda: read_connections(self.country))
         redis_as_of = datetime.now(self._zone)
         notifications = collect("notifications", lambda: _load_recent_notifications(seqs, now))
         led_checks = collect("led", lambda: _load_recent_led_checks(now))
@@ -331,16 +316,7 @@ class DeviceDashboard:
                                 row.get("hospitalLat"), row.get("hospitalLng"),
                             ) or (None, None)
                     hospitals[hospital_seq] = _Hospital(hospital_seq, hospital_name, lat, lng, [], address)
-                    if self.monitor:
-                        region = address or row.get("hospitalCity") or ""
-                        hospitals[hospital_seq].metrics = {
-                            "region": " ".join(str(region).split()[:2]) or None,
-                            "contract": ("free" if row["isPinkBarcode"] is not None else "paid")
-                            if "isPinkBarcode" in row else None,
-                        }
                 hospitals[hospital_seq].device_seqs.append(seq)
-        if self.monitor:
-            self.monitor.enrich(now, hospitals, devices, names, seqs, redis, collect, errors)
         return _Snapshot(uuid4().hex, now, source_as_of, tuple(errors), devices, hospitals)
 
     def _snapshot(self, tenant_id: str, snapshot_id: str | None = None) -> _Snapshot:
@@ -364,8 +340,6 @@ class DeviceDashboard:
                     self._retry_after = datetime.now(UTC) + _SNAPSHOT_TTL
                     raise
                 self._retry_after = None
-                if self.monitor:
-                    self.monitor.persist(current)
                 # 선택 당시 장비와의 대조는 한국 대화에서만 사용한다.
                 if self.country == "kr":
                     self._history = {
@@ -410,7 +384,7 @@ class DeviceDashboard:
         }
 
     def _today_recordings(self, snapshot: _Snapshot, seqs: Sequence[int], *, device: bool) -> dict:
-        """상세에서 명시적으로 요청한 대상만 읽는다. 주기 수집과 공유하는 스냅샷은 수정하지 않는다."""
+        """상세에서 명시적으로 요청한 대상만 읽고 지도와 장비 목록의 공유 스냅샷은 수정하지 않는다."""
         from pymysql import MySQLError
 
         from boxer_company.recordings.device_summary import load_recording_summary
@@ -442,31 +416,12 @@ class DeviceDashboard:
             result["todayRecordings"] = self._today_recordings(snapshot, [device_seq], device=True)
         return result
 
-    def sample(self) -> datetime:
-        # 화면 조회와 동일한 잠금, 60초 캐시를 사용한다. 사용자나 세션을 합성하지 않는다.
-        return self._snapshot(self.tenant_id).as_of.astimezone(UTC)
-
-    def query_hospitals(self, tenant_id: str, at: datetime | None = None) -> dict | None:
-        if at is not None:
-            if not self.monitor or tenant_id != self.tenant_id:
-                return None
-            try:
-                value = self.monitor.history.at(at)
-                if value:
-                    changes = self.monitor.history.summary(datetime.fromisoformat(value["asOf"]))
-                    for hospital in value["hospitals"]:
-                        if hospital.get("metrics"):
-                            hospital["metrics"].update(changes.get(hospital["hospitalSeq"], {"added": 0, "removed": 0}))
-                return value
-            except (OSError, ValueError, RuntimeError, sqlite3.Error):
-                raise DashboardUnavailable from None
+    def query_hospitals(self, tenant_id: str) -> dict:
         snapshot = self._snapshot(tenant_id)
         hospitals = sorted(snapshot.hospitals.values(), key=lambda hospital: (hospital.name, hospital.seq))
         return {
             **snapshot.map_metadata(self.country),
             "hospitals": [hospital.summary(snapshot.devices) for hospital in hospitals],
-            "historyStart": self.monitor.start if self.monitor else None,
-            "historyEnd": self.monitor.end if self.monitor else None,
         }
 
     def hospital_detail(

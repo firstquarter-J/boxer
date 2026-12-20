@@ -26,12 +26,11 @@ def test_web_dashboard_query_detail_and_snapshot_scope(monkeypatch, web_client):
         ]
     )
     monkeypatch.setattr(dashboard, "load_managed_device_rows", load_inventory)
-    redis = Mock()
     now = datetime(2026, 12, 4, 1, tzinfo=UTC)
     clock = Mock(wraps=datetime)
     clock.now.side_effect = lambda zone: now.astimezone(zone)
     monkeypatch.setattr(dashboard, "datetime", clock)
-    redis.load_device_and_agent_states.return_value = {
+    states = {
         "MB2-X00001": {
             "deviceState": {"isConnected": True, "updatedAt": now.isoformat()},
             "agentState": {"isConnected": True},
@@ -41,7 +40,8 @@ def test_web_dashboard_query_detail_and_snapshot_scope(monkeypatch, web_client):
             "agentState": {"isConnected": False},
         },
     }
-    monkeypatch.setattr(dashboard.DeviceStateRedisClient, "from_settings", lambda: redis)
+    read_connections = Mock(return_value=states)
+    monkeypatch.setattr(dashboard, "read_connections", read_connections)
     monkeypatch.setattr(dashboard, "_load_recent_led_checks", lambda _: {(3, "MB2-X00001"): now.isoformat()})
     monkeypatch.setattr(dashboard, "_load_recent_notifications", lambda *_: {})
     recordings = Mock(return_value={"recordingCount": 0, "lastRecordedAt": None})
@@ -72,7 +72,7 @@ def test_web_dashboard_query_detail_and_snapshot_scope(monkeypatch, web_client):
         assert hospital_detail["devices"] == [device]
         assert client.post(hospitals_path + "/9", json=_SCOPE).status_code == 404
         load_inventory.assert_called_once_with(include_coordinates=True)
-        redis.load_device_and_agent_states.assert_called_once()
+        read_connections.assert_called_once_with("kr")
         recordings.assert_not_called()
 
         # 이름이 같은 다른 병원은 제외하고 선택한 대상만 읽는다. 결과는 공유 스냅샷에 남지 않는다.
@@ -152,9 +152,9 @@ def test_hospital_directory_prefers_verified_addresses_and_rejects_ambiguous_upd
     with pytest.raises(ValueError):
         build_directory(archive, index, {1: {**rows[0], "hospitalName": "미확인"}}, reviews)
     monkeypatch.setattr(dashboard, "load_managed_device_rows", lambda **_: rows)
-    redis = Mock()
-    redis.load_device_and_agent_states.return_value = {}
-    monkeypatch.setattr(dashboard.DeviceStateRedisClient, "from_settings", lambda: redis)
+    states = {}
+    read_connections = Mock(return_value=states)
+    monkeypatch.setattr(dashboard, "read_connections", read_connections)
     for name in ("_load_recent_notifications", "_load_recent_led_checks"):
         monkeypatch.setattr(dashboard, name, lambda *_: {})
 
@@ -209,17 +209,18 @@ def test_us_map_only_token_and_24_hour_window_across_dst(monkeypatch, tmp_path, 
         "hospitalLat": 35.1796, "hospitalLng": 129.0756,
     }])
     monkeypatch.setattr(dashboard, "load_managed_device_rows", load)
-    redis = Mock()
-    redis.load_device_and_agent_states.return_value = {"test": {
+    states = {"test": {
         "deviceState": {"isConnected": True, "updatedAt": now.isoformat()}, "agentState": {"isConnected": True},
     }}
-    monkeypatch.setattr(dashboard.DeviceStateRedisClient, "from_settings", lambda: redis)
+    read_connections = Mock(return_value=states)
+    monkeypatch.setattr(dashboard, "read_connections", read_connections)
     db = MagicMock()
     cursor = db.cursor.return_value.__enter__.return_value
     cursor.fetchall.return_value = []
     monkeypatch.setattr(dashboard, "_create_db_connection", lambda _: db)
     monkeypatch.setattr(hospital_locations, "verified_locations", Mock())
-    monkeypatch.setattr(device_summary, "load_recording_summary", Mock())
+    recordings = Mock(return_value={"recordingCount": 2})
+    monkeypatch.setattr(device_summary, "load_recording_summary", recordings)
 
     # 이 테스트 프로세스만 미국 배포로 간주하고 실제 호출자 등록과 HTTP 권한 검사를 거친다.
     monkeypatch.setattr("boxer_company_api.app._deployment_matches_process", lambda _: True)
@@ -231,11 +232,17 @@ def test_us_map_only_token_and_24_hour_window_across_dst(monkeypatch, tmp_path, 
             **_SCOPE, "conversationId": "test", "locale": "ko", "question": "오늘 녹화 몇 건이야?",
         }).status_code == 403
         result = client.post(path + "/3", json=_SCOPE).json()
+        assert cursor.execute.call_args.args[1][:2] == (datetime(2026, 3, 8, 7, 30), datetime(2026, 3, 9, 7, 30))
+        load.assert_called_once_with(include_coordinates=False)
+        recordings.assert_not_called()
+
+        # UTC와 한국에서 다음 날인 시각에도 미국 현지 날짜로 선택한 병원만 집계한다.
+        now = datetime(2026, 3, 10, 6, 30, tzinfo=UTC)
+        manual = client.post(path + "/3", json={**_SCOPE, "includeRecordings": True}).json()
+        assert manual["todayRecordings"]["count"] == 2
+        recordings.assert_called_once_with([1], date(2026, 3, 9))
     assert result["country"] == "us" and result["asOf"] == "2026-03-09T00:30:00-07:00"
     assert result["hospital"]["lat"] is None and result["verifiedAddress"] is None
     (device,) = result["devices"]
     assert device["status"] == "attention" and device["events"][0]["kind"] == "led"
-    assert cursor.execute.call_args.args[1][:2] == (datetime(2026, 3, 8, 7, 30), datetime(2026, 3, 9, 7, 30))
-    load.assert_called_once_with(include_coordinates=False)
     hospital_locations.verified_locations.assert_not_called()
-    device_summary.load_recording_summary.assert_not_called()
