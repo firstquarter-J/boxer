@@ -42,7 +42,7 @@ _Source = TypeVar("_Source", bound=dict)
 
 
 class DashboardUnavailable(RuntimeError):
-    """장비 목록의 대상 범위를 확정할 수 없는 상태."""
+    """관리 대상을 확정할 수 없거나 요청한 집계를 읽지 못한 상태."""
 
 
 class SnapshotExpired(RuntimeError):
@@ -92,7 +92,6 @@ class _Snapshot:
             "asOf": self.as_of.isoformat(),
             "sourceAsOf": {key: value.isoformat() for key, value in self.source_as_of.items()},
             "sourceErrors": self.errors,
-            "recordingDate": self.as_of.date().isoformat(),
         }
 
     def map_metadata(self, country: str) -> dict:
@@ -238,8 +237,6 @@ class DeviceDashboard:
                     **row,
                     "status": "unknown",
                     "reason": "관리 대상 갱신 실패",
-                    "recordingCount": None,
-                    "lastRecordedAt": None,
                     "events": [],
                 }
                 for seq, row in previous.devices.items()
@@ -282,14 +279,6 @@ class DeviceDashboard:
         redis_as_of = datetime.now(self._zone)
         notifications = collect("notifications", lambda: _load_recent_notifications(seqs, now))
         led_checks = collect("led", lambda: _load_recent_led_checks(now))
-        # 미국은 관제를 명시적으로 활성화한 경우에만 병원 단위 녹화 합계를 제공한다.
-        recordings = {}
-        if self.country == "kr" or self.monitor:
-            from boxer_company.recordings.device_summary import (
-                load_device_recording_summaries,
-            )
-
-            recordings = collect("recordings", lambda: load_device_recording_summaries(seqs, now.date()))
         locations = None
         if self.country == "kr":
             from boxer_company.devices import hospital_locations
@@ -315,7 +304,6 @@ class DeviceDashboard:
                 status, reason, last_reported_at = _classify(
                     redis.get(name, {}), redis_as_of, has_event=bool(events), errors=errors,
                 )
-            summary = recordings.get(seq, {}) if self.country == "kr" else {}
             devices[seq] = {
                 "deviceSeq": seq,
                 "deviceName": name,
@@ -325,8 +313,6 @@ class DeviceDashboard:
                 "status": status,
                 "reason": reason,
                 "lastReportedAt": last_reported_at,
-                "recordingCount": summary.get("recordingCount"),
-                "lastRecordedAt": summary.get("lastRecordedAt"),
                 "events": sorted(
                     events, key=lambda event: datetime.fromisoformat(event["occurredAt"]), reverse=True,
                 ),
@@ -354,7 +340,7 @@ class DeviceDashboard:
                         }
                 hospitals[hospital_seq].device_seqs.append(seq)
         if self.monitor:
-            self.monitor.enrich(now, hospitals, devices, recordings, names, seqs, redis, collect, errors)
+            self.monitor.enrich(now, hospitals, devices, names, seqs, redis, collect, errors)
         return _Snapshot(uuid4().hex, now, source_as_of, tuple(errors), devices, hospitals)
 
     def _snapshot(self, tenant_id: str, snapshot_id: str | None = None) -> _Snapshot:
@@ -423,10 +409,38 @@ class DeviceDashboard:
             "nextPage": page + 1 if end < len(filtered) else None,
         }
 
-    def detail(self, tenant_id: str, device_seq: int, snapshot_id: str | None) -> dict | None:
+    def _today_recordings(self, snapshot: _Snapshot, seqs: Sequence[int], *, device: bool) -> dict:
+        """상세에서 명시적으로 요청한 대상만 읽는다. 주기 수집과 공유하는 스냅샷은 수정하지 않는다."""
+        from pymysql import MySQLError
+
+        from boxer_company.recordings.device_summary import load_recording_summary
+
+        # 목록 재사용 중이거나 장비명이 겹치면 일부 장비만 집계해 0건으로 오인할 수 있다.
+        if "inventory" in snapshot.errors or any(snapshot.devices[seq]["reason"] == "장비명 식별 충돌" for seq in seqs):
+            raise DashboardUnavailable
+        now = datetime.now(self._zone)
+        try:
+            row = load_recording_summary(seqs, now.date())
+        except (MySQLError, OSError, RuntimeError, ValueError) as exc:
+            _LOGGER.warning("Recording summary unavailable error_type=%s", type(exc).__name__)
+            raise DashboardUnavailable from None
+        # 지도에는 병원 합계만 보낸다. 마지막 녹화 시각은 한국 장비 상세 범위로 제한한다.
+        result = {"count": row["recordingCount"], "queriedAt": now.isoformat()}
+        if device:
+            result["lastRecordedAt"] = row["lastRecordedAt"]
+        return result
+
+    def detail(
+        self, tenant_id: str, device_seq: int, snapshot_id: str | None, *, include_recordings: bool = False,
+    ) -> dict | None:
         snapshot = self._snapshot(tenant_id, snapshot_id)
         row = snapshot.devices.get(device_seq)
-        return {**snapshot.metadata(), "device": row} if row is not None else None
+        if row is None:
+            return None
+        result = {**snapshot.metadata(), "device": row}
+        if include_recordings:
+            result["todayRecordings"] = self._today_recordings(snapshot, [device_seq], device=True)
+        return result
 
     def sample(self) -> datetime:
         # 화면 조회와 동일한 잠금, 60초 캐시를 사용한다. 사용자나 세션을 합성하지 않는다.
@@ -455,17 +469,23 @@ class DeviceDashboard:
             "historyEnd": self.monitor.end if self.monitor else None,
         }
 
-    def hospital_detail(self, tenant_id: str, hospital_seq: int) -> dict | None:
+    def hospital_detail(
+        self, tenant_id: str, hospital_seq: int, *, include_recordings: bool = False,
+    ) -> dict | None:
         snapshot = self._snapshot(tenant_id)
         hospital = snapshot.hospitals.get(hospital_seq)
         if hospital is None:
             return None
-        return {
+        result = {
             **snapshot.map_metadata(self.country),
             "hospital": hospital.summary(snapshot.devices),
             "verifiedAddress": hospital.verified_address,
             "devices": [snapshot.devices[seq] for seq in hospital.device_seqs],
         }
+        if include_recordings:
+            # 클라이언트가 보낸 ID 목록을 받지 않고 현재 병원의 관리 장비로 범위를 고정한다.
+            result["todayRecordings"] = self._today_recordings(snapshot, hospital.device_seqs, device=False)
+        return result
 
     def resolve(self, tenant_id: str, device_seq: int, snapshot_id: str | None = None) -> dict | None:
         """선택 당시의 장비와 현재 관리 대상의 동일성을 검증한다."""
