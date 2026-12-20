@@ -1,4 +1,5 @@
 import json
+import time
 from typing import Any
 
 from boxer_company.config import settings as cs
@@ -43,15 +44,19 @@ class DeviceStateRedisClient:
     def load_device_and_agent_states(
         self,
         device_names: list[str],
+        *, paced: bool = False,
     ) -> dict[str, dict[str, Any]]:
         names = [str(name or "").strip() for name in device_names if str(name or "").strip()]
         if not names:
             return {}
 
         snapshot: dict[str, dict[str, Any]] = {}
-        batch_size = 200
+        # 기존 LED 점검 주기는 유지한다. 지도 전용 Reader에서는 큰 장비 JSON이
+        # 한순간에 전송되지 않도록 요청을 분산하고 에이전트 상태까지 같은 묶음에서 읽는다.
+        batch_size = 4 if paced else 200
         for start in range(0, len(names), batch_size):
-            # 장비 수가 늘어나도 단일 MGET 요청이 너무 커지지 않게 장비/agent 키를 묶어서 읽는다.
+            if paced and start:
+                time.sleep(0.015)
             batch_names = names[start : start + batch_size]
             device_keys = [f"device:{name}" for name in batch_names]
             agent_keys = [f"agent:{name}" for name in batch_names]

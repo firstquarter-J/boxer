@@ -193,7 +193,6 @@ def _create_fleet_app(
     """현지 읽기 전용 API는 병원 조회 두 경로와 상태 확인만 등록한다."""
     from boxer_company.devices.dashboard import DeviceDashboard
     from boxer_company_api.dashboard import create_dashboard_router
-    from boxer_company_api.fleet_sampling import register_monitor
 
     def ready() -> bool:
         return allowed
@@ -201,11 +200,10 @@ def _create_fleet_app(
     app = _create_http_app(profile, ready)
     if profile is None or not allowed:
         return app
-    # 검증된 웹 호출자가 가진 단일 조직에만 관측 이력을 묶는다. 대화 모델은 생성하지 않는다.
+    # 웹 호출자의 단일 조직으로 범위를 고정한다. 실제 장비 조회는 요청이 들어올 때만 실행한다.
     caller, = settings.callers
     tenant, = caller.tenant_ids
     dashboard = DeviceDashboard(tenant, profile=profile)
-    register_monitor(app, dashboard, settings.fleet_history_path, ready)
     app.include_router(create_dashboard_router(dashboard, CallerRegistry(settings), ready))
     return app
 
@@ -371,12 +369,7 @@ def create_company_api_app(
 
                 app.state.device_dashboard = dashboard
                 app.state.web_recording_turns = WebRecordingTurns()
-            if api_settings.fleet_history_path:
-                from boxer_company_api.fleet_sampling import register_monitor
-
-                register_monitor(app, dashboard, api_settings.fleet_history_path, is_ready)
-            planner = getattr(runtime, "plan_fleet_filter", None) if api_settings.natural_language_read_enabled else None
-            app.include_router(create_dashboard_router(dashboard, caller_registry, is_ready, planner))
+            app.include_router(create_dashboard_router(dashboard, caller_registry, is_ready))
 
     if hpa_change_runtime is not None:
         # HPA HTTP route는 Slack payload 수집과 delivery transport만 받고,
