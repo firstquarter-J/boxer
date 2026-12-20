@@ -4,17 +4,13 @@ from __future__ import annotations
 
 import json
 import re
-from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import httpx
 
 from boxer_company.config.deployment import load_deployment_profile
-from boxer_company.devices.fleet_query import interpret
 
 _AS_OF = "2026-12-04T15:00:00+09:00"
-_END = datetime.fromisoformat(_AS_OF)
-_START = _END - timedelta(days=1)
 _TODAY = _AS_OF[:10]
 _YESTERDAY = "2026-12-03"
 _SNAPSHOT = "demo-20261204"
@@ -39,10 +35,6 @@ _RECORDINGS = {
 }
 # 해외 데모에는 장비별 녹화 이력이 없어 병원별 예시 합계만 제공한다.
 _OVERSEAS_COUNTS = {"us": (5, 3), "id": (2, 0), "vn": (0, 4)}
-_REGIONS = {
-    "kr": ("서울 용산구", "부산 부산진구", "대구 중구", "대전 서구", "서울 중구", "서울 마포구", "서울 강남구"),
-    "us": ("로스앤젤레스", "뉴욕"), "id": ("자카르타", "수라바야"), "vn": ("하노이", "호찌민"),
-}
 # 번호와 예시 좌표는 국가별로 관리한다. 해외 병원의 모의 장비 상태는 좌표 뒤에 방 순서대로 둔다.
 _MAP_HOSPITALS = {
     "kr": (
@@ -111,75 +103,21 @@ def _counts(devices: list[dict]) -> dict[str, int]:
     return counts
 
 
-def _map_metrics(country: str, seq: int, devices: list[dict], moment: datetime) -> dict:
-    kr = country == "kr"
-    stamp = moment.isoformat()
-    offline = {5: f"{_TODAY}T14:56:00+09:00", 6: f"{_TODAY}T14:58:00+09:00"}.get(seq) if kr else None
-    since = None
-    versions = {}
-    for device in devices:
-        if device["status"] == "attention":
-            start = (device["events"][0]["occurredAt"] if device["events"]
-                     else offline or f"{_TODAY}T14:52:00+09:00")
-            if stamp < start:
-                device["status"] = "healthy"
-            else:
-                since = min(since or start, start)
-        if kr and device["deviceSeq"] == 11 and stamp < f"{_TODAY}T14:10:00+09:00":
-            device["version"] = "2.11.317"
-        version = versions.setdefault(device["version"], {"count": 0, "attention": 0, "unknown": 0})
-        version["count"] += 1
-        version["unknown"] += int(device["status"] == "unknown")
-        version["attention"] += int(device["status"] == "attention")
-
-    alerts = Counter()
-    if kr and seq in (1, 5):
-        # 이번 주 이전 발생분과 오늘의 신규 이벤트를 구분한다.
-        alerts["captureboard"] = (2 if seq == 1 else 1) + int(bool(since))
-    elif kr and seq == 3 and since:
-        alerts["recording"] = 1
-    elif not kr and since:
-        alerts["captureboard"] = 1
-    updates = {}
-    if kr and seq == 7 and stamp >= f"{_TODAY}T14:10:00+09:00":
-        updates["success"] = 1
-        versions["2.11.321"]["changed"] = 1
-    if kr and seq in (4, 5, 6) and stamp >= f"{_TODAY}T14:57:00+09:00":
-        updates["failed" if seq == 5 else "requested"] = 1
-    return {
-        "region": _REGIONS[country][seq - 1], "contract": ("free" if seq % 2 else "paid") if kr else None,
-        "openNow": 9 <= moment.hour < 18 if kr else None,
-        "versions": versions, "alerts": dict(alerts), "attentionSince": since,
-        "disconnected": int(offline is not None and stamp >= offline),
-        "offlineSince": offline if offline and stamp >= offline else None,
-        "updates": updates, "added": int(kr and seq == 7), "removed": int(kr and seq == 2),
-    }
-
-
 def _map_response(country: str, path: str, body: dict) -> httpx.Response:
     rows = _MAP_HOSPITALS.get(country, ())
     if not rows:
         return httpx.Response(404, json={"code": "not_found"})
-    moment = _END
-    at = body.get("at")
-    if at is not None:
-        requested = datetime.fromisoformat(at)
-        if not requested.tzinfo or requested < _START or requested > _END:
-            return httpx.Response(404, json={"code": "not_found"})
-        moment = requested.astimezone(_END.tzinfo).replace(second=0, microsecond=0)
-    snapshot = _SNAPSHOT if country == "kr" else f"{_SNAPSHOT}-{country}"
     base = {
         "country": country,
         # 한국 지도 장비를 선택하면 기존 장비와 같은 스냅샷으로 대화를 연다.
-        "snapshotId": snapshot if at is None else f"{snapshot}-{int(moment.timestamp())}",
-        "asOf": moment.isoformat(), "historyStart": _START.isoformat(), "historyEnd": _AS_OF,
+        "snapshotId": _SNAPSHOT if country == "kr" else f"{_SNAPSHOT}-{country}",
+        "asOf": _AS_OF,
         "sourceErrors": [],
     }
     hospitals = []
     for seq, name, lat, lng, *states in rows:
         if country == "kr":
-            # 재생용 상태 변경이 이후 실시간 조회나 대화에 남지 않도록 사본에서만 계산한다.
-            devices = [device.copy() for device in _DEVICES if device["hospitalName"] == name]
+            devices = [device for device in _DEVICES if device["hospitalName"] == name]
         else:
             devices = []
             for room, status in enumerate(states, start=1):
@@ -190,11 +128,10 @@ def _map_response(country: str, path: str, body: dict) -> httpx.Response:
                     "status": status, "reason": _REASONS[status],
                     "lastReportedAt": _AS_OF if status != "unknown" else None, "events": [],
                 })
-        metrics = _map_metrics(country, seq, devices, moment)
         hospital = {
             "hospitalSeq": seq, "hospitalName": name, "lat": lat, "lng": lng,
             "deviceCount": len(devices),
-            "counts": _counts(devices), "metrics": metrics,
+            "counts": _counts(devices),
         }
         if path.endswith(f"/{seq}"):
             if body.get("includeRecordings"):
@@ -203,7 +140,9 @@ def _map_response(country: str, path: str, body: dict) -> httpx.Response:
                     if country == "kr" else _OVERSEAS_COUNTS[country][seq - 1]
                 )
                 zone = load_deployment_profile({"BOXER_COMPANY_COUNTRY": country}).timezone
-                base["todayRecordings"] = {"count": count, "queriedAt": _END.astimezone(zone).isoformat()}
+                base["todayRecordings"] = {
+                    "count": count, "queriedAt": datetime.fromisoformat(_AS_OF).astimezone(zone).isoformat(),
+                }
             return httpx.Response(200, json={**base, "hospital": hospital, "devices": devices})
         hospitals.append(hospital)
     if path.endswith("/query"):
@@ -225,8 +164,6 @@ class DemoCompanyApi:
         if snapshot and snapshot != _SNAPSHOT:
             return httpx.Response(409, json={"code": "snapshot_expired"})
         if path.startswith("/internal/v1/dashboard/hospitals/"):
-            if body.get("mapQuestion"):
-                return httpx.Response(200, json=interpret(body["mapQuestion"]))
             return _map_response(request.headers["X-Boxer-Country"], path, body)
 
         base = {

@@ -83,37 +83,6 @@ class HospitalCounts(BaseModel):
     healthy: int
 
 
-class VersionCount(BaseModel):
-    count: int
-    attention: int
-    unknown: int = 0
-    changed: int = 0
-    afterAlert: int = 0
-
-
-class FleetMetrics(BaseModel):
-    region: str | None = None
-    contract: Literal["paid", "free"] | None = None
-    alerts: dict[Literal["captureboard", "recording"], int] | None = None
-    updates: dict[Literal["requested", "success", "failed"], int] | None = None
-    versions: dict[str, VersionCount] = Field(default_factory=dict)
-    disconnected: int = 0
-    attentionSince: str | None = None
-    offlineSince: str | None = None
-    added: int | None = None
-    removed: int | None = None
-    openNow: bool | None = None
-
-
-class MapIntent(BaseModel):
-    filter: str
-    follow: bool = False
-    country: FleetCountry | None = None
-    region: str | None = None
-    minimum: int | None = None
-    version: str | None = None
-
-
 class Hospital(BaseModel):
     hospitalSeq: int
     hospitalName: str
@@ -124,8 +93,6 @@ class Hospital(BaseModel):
     siteCountry: Literal["us", "mx", "id", "vn"] | None = None
     deviceCount: int
     counts: HospitalCounts
-    metrics: FleetMetrics | None = None
-    work: dict | None = None
 
 
 class HospitalSnapshot(BaseModel):
@@ -136,8 +103,6 @@ class HospitalSnapshot(BaseModel):
 
 
 class Hospitals(HospitalSnapshot):
-    historyStart: str | None = None
-    historyEnd: str | None = None
     hospitals: list[Hospital]
 
 
@@ -156,9 +121,7 @@ class CountryHospitals(BaseModel):
     country: FleetCountry
     asOf: str | None = None
     status: Literal["ready", "unavailable"]
-    source: Literal["live", "directory", "history"] | None = None
-    historyStart: str | None = None
-    historyEnd: str | None = None
+    source: Literal["live", "directory"] | None = None
     sourceErrors: list[str] = Field(default_factory=list)
     hospitals: list[Hospital] = Field(default_factory=list)
 
@@ -288,21 +251,10 @@ class CompanyApi:
             raise WebProblem(502, "upstream_unavailable", "장비 정보를 확인할 수 없습니다.")
         return value
 
-    async def map_intent(self, actor: str, question: str) -> MapIntent:
+    async def hospitals(self, actor: str, country: FleetCountry) -> Hospitals:
         return await self._post(
-            "/internal/v1/dashboard/hospitals/query", actor, {"mapQuestion": question}, MapIntent,
+            "/internal/v1/dashboard/hospitals/query", actor, {}, Hospitals, country=country,
         )
-
-    async def hospitals(self, actor: str, country: FleetCountry, at: datetime | None = None) -> Hospitals:
-        value = await self._post(
-            "/internal/v1/dashboard/hospitals/query", actor, {"at": at.isoformat()} if at else {},
-            Hospitals, country=country,
-        )
-        if at is not None:
-            observed = datetime.fromisoformat(value.asOf)
-            if not observed.tzinfo or not 0 <= (at - observed).total_seconds() < 120:
-                raise WebProblem(404, "missing_history", "해당 시점의 관측 기록이 없습니다.")
-        return value
 
     async def hospital(
         self, actor: str, country: FleetCountry, hospital_seq: int, *, include_recordings: bool = False,

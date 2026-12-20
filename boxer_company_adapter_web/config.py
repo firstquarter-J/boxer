@@ -37,8 +37,6 @@ class WebSettings:
     demo: bool = False
     overseas_locations_path: Path | None = None
     us_map_api: MapApiSettings | None = None
-    visits_path: Path | None = None
-    hours_path: Path | None = None
     id_map_api: MapApiSettings | None = None
     vn_map_api: MapApiSettings | None = None
 
@@ -84,12 +82,7 @@ class WebSettings:
         overseas = os.environ.get("BOXER_COMPANY_WEB_OVERSEAS_LOCATIONS_PATH", "").strip()
         if ((us or indonesia or vietnam) and not overseas) or (overseas and not Path(overseas).is_absolute()):
             raise ValueError("해외 병원 위치 DB의 절대 경로가 필요합니다.")
-        visits = os.environ.get("BOXER_COMPANY_WEB_VISITS_PATH", "").strip()
-        hours = os.environ.get("BOXER_COMPANY_WEB_HOURS_PATH", "").strip()
-        if any(path and not Path(path).is_absolute() for path in (visits, hours)):
-            raise ValueError("운영 지도 설정에 절대 경로가 필요합니다.")
         return cls(
-            visits_path=Path(visits) if visits else None, hours_path=Path(hours) if hours else None,
             overseas_locations_path=Path(overseas) if overseas else None,
             origin=_checked_origin(os.environ.get("BOXER_COMPANY_WEB_ORIGIN", ""), local_http=False),
             workspace_id=_required("BOXER_COMPANY_WEB_WORKSPACE_ID", WORKSPACE_ID),
