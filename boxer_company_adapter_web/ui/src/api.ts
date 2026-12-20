@@ -28,7 +28,6 @@ export interface Device {
 interface Snapshot {
   snapshotId: string;
   asOf: string;
-  sourceAsOf?: Record<string, string | null>;
   sourceErrors: string[];
 }
 

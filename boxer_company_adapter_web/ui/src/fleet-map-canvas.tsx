@@ -1,68 +1,14 @@
 import {useEffect, useLayoutEffect, useRef, useState} from "react";
 import {createPortal} from "react-dom";
 import type {GeoJSONSource, Map as BaseMap} from "maplibre-gl";
-import {statusLabels, type DeviceStatus} from "./api";
+import {statusLabels, statusOrder, type DeviceStatus} from "./api";
 import {Icon} from "./icons";
-import "./fleet-layers.css";
 
 export type Coordinate = {lng: number; lat: number};
 export type Extent = {west: number; east: number; south: number; north: number};
-export type MapTone = DeviceStatus | "critical" | "servicing" | "updating";
-export type MapPin = Coordinate & {
-  id: string; label: string; status: DeviceStatus; estimated: boolean;
-  tone?: MapTone; pulse?: boolean; intensity?: number;
-};
-type Pixel = {x: number; y: number};
-type PinGroup = Pixel & {items: MapPin[]};
+export type MapPin = Coordinate & {id: string; label: string; status: DeviceStatus; estimated: boolean};
+type PinGroup = {x: number; y: number; items: MapPin[]};
 export type MapFocus = Extent | Coordinate;
-
-// 묶음에서는 먼저 확인할 상태를 표시하고, 수치 모드에서는 최댓값을 쓴다. 숫자는 항상 병원 수다.
-const toneOrder: MapTone[] = ["critical", "attention", "servicing", "updating", "unknown", "healthy"];
-const toneLabels = {...statusLabels, critical: "심각", servicing: "조치 중", updating: "업데이트 요청"};
-
-function weight(pin: MapPin) {
-  // 0건도 색상으로 표시하되 미수집 병원은 묶음의 최댓값 계산에서 제외한다.
-  const value = pin.intensity;
-  return value !== undefined && Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : -1;
-}
-
-function pinStyle(items: MapPin[]) {
-  const peak = items.reduce((max, item) => Math.max(max, weight(item)), -1);
-  if (peak >= 0) return {
-    className: "measured",
-    color: `hsl(${174 + 52 * peak} ${88 - 33 * peak}% ${26 + 5 * peak}%)`,
-    description: `${items.length > 1 ? "묶음 내 최대 " : ""}상대 강도 ${Math.round(peak * 100)}%`,
-  };
-  const tone = toneOrder.find((value) => items.some((pin) => (pin.tone ?? pin.status) === value)) ?? "unknown";
-  const pulse = items.some((pin) => pin.pulse ?? pin.tone === "critical");
-  return {className: tone + (pulse ? " pulse" : ""), description: toneLabels[tone]};
-}
-
-function TripRoute({points}: {points: Pixel[]}) {
-  // 출발 위치를 포함한 경로는 화면 좌표로만 그린다. 순번이 겹치는 근접 방문지는 한 배지로 묶는다.
-  const stops: (Pixel & {labels: string[]})[] = [];
-  points.forEach(({x, y}, i) => {
-    const near = stops.find((stop) => Math.hypot(stop.x - x, stop.y - y) < 28);
-    const label = i === 0 ? "출발" : String(i);
-    if (near) near.labels.push(label);
-    else stops.push({x, y, labels: [label]});
-  });
-  const line = points.map(({x, y}) => `${x},${y}`).join(" ");
-  return <div className="fleet-map-trip" role="img"
-    aria-label={points.length > 1 ? `출발지와 방문지 ${points.length - 1}곳의 직선 경로` : "출장 출발지"}>
-    <svg width="100%" height="100%" fill="none" strokeLinecap="round" strokeLinejoin="round">
-      {points.length > 1 && <>
-        <polyline points={line} stroke="white" strokeWidth="6"/>
-        <polyline points={line} stroke="#3457bd" strokeWidth="3" strokeDasharray="6 5"/>
-      </>}
-      <circle cx={points[0].x} cy={points[0].y} r="6" fill="#183a56" stroke="white" strokeWidth="2"/>
-    </svg>
-    {stops.map(({x, y, labels}) =>
-      <span key={labels[0]} style={{left: x, top: y}}>
-        {labels.length > 3 ? `${labels[0]} 외 ${labels.length - 1}곳` : labels.join(", ")}
-      </span>)}
-  </div>;
-}
 
 export function pinExtent(pins: Coordinate[]): Extent {
   const longitudes = pins.map(({lng}) => lng);
@@ -112,10 +58,8 @@ function focusMap(map: BaseMap, focus: MapFocus, area: HTMLElement) {
   });
 }
 
-export function FleetMapCanvas({pins, selectedId, focus, onManualMove, onGroup, onReset, route, prospect}: {
+export function FleetMapCanvas({pins, selectedId, focus, onManualMove, onGroup, onReset}: {
   pins: MapPin[];
-  route?: Coordinate[];
-  prospect?: (Coordinate & {label: string}) | null;
   selectedId?: string;
   focus: MapFocus | null;
   onManualMove: () => void;
@@ -127,7 +71,7 @@ export function FleetMapCanvas({pins, selectedId, focus, onManualMove, onGroup, 
   const [map, setMap] = useState<BaseMap | null>(null);
   const [initialView, setInitialView] = useState<{center?: Coordinate; zoom?: number}>({});
   const [status, setStatus] = useState<"loading" | "ready" | "unavailable">("loading");
-  const [{groups, points, target}, setOverlay] = useState<{groups: PinGroup[]; points: Pixel[]; target?: Pixel}>({groups: [], points: []});
+  const [groups, setGroups] = useState<PinGroup[]>([]);
   const [zoom, setZoom] = useState(0);
 
   useEffect(() => {
@@ -162,15 +106,12 @@ export function FleetMapCanvas({pins, selectedId, focus, onManualMove, onGroup, 
 
   useEffect(() => {
     if (!map) return;
-    // 배경 글자와 핀의 충돌을 피하도록 지도 워커에는 좌표와 선택 여부만 전달한다.
+    // 로컬 워커에서 핀과 선택된 이름표의 영역을 비운다. 병원명과 장비 정보는 전달하지 않는다.
     const update = () => {
-      const source = map.getSource<GeoJSONSource>("hospital-pins");
-      if (!source) return;
-      void source.setData({
+      void map.getSource<GeoJSONSource>("hospital-pins")?.setData({
         type: "FeatureCollection",
-        features: pins.map((pin) => ({
-          type: "Feature", properties: {selected: pin.id === selectedId},
-          geometry: {type: "Point", coordinates: [pin.lng, pin.lat]},
+        features: pins.map(({id, lng, lat}) => ({
+          type: "Feature", properties: {selected: id === selectedId}, geometry: {type: "Point", coordinates: [lng, lat]},
         })),
       });
     };
@@ -181,15 +122,11 @@ export function FleetMapCanvas({pins, selectedId, focus, onManualMove, onGroup, 
 
   useLayoutEffect(() => {
     if (!map) return;
-    const updatePins = () => setOverlay({
-      // 외부 명부에서 선택한 미설치 병원은 관리 병원 핀과 그 집계에 합치지 않는다.
-      target: prospect ? map.project(prospect) : undefined,
-      groups: groupVisiblePins(map, pins), points: route?.map((point) => map.project(point)) ?? [],
-    });
+    const updatePins = () => setGroups(groupVisiblePins(map, pins));
     const move = map.on("move", updatePins);
     updatePins();
     return () => move.unsubscribe();
-  }, [map, pins, route, prospect]);
+  }, [map, pins]);
 
   useLayoutEffect(() => {
     const area = visibleArea.current;
@@ -209,20 +146,15 @@ export function FleetMapCanvas({pins, selectedId, focus, onManualMove, onGroup, 
   return <div className="fleet-map-viewport" role="group" aria-label="병원 지도">
     <div className="fleet-map-base" ref={container}/>
     <div className="fleet-map-visible-area" ref={visibleArea} aria-hidden="true"/>
-    {map && prospect && target && createPortal(
-      <div className="fleet-prospect" style={{left: target.x, top: target.y}}>
-        <span>미설치 / {prospect.label}</span>
-      </div>, map.getCanvasContainer())}
-    {map && points.length > 0 && createPortal(<TripRoute points={points}/>, map.getCanvasContainer())}
     {map && createPortal(groups.map(({x, y, items}) => {
       const first = items[0];
       const isGroup = items.length > 1;
-      const {className, color, description} = pinStyle(items);
+      const pinStatus = statusOrder.find((status) => items.some((item) => item.status === status)) ?? "unknown";
       const estimated = !isGroup && first.estimated;
       const label = isGroup ? `병원 ${items.length}곳 지도 영역` : first.label + (estimated ? " (도로 구간 추정)" : "");
-      return <button key={first.id} className={`fleet-map-marker ${className}${isGroup ? " cluster" : estimated ? " estimated" : ""}`}
-        style={{left: x, top: y, backgroundColor: color}} aria-label={label} aria-description={description}
-        title={`${label}, ${description}`} type="button"
+      return <button key={first.id} className={`fleet-map-marker ${pinStatus}${isGroup ? " cluster" : estimated ? " estimated" : ""}`}
+        style={{left: x, top: y}} aria-label={label} aria-description={statusLabels[pinStatus]}
+        title={`${label}, ${statusLabels[pinStatus]}`} type="button"
         aria-pressed={items.some(({id}) => id === selectedId)} onClick={() => onGroup(items)}>
         {isGroup ? items.length : <Icon name="pin" size={15}/>}
         {!isGroup && first.id === selectedId && <span className="fleet-map-pin-label">{label}</span>}

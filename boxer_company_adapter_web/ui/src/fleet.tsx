@@ -18,7 +18,6 @@ const sources: Record<string, string> = {
   redis: "연결 상태",
   notifications: "최근 이벤트",
   led: "LED 점검",
-  weekly: "주간 알림", updates: "업데이트", history: "과거 관측",
 };
 
 export function unavailableSources(errors: string[]) {
