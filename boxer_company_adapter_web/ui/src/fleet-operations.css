@@ -33,7 +33,7 @@
 .ops-query form button, .ops-visits button, .ops-show { color: white; background: var(--accent); font-weight: 620; }
 .ops-show, .ops-fit { width: 100%; margin: 9px 0 3px; min-height: 34px; }
 .ops-fit { position: sticky; bottom: 0; }
-.ops-examples, .ops-chips, .ops-toggle { display: flex; gap: 5px; flex-wrap: wrap; margin: 8px 0; }
+.ops-examples, .ops-chips { display: flex; gap: 5px; flex-wrap: wrap; margin: 8px 0; }
 .ops-chips, .ops-section { border-top: 1px solid var(--line); padding-top: 11px; margin-top: 12px; }
 .ops-examples button { border: 0; background: none; padding: 2px; color: var(--accent); font-size: 11px; }
 .ops-examples button:hover { text-decoration: underline; }
@@ -41,8 +41,6 @@
 .ops-chips button[aria-pressed=true], .ops-row[aria-pressed=true], .ops-chips button:hover {
   background: var(--accent-light); color: var(--accent); border-color: #97c7bf;
 }
-.ops-toggle { font-size: 12px; align-items: center; }
-.ops-toggle input { accent-color: var(--accent); }
 .ops-result { display:flex; flex-wrap: wrap; gap: 4px 8px; align-items:center; justify-content: space-between; margin: 10px 0 5px; }
 .ops-result b { font-size: 18px; }
 .ops-result button { background: var(--accent-light); color: var(--accent); font-size: 11px; text-align: left; }
@@ -57,7 +55,7 @@
 .ops-site p { color: var(--warn); font-weight: 660; }
 .ops-visits summary { color: var(--accent); cursor: pointer; font-weight: 700; }
 .ops-visits form { margin: 8px 0; }
-.ops-device-version { margin-top: 5px; color: var(--subtle); font-size: 11px; }
+.ops-device-reason { margin-top: 5px; color: var(--subtle); font-size: 11px; }
 .fleet-map-legend .critical i { background: #ff6885; }
 .fleet-map-legend .servicing i { background: #c594fa; }
 .fleet-map-legend .updating i { background: #82beff; }
@@ -110,6 +108,7 @@
     height: 67px; overflow: visible;
   }
   .ops-switch button { padding: 2px; font-size: clamp(10px, 3.25vw, 12px); }
+  .ops-switch button:last-child { grid-column: span 2; }
   .ops-switch button svg { display: none; }
   .has-ops .fleet-map-screen, .has-ops .fleet-map-zoom { display: none; }
   .has-ops .ops-drawer { max-height: min(48dvh, calc(100% - var(--panel-top) - var(--map-bottom) - 40px)); }

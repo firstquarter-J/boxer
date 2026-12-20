@@ -3,17 +3,17 @@ import type {Country, HospitalEntry as Site} from "./fleet-map";
 import {distance} from "./fleet-route";
 
 export const modes = {
-  monitor: "상태 관제", recordings: "녹화량", alerts: "장애 빈도", versions: "앱 버전",
+  monitor: "상태 관제", alerts: "장애 빈도", versions: "앱 버전",
   installs: "설치 현황", trip: "출장", market: "사업 분석", playback: "과거 재생",
 } as const;
 export type Mode = keyof typeof modes;
 export const filters = {
   all: "전체", attention: "확인 필요", healthy: "양호", unknown: "미확인", offline: "연결 끊김",
-  critical: "녹화 불가 확인", servicing: "조치 중", planned: "방문 예정", zero: "녹화 0건",
-  openZero: "진료 중 0건", drop: "급감 후보", captureboard: "캡처보드", recording: "녹화 이상",
+  critical: "녹화 불가 확인", servicing: "조치 중", planned: "방문 예정",
+  captureboard: "캡처보드", recording: "녹화 이상",
   alerts: "최근 7일 알림", repeated: "2회 이상", requested: "요청 수신", success: "버전 확인",
   afterAlert: "버전 변경 후 알림", failed: "요청 실패", older: "이전 버전", paid: "유료", free: "무료", changed: "대수 변동",
-  recordings: "녹화량", versions: "버전 분포",
+  versions: "버전 분포",
 };
 export type Filter = keyof typeof filters;
 export const workLabels = {
@@ -27,8 +27,7 @@ export type Work = {
 type VersionStats = {count: number; attention: number; unknown: number; changed: number; afterAlert: number};
 type Versions = Record<string, VersionStats>;
 export type Metrics = {
-  region?: string | null; contract?: "paid" | "free" | null; recordings?: number | null;
-  baseline?: number | null; openNow?: boolean | null;
+  region?: string | null; contract?: "paid" | "free" | null; openNow?: boolean | null;
   alerts?: {captureboard?: number; recording?: number} | null;
   updates?: {requested?: number; success?: number; failed?: number} | null;
   versions: Versions; disconnected: number; attentionSince?: string | null; offlineSince?: string | null;
@@ -40,11 +39,9 @@ export type Intent = {
 };
 export type Conditions = {filters: Filter[]; region?: string; version?: string; minimum?: number};
 export const empty: Conditions = {filters: []};
-const recordingFilters: Filter[] = ["recordings", "zero", "openZero", "drop"];
 const incidentFilters: Filter[] = ["alerts", "repeated", "captureboard", "recording"];
 
 export function asMode(filter: Filter): Mode {
-  if (recordingFilters.includes(filter)) return "recordings";
   if (incidentFilters.includes(filter)) return "alerts";
   if (["requested", "success", "failed", "afterAlert", "older", "versions"].includes(filter)) return "versions";
   if (["free", "paid", "changed"].includes(filter)) return "installs";
@@ -63,7 +60,7 @@ export function refine(current: Conditions, intent: Intent): Conditions | null {
   if (intent.region) next.region = intent.region;
   if (intent.version) next.version = intent.version;
   if (intent.minimum != null) {
-    if (!next.filters.some((k) => incidentFilters.includes(k) || k === "recordings")) return null;
+    if (!next.filters.some((k) => incidentFilters.includes(k))) return null;
     next.minimum = intent.minimum;
   }
   return next;
@@ -81,7 +78,6 @@ export function alertCount(m?: Metrics | null, filter?: Filter) {
 }
 
 export function metric(item: Site, mode: Mode, filter?: Filter) {
-  if (mode === "recordings") return item.metrics?.recordings ?? null;
   if (mode === "alerts") return alertCount(item.metrics, filter);
   if (mode === "installs") return item.deviceCount;
   return null;
@@ -96,12 +92,6 @@ export function tone(item: Site): MapTone {
 
 export function needsAttention(item: Site) {
   return item.counts.attention > 0 || ["blocked", "planned", "servicing"].includes(item.work?.state ?? "");
-}
-
-export function isDrop(m?: Metrics | null) {
-  // 같은 요일 4주 평균에 최소 표본을 두며 휴진이나 원천 누락을 급감으로 단정하지 않는다.
-  return m?.recordings != null && m.baseline != null && m.baseline >= 5 && m.openNow !== false
-    && m.recordings <= m.baseline * 0.5;
 }
 
 export const versionSort = (a: string, b: string) => b.localeCompare(a, "en", {numeric: true});
@@ -133,10 +123,6 @@ export function matches(s: Site, q: Conditions, highest?: string) {
       case "offline": return !!m?.disconnected;
       case "critical": return s.work?.state === "blocked";
       case "servicing": case "planned": return s.work?.state === key;
-      case "drop": return isDrop(m);
-      case "zero": return m?.recordings === 0;
-      case "openZero": return m?.recordings === 0 && m.openNow === true;
-      case "recordings": return m?.recordings != null && m.recordings >= (q.minimum ?? 0);
       case "repeated": case "alerts": case "captureboard": case "recording":
         return (alertCount(m, key) ?? -1) >= (q.minimum ?? (key === "repeated" ? 2 : 1));
       case "success": case "failed": case "requested": return !!m?.updates?.[key];
@@ -152,7 +138,7 @@ export function matches(s: Site, q: Conditions, highest?: string) {
 
 export function mapPins(sites: Site[], mode: Mode, filter: Filter | undefined,
   highest: Map<Country, string | undefined>, version?: string): MapPin[] {
-  const numeric = ["recordings", "alerts", "installs"].includes(mode);
+  const numeric = mode === "alerts" || mode === "installs";
   const max = numeric ? Math.max(1, ...sites.map(s => metric(s, mode, filter) ?? 0)) : 1;
   return sites.flatMap((s): MapPin[] => {
     if (!s.location) return [];

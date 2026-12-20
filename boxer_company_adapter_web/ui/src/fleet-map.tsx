@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useMemo, useRef, useState, type ReactNode} from "react";
-import {formatTime, recordingCountLabel, request, statusLabels, statusOrder, type Device, type DeviceStatus} from "./api";
-import {DeviceStatusBadge, unavailableSources} from "./fleet";
+import {formatTime, request, statusLabels, statusOrder, type Device, type DeviceStatus} from "./api";
+import {DeviceStatusBadge, TodayRecordings, unavailableSources} from "./fleet";
 import {FleetMapCanvas, pinExtent, type Coordinate, type Extent, type MapFocus, type MapPin} from "./fleet-map-canvas";
 import {Icon} from "./icons";
 import "./fleet-map.css";
@@ -98,22 +98,13 @@ const locationLabels = {
   facility: "기관 위치 확인", address: "주소 기준 위치", interpolated: "도로 구간 추정 위치", pending: "위치 미확인",
 };
 
-function deviceFacts(device: Device, country: Country) {
-  return <dl className="fleet-map-device-facts">
-    <div><dt>마지막 보고</dt><dd>{formatTime(device.lastReportedAt)}</dd></div>
-    {country === "kr"
-      ? <div><dt>녹화 수</dt><dd>{recordingCountLabel(device.recordingCount)}</dd></div>
-      : <div><dt>판정 사유</dt><dd>{device.reason}</dd></div>}
-  </dl>;
-}
-
 function sourceWarning(snapshot: CountrySnapshot | HospitalDetails) {
   if (snapshot.sourceErrors.includes("history")) return "해당 시각 관측 기록 없음";
   if (snapshot.sourceErrors.includes("api")) return "상태 조회 실패";
   return snapshot.sourceErrors.length ? `${unavailableSources(snapshot.sourceErrors)} 조회 불가` : "";
 }
 
-// 장비 상태나 녹화 지표 장애는 명부 검증과 분리한다. API 장애로 대체된 명부는 조회만 가능하다.
+// 장비 상태 조회 오류는 명부 검증과 분리한다. API 장애로 대체된 명부는 조회만 가능하다.
 function hasCurrentDirectory(snapshot?: CountrySnapshot | HospitalDetails | null) {
   return !!snapshot && !snapshot.sourceErrors.some(source => ["api", "inventory", "directory"].includes(source));
 }
@@ -185,8 +176,11 @@ function HospitalPanel({hospital, details, error, onClose, onRetry, onOpenDevice
               <div><strong>{device.deviceName}</strong>{device.roomName && <p>{device.roomName}</p>}</div>
               <DeviceStatusBadge status={device.status}/>
             </div>
-            {deviceFacts(device, hospital.country)}
-            <p className="ops-device-version">앱 {device.version || "버전 미확인"} / {device.reason}</p>
+            <dl className="fleet-map-device-facts">
+              <div><dt>마지막 보고</dt><dd>{formatTime(device.lastReportedAt)}</dd></div>
+              <div><dt>앱 버전</dt><dd>{device.version || "미확인"}</dd></div>
+            </dl>
+            <p className="ops-device-reason">{device.reason}</p>
             {hospital.country === "kr" && <button className="text-button" onClick={() => onOpenDevice(device.deviceSeq)}>
               장비 상세<Icon name="chevron" size={13}/>
             </button>}
@@ -246,7 +240,6 @@ export default function FleetMap({onOpenDevice, onSessionError, csrf}: {
   const [tools, setTools] = useState(false);
   const [criteria, setCriteria] = useState<Conditions>(empty);
   const [compare, setCompare] = useState(false);
-  const [heat, setHeat] = useState(true);
   const [visits, setVisits] = useState(false);
   const [hoursOk, setHoursOk] = useState(true);
   const [prospect, setProspect] = useState<(Coordinate & {label: string}) | null>(null);
@@ -414,7 +407,7 @@ export default function FleetMap({onOpenDevice, onSessionError, csrf}: {
     s => (!scope || scope === s.country) && matches(s, conditions, highest.get(s.country)));
   const matching = useMemo(() => {
     const rows = select(countryEntries, null, criteria).filter(s => s.searchName.includes(normalizedQuery));
-    if (["recordings", "alerts", "installs"].includes(mode)) {
+    if (["alerts", "installs"].includes(mode)) {
       rows.sort((a, b) => (metric(b, mode, alertFilter) ?? -1) - (metric(a, mode, alertFilter) ?? -1));
     } else if (mode === "monitor") {
       rows.sort((a,b) => Number(needsAttention(b)) - Number(needsAttention(a)));
@@ -555,6 +548,9 @@ export default function FleetMap({onOpenDevice, onSessionError, csrf}: {
         if (currentHospital) setDetailRevision((value) => value + 1);
         else setRevision((value) => value + 1);
       }}>
+      {currentHospital && details?.source === "live" && at === null && !details.sourceErrors.includes("inventory") &&
+        <TodayRecordings key={currentHospital.key + "-recordings"} onError={onSessionError}
+          path={`/api/fleet-map/${currentHospital.country}/hospitals/${currentHospital.hospitalSeq}`}/>}
       {currentHospital && <VisitLog site={currentHospital} key={currentHospital.key} csrf={csrf} enabled={visits}
         canRecord={hasCurrentDirectory(selectedSnapshot) && hasCurrentDirectory(details)}
         reload={() => setRevision(v => v + 1)} onError={onSessionError}/>}
@@ -572,7 +568,7 @@ export default function FleetMap({onOpenDevice, onSessionError, csrf}: {
   }
 
   return <div ref={page} className={`fleet-map-page${fullscreen ? " is-immersive" : ""}${panelOpen ? " has-panel" : ""}${replay ? " has-replay" : ""}${showTools ? " has-ops" : ""}`}>
-    <FleetMapCanvas prospect={prospect} heatmap={mode === "recordings" && heat} route={mode === "trip" ? route : undefined} focus={focus} onManualMove={releaseFocus} onGroup={onGroup} pins={pins} selectedId={selected?.key}
+    <FleetMapCanvas prospect={prospect} route={mode === "trip" ? route : undefined} focus={focus} onManualMove={releaseFocus} onGroup={onGroup} pins={pins} selectedId={selected?.key}
       onReset={() => {setProspect(null); setSelected(null); setListOpen(false); setFilter(null); changeConditions(empty);}}/>
     <div className="fleet-map-toolbar">
       <div className="fleet-map-search">
@@ -634,13 +630,13 @@ export default function FleetMap({onOpenDevice, onSessionError, csrf}: {
           <OperatorQuery key={`${country}-${mode}`} csrf={csrf} onIntent={interpret} onError={onSessionError}/>
           {!hoursOk && <p className="ops-warning">진료시간 자료 확인 필요</p>}
           <Analysis mode={mode} items={matching} base={countryEntries} criteria={criteria} change={changeConditions}
-            compare={compare} heat={heat} setHeat={setHeat} open={openKey}/>
+            compare={compare} open={openKey}/>
           <button className="ops-show" onClick={showDirectory}>결과 목록 {matching.length.toLocaleString()}곳 <Icon name="chevron" size={15}/></button>
           <div className="ops-top">
             {matching.slice(0,8).map(s => <button key={s.key} onClick={() => openHospital(s)} className="ops-row">
               <span>{s.hospitalName}</span><b>{metric(s, mode, alertFilter) != null
                 ? metric(s, mode, alertFilter) + (mode === "installs" ? "대" : "건")
-                : ["recordings", "alerts"].includes(mode) ? "미확인" : statusLabels[s.status]}</b></button>)}
+                : mode === "alerts" ? "미확인" : statusLabels[s.status]}</b></button>)}
           </div>
         </>}
       </div>
@@ -668,7 +664,7 @@ export default function FleetMap({onOpenDevice, onSessionError, csrf}: {
       }}>점검 대상 {matching.filter(needsAttention).length}곳　관제 열기 ›</button>}
       {label(criteria) && <button onClick={() => changeConditions(empty)}>{label(criteria)} ×</button>}
       <div className="fleet-map-legend" aria-label="지도 표시 기준">
-        {["recordings", "alerts", "installs", "versions"].includes(mode)
+        {["alerts", "installs", "versions"].includes(mode)
           ? <span className="ops-ramp">{mode === "versions" ? (criteria.version === "unknown" ? "버전 미확인" : criteria.version || "국가별 최고 버전") + " 비율 " : ""}낮음 <i/> 높음　회색은 미확인</span> : <>
             {statusOrder.map((status) => <span key={status} className={status}><i/>{statusLabels[status]}</span>)}
             <span className="critical"><i/>녹화 불가</span><span className="updating"><i/>업데이트 요청</span><span className="servicing"><i/>조치 중</span>

@@ -21,7 +21,7 @@ const toneOrder: MapTone[] = ["critical", "attention", "servicing", "updating", 
 const toneLabels = {...statusLabels, critical: "심각", servicing: "조치 중", updating: "업데이트 요청"};
 
 function weight(pin: MapPin) {
-  // 0건과 지표 미수집을 구별한다. 값이 없는 병원은 히트맵에 기여하지 않는다.
+  // 0건도 색상으로 표시하되 미수집 병원은 묶음의 최댓값 계산에서 제외한다.
   const value = pin.intensity;
   return value !== undefined && Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : -1;
 }
@@ -112,9 +112,8 @@ function focusMap(map: BaseMap, focus: MapFocus, area: HTMLElement) {
   });
 }
 
-export function FleetMapCanvas({pins, selectedId, focus, onManualMove, onGroup, onReset, heatmap, route, prospect}: {
+export function FleetMapCanvas({pins, selectedId, focus, onManualMove, onGroup, onReset, route, prospect}: {
   pins: MapPin[];
-  heatmap?: boolean;
   route?: Coordinate[];
   prospect?: (Coordinate & {label: string}) | null;
   selectedId?: string;
@@ -163,38 +162,22 @@ export function FleetMapCanvas({pins, selectedId, focus, onManualMove, onGroup, 
 
   useEffect(() => {
     if (!map) return;
-    // 로컬 워커에서 핀 영역과 히트맵을 같은 좌표로 계산한다. 병원명과 장비 정보는 전달하지 않는다.
+    // 배경 글자와 핀의 충돌을 피하도록 지도 워커에는 좌표와 선택 여부만 전달한다.
     const update = () => {
       const source = map.getSource<GeoJSONSource>("hospital-pins");
       if (!source) return;
       void source.setData({
         type: "FeatureCollection",
         features: pins.map((pin) => ({
-          type: "Feature", properties: {selected: pin.id === selectedId, weight: Math.max(0, weight(pin))},
+          type: "Feature", properties: {selected: pin.id === selectedId},
           geometry: {type: "Point", coordinates: [pin.lng, pin.lat]},
         })),
       });
-      // 글자와 도로 기호 아래에 그려 확대해도 근처 지명이 가려지지 않게 한다.
-      const id = "hospital-heat";
-      if (heatmap && !map.getLayer(id)) {
-        map.addLayer({
-          id, type: "heatmap", source: "hospital-pins",
-          filter: [">", ["get", "weight"], 0],
-          paint: {
-            "heatmap-weight": ["get", "weight"],
-            "heatmap-radius": ["interpolate", ["linear"], ["zoom"], 2, 32, 10, 64, 15, 95],
-            "heatmap-intensity": ["interpolate", ["linear"], ["zoom"], 2, 0.4, 10, 2, 15, 3.2],
-            "heatmap-color": ["interpolate", ["linear"], ["heatmap-density"],
-              0, "rgba(61,208,185,0)", 0.15, "#65dec1", 0.5, "#27a7cd", 1, "#3842ad"],
-            "heatmap-opacity": 0.72,
-          },
-        }, "nearby-shops");
-      } else if (!heatmap && map.getLayer(id)) map.removeLayer(id);
     };
     const subscription = map.on("style.load", update);
     update();
     return () => subscription.unsubscribe();
-  }, [map, pins, selectedId, heatmap]);
+  }, [map, pins, selectedId]);
 
   useLayoutEffect(() => {
     if (!map) return;

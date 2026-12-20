@@ -10,12 +10,11 @@ import "./fleet-operations.css";
 
 const presets: Partial<Record<Mode, Filter[]>> = {
   monitor: ["all", "attention", "offline", "critical", "unknown", "healthy", "servicing", "planned"],
-  recordings: ["all", "zero", "drop", "openZero"],
   alerts: ["all", "captureboard", "recording", "repeated"],
   versions: ["all", "older", "requested", "success", "failed", "afterAlert"],
   installs: ["all", "paid", "free", "changed"],
 };
-const examples = ["서울에서 오늘 녹화가 없는 병원", "최근 일주일 캡처보드 장애", "그중 두 번 이상", "이 병원들 공통점은?"];
+const examples = ["서울에서 연결이 끊긴 병원", "최근 일주일 캡처보드 장애", "그중 두 번 이상", "이 병원들 공통점은?"];
 
 export function OperatorQuery({csrf, onIntent, onError}: {
   csrf: string; onIntent: (intent: Intent) => boolean; onError: (e: unknown) => void;
@@ -46,7 +45,7 @@ export function OperatorQuery({csrf, onIntent, onError}: {
   return <div className="ops-query">
     <form onSubmit={e => {e.preventDefault(); void search(text);}}>
       <input maxLength={250} value={text} aria-label="박서 지도 질문" disabled={busy}
-        onChange={e => setText(e.target.value)} placeholder={busy ? "질문 해석 중" : "예) 오늘 녹화량이 급감한 곳은?"}/>
+        onChange={e => setText(e.target.value)} placeholder={busy ? "질문 해석 중" : "예) 최근 일주일 녹화 장애"}/>
       <button aria-label="지도 질문 보내기" disabled={busy || !text.trim()}><Icon name="send" size={17}/></button>
     </form>
     <div className="ops-examples">{examples.map(item => <button key={item} disabled={busy}
@@ -76,19 +75,18 @@ function VersionStats({items, active, onVersion}: {
 }
 
 function RegionStats({items, onRegion}: {items: Site[]; onRegion: (v?: string) => void}) {
-  const totals = new Map<string, {sites: number; boxes: number; recordings: number; known: number}>();
+  const totals = new Map<string, {sites: number; boxes: number}>();
   for (const s of items) {
     const region = s.metrics?.region?.split(" ")[0] || "지역 미확인";
-    const row = totals.get(region) ?? {sites: 0, boxes: 0, recordings: 0, known: 0};
+    const row = totals.get(region) ?? {sites: 0, boxes: 0};
     row.sites++;
     row.boxes += s.deviceCount;
-    if (s.metrics?.recordings != null) {row.recordings += s.metrics.recordings; row.known++;}
     totals.set(region, row);
   }
-  return <section className="ops-section"><h3>지역별 병원 / 장비 / 녹화</h3>
+  return <section className="ops-section"><h3>지역별 병원 / 장비</h3>
     {Array.from(totals).sort((a,b) => b[1].boxes - a[1].boxes).map(([area, r]) =>
       <button className="ops-row" key={area} disabled={area === "지역 미확인"} onClick={() => onRegion(area)}>
-        <span>{area}</span><b>{r.sites}곳 / {r.boxes}대 / {r.known === r.sites ? r.recordings + "건" : "미확인"}</b>
+        <span>{area}</span><b>{r.sites}곳 / {r.boxes}대</b>
       </button>)}
   </section>;
 }
@@ -113,13 +111,12 @@ function Compare({items}: {items: Site[]}) {
   </section>;
 }
 
-export function Analysis({mode, items, base, criteria, change, compare, heat, setHeat, open}: {
+export function Analysis({mode, items, base, criteria, change, compare, open}: {
   mode: Mode; items: Site[]; base: Site[]; criteria: Conditions; change: (next: Conditions) => void;
-  compare: boolean; heat: boolean; setHeat: (v: boolean) => void; open: (key: string) => void;
+  compare: boolean; open: (key: string) => void;
 }) {
   const has = label(criteria);
   const weekly = items.filter(s => !!s.metrics?.alerts);
-  const volumes = items.filter(s => s.metrics?.recordings != null);
   const mutations = items.filter(s => s.metrics?.added != null);
   const nearby = mode === "monitor" ? regionalIssues(items) : [];
   return <>
@@ -138,12 +135,6 @@ export function Analysis({mode, items, base, criteria, change, compare, heat, se
         {nearby.slice(0,5).map(s => <button key={s.key} className="ops-row" onClick={() => open(s.key)}>{s.hospitalName}</button>)}
       </div>}
     </>}
-    {mode === "recordings" && <>
-      <label className="ops-toggle"><input type="checkbox" checked={heat} onChange={e => setHeat(e.target.checked)}/>녹화 밀도 히트맵</label>
-      <h3>{items.some(s => s.source === "history") ? "당일 누적" : "현지 오늘"} {volumes.length ? volumes.reduce((sum,s) => sum + s.metrics!.recordings!, 0).toLocaleString() + "건" : "미확인"}</h3>
-      <p>집계 가능 {volumes.length}곳, 시간표 확인 {volumes.filter(s => s.metrics?.openNow != null).length}곳</p>
-      <p>급감 후보는 현재 장비의 직전 4주 같은 요일, 비슷한 시각까지 평균 5건 이상에서 절반 이하로 줄어든 곳입니다. 휴진 확인 병원은 제외합니다.</p>
-    </>}
     {mode === "alerts" && <p>최근 7일 캡처보드와 녹화 알림 {weekly.length ? weekly.reduce((t,s) => t + alertCount(s.metrics)!,0) + "건" : "미확인"} / 조회 {weekly.length}곳. 알림은 복구 이후에도 집계됩니다.</p>}
     {mode === "versions" && <>
       <p>최근 24시간 내 장비별 마지막 요청 근거, 최신 로그 1만 건 기준. 이전 버전은 해당 국가에서 관측된 최고 버전 미만입니다. 버전 미확인 장비와 미확정 요청은 별도입니다.</p>
@@ -157,8 +148,8 @@ export function Analysis({mode, items, base, criteria, change, compare, heat, se
       <h3>최근 30일 관리 장비 증감</h3>
       <p>{mutations.length ? "증가 " + mutations.reduce((t,s) => t + s.metrics!.added!, 0) + "대 / 감소 " + mutations.reduce((t,s) => t + s.metrics!.removed!, 0) + "대" : "관측 자료 없음"}</p>
       <p>첫 관측 이후 계속 조회된 병원만 포함합니다. 실제 설치 및 철거 일자는 별도 확인이 필요합니다.</p>
+      <RegionStats items={items} onRegion={region => change({...criteria, region})}/>
     </>}
-    {(mode === "installs" || mode === "recordings") && <RegionStats items={items} onRegion={region => change({...criteria, region})}/>}
   </>;
 }
 
@@ -215,10 +206,8 @@ export function HospitalMetrics({site}: {site: Site}) {
   const elapsed = m.attentionSince ? Math.floor((Date.parse(site.asOf) - Date.parse(m.attentionSince)) / 60000) : -1;
   return <section className="ops-site">
     {elapsed >= 0 && <p>확인 필요 상태 {elapsed}분 경과</p>}
-    <div>현지 녹화 {m.recordings ?? "미확인"} / 4주 평균 {m.baseline ?? "미확인"}</div>
     {m.openNow != null && <div>{m.openNow ? "진료시간" : "진료시간 외"} / 등록 시간표 기준</div>}
     {m.disconnected > 0 && <div>연결 끊김 보고 {m.disconnected}대 / 네트워크와 장비 전원 확인 필요</div>}
-    {m.recordings === 0 && m.openNow === true && <div>진료시간 내 녹화 기록 없음 / 운영 여부와 업로드 상태 확인 필요</div>}
     {m.alerts && <div>7일 알림　캡처보드 {m.alerts.captureboard ?? 0}건 / 녹화 {m.alerts.recording ?? 0}건</div>}
     <div>{Object.entries(m.versions).map(([v,r]) => (v === "unknown" ? "버전 미확인" : v) + " × " + r.count).join(" / ")}</div>
     {m.updates && Object.entries(m.updates).map(([k,n]) => <span key={k}>{filters[k as Filter]} {n}대 </span>)}

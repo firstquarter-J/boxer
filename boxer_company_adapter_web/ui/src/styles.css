@@ -107,7 +107,7 @@ a { color: var(--accent); }
 .search-form input { width: 100%; border: 0; background: transparent; padding: 6px 6px; outline-offset: 0; min-width: 50px; }
 .search-form button { flex-shrink: 0; }
 .table-scroll { overflow-x: auto; }
-.equipment { border-collapse: collapse; width: 100%; min-width: 445px; }
+.equipment { border-collapse: collapse; width: 100%; min-width: 365px; }
 .equipment th { font-size: 12px; color: var(--subtle); text-align: left; background: var(--wash); font-weight: 670; word-break: keep-all; }
 .equipment th,.equipment td { padding: 11px 14px; }
 .equipment th:first-child,.equipment td:first-child { padding-left: 17px; }
@@ -129,10 +129,10 @@ a { color: var(--accent); }
 .device-summary { padding: 14px 16px 11px; }
 .location { display: flex; gap: 6px; align-items: center; color: var(--subtle); font-size: 13px; }
 .device-status { display: flex; gap: 7px; align-items: center; margin: 10px 0 13px; font-size: 12px; color: var(--subtle); }
-.device-measure { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-.device-measure > div { padding: 9px 11px; background: var(--wash); border-radius: 7px; }
+.recording-lookup { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 10px; padding: 8px 10px; border-radius: 7px; background: var(--wash); font-size: 12px; }
+.recording-lookup strong { font-size: 16px; font-variant-numeric: tabular-nums; }
+.recording-lookup small { flex-basis: 100%; color: var(--subtle); font-size: 11px; }
 dt { color: var(--subtle); font-size: 12px; }
-.device-measure dd { font-size: 19px; font-weight: 710; font-variant-numeric: tabular-nums; }
 .device-facts { display: grid; gap: 5px; margin: 12px 0 3px; }
 .device-facts div,.evidence-card dl div { display: flex; justify-content: space-between; gap: 8px; }
 .device-facts dd,.evidence-card dd { font-size: 12px; font-variant-numeric: tabular-nums; }
