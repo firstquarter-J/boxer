@@ -26,6 +26,11 @@ class DashboardScope(BaseModel):
     snapshotId: str | None = Field(None, pattern=r"^[a-f0-9]{32}$")
 
 
+class DetailQuery(DashboardScope):
+    # 목록 수집, 방문 기록 확인, 대화 시작은 녹화 집계를 실행하지 않는다.
+    includeRecordings: bool = False
+
+
 class HospitalQuery(DashboardScope):
     # 프록시의 병원 목록 POST 한 경로에서 재생 시각 또는 지도 필터 해석만 받는다.
     at: AwareDatetime | None = Field(None, strict=False)
@@ -87,8 +92,10 @@ def create_dashboard_router(
             page=query.page, snapshot_id=query.snapshotId,
         ))
 
-    def device_detail(request: Request, device_seq: int, scope: DashboardScope) -> dict:
-        return read(request, scope, lambda: dashboard.detail(scope.tenantId, device_seq, scope.snapshotId))
+    def device_detail(request: Request, device_seq: int, scope: DetailQuery) -> dict:
+        return read(request, scope, lambda: dashboard.detail(
+            scope.tenantId, device_seq, scope.snapshotId, include_recordings=scope.includeRecordings,
+        ))
 
     # 장비 상세와 대화로 이어지는 기존 화면은 한국 배포에만 노출한다.
     if dashboard.country == "kr":
@@ -106,7 +113,9 @@ def create_dashboard_router(
         return read(request, scope, lookup)
 
     @router.post("/hospitals/{hospital_seq}")
-    def hospital_detail(request: Request, hospital_seq: int, scope: DashboardScope) -> dict:
-        return read(request, scope, lambda: dashboard.hospital_detail(scope.tenantId, hospital_seq))
+    def hospital_detail(request: Request, hospital_seq: int, scope: DetailQuery) -> dict:
+        return read(request, scope, lambda: dashboard.hospital_detail(
+            scope.tenantId, hospital_seq, include_recordings=scope.includeRecordings,
+        ))
 
     return router

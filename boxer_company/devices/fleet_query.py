@@ -4,7 +4,6 @@ import re
 from collections.abc import Callable
 
 _FILTERS = {
-    "openZero": "진료시간 중 녹화 0건", "zero": "오늘 녹화 0건", "drop": "평소보다 녹화량 급감", "recordings": "녹화량 순위",
     "attention": "확인 필요", "healthy": "양호", "unknown": "장비 상태 미확인",
     "offline": "연결 끊김 보고", "alerts": "최근 7일 장비 알림",
     "captureboard": "최근 7일 캡처보드 이상", "recording": "최근 7일 녹화 이상",
@@ -19,13 +18,13 @@ _REGIONS = (
 )
 _COUNTRIES = {"한국": "kr", "국내": "kr", "미국": "us", "베트남": "vn", "인도네시아": "id"}
 _RULES = (
+    # 녹화량 질문이 병원 비교, 일반 알림이나 횟수 조건으로 바뀌지 않게 한다.
+    ("unsupported", "(녹화|촬영)(량|건수|횟수)"),
     ("compare", "공통|비교해|비슷한점"),
     ("all", "초기화|전부다시|전체보기|필터해제"),
     ("afterAlert", "(업데이트|배포|버전).*(후|뒤).*(문제|장애|이상|오류|알림)"),
-    ("zero", r"(녹화|촬영).*((?<![0-9])0건|영건|한건도|한번도|하나도|없|안된|안했|안한|제로)"),
-    ("drop", "(급감|감소|저조|줄어|줄었|떨어|적은)"),
-    ("captureboard", "캡[쳐처]보드|captureboard"), ("recording", "(녹화|촬영).*(오류|실패|장애|에러|이상발생)"),
-    ("recordings", "녹화|촬영"), ("older", "구버전|오래된버전|이전버전|낮은버전"),
+    ("captureboard", "캡[쳐처]보드|captureboard"), ("recording", r"(녹화|촬영).*(오류|실패|장애|에러|(?<!\d)이상|알림)"),
+    ("unsupported", "녹화|촬영"), ("older", "구버전|오래된버전|이전버전|낮은버전"),
     ("failed", "(업데이트|배포).*(실패|오류)"), ("success", "(업데이트|배포).*(성공|완료)"),
     ("requested", "업데이트.*(중|요청)"), ("versions", "버전|업데이트|배포현황"),
     ("unknown", "미확인|알수없|보고없"), ("offline", "끊|오프라인|연결안|단절"),
@@ -57,8 +56,6 @@ def interpret(question: str, fallback: Callable | None = None) -> dict:
     # '두 번 이상'의 이상은 장비 상태가 아니다. 이전 질문의 알림 종류를 그대로 적용한다.
     subject = text.replace(minimum.group(), "") if minimum else text
     focus = next((kind for kind, pattern in _RULES if re.search(pattern, subject)), None)
-    if focus == "zero" and "진료" in text:
-        focus = "openZero"
     if minimum and (focus is None or (follow and focus in {"attention", "alerts"})):
         focus = "refine"
     if not focus and version:
