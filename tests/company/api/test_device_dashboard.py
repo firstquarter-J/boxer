@@ -44,9 +44,8 @@ def test_web_dashboard_query_detail_and_snapshot_scope(monkeypatch, web_client):
     monkeypatch.setattr(dashboard.DeviceStateRedisClient, "from_settings", lambda: redis)
     monkeypatch.setattr(dashboard, "_load_recent_led_checks", lambda _: {(3, "MB2-X00001"): now.isoformat()})
     monkeypatch.setattr(dashboard, "_load_recent_notifications", lambda *_: {})
-    monkeypatch.setattr(device_summary, "load_device_recording_summaries", lambda *_: {
-        1: {"recordingCount": 0, "lastRecordedAt": None}
-    })
+    recordings = Mock(return_value={"recordingCount": 0, "lastRecordedAt": None})
+    monkeypatch.setattr(device_summary, "load_recording_summary", recordings)
     path = "/internal/v1/dashboard/devices"
     hospitals_path = "/internal/v1/dashboard/hospitals"
     with web_client("kr") as client:
@@ -56,7 +55,7 @@ def test_web_dashboard_query_detail_and_snapshot_scope(monkeypatch, web_client):
         result = client.post(path + "/query", json={**_SCOPE, "status": "attention"}).json()
         assert result["counts"] == {"attention": 1, "unknown": 1, "healthy": 0}
         (device,) = result["devices"]
-        assert device["deviceSeq"] == 1 and device["recordingCount"] == 0
+        assert device["deviceSeq"] == 1 and "recordingCount" not in device
         assert [event["kind"] for event in device["events"]] == ["led"]
         assert "개인정보" not in str(result)
         detail = client.post(path + "/1", json={**_SCOPE, "snapshotId": result["snapshotId"]}).json()
@@ -74,6 +73,20 @@ def test_web_dashboard_query_detail_and_snapshot_scope(monkeypatch, web_client):
         assert client.post(hospitals_path + "/9", json=_SCOPE).status_code == 404
         load_inventory.assert_called_once_with(include_coordinates=True)
         redis.load_device_and_agent_states.assert_called_once()
+        recordings.assert_not_called()
+
+        # 이름이 같은 다른 병원은 제외하고 선택한 대상만 읽는다. 결과는 공유 스냅샷에 남지 않는다.
+        requested = {**_SCOPE, "includeRecordings": True}
+        one = client.post(path + "/1", json=requested).json()["todayRecordings"]
+        assert one["count"] == 0 and one["lastRecordedAt"] is None
+        recordings.assert_called_once_with([1], now.date())
+        hospital = client.post(hospitals_path + "/4", json=requested).json()["todayRecordings"]
+        assert hospital["count"] == 0 and "lastRecordedAt" not in hospital
+        recordings.assert_called_with([2], now.date())
+        recordings.side_effect = TimeoutError()
+        assert client.post(path + "/1", json=requested).status_code == 503
+        assert "todayRecordings" not in client.post(path + "/1", json=_SCOPE).json()
+        recordings.reset_mock()
 
         # 조회 실패 직후의 60초 캐시가 이전 목록의 5분 유효기간을 연장하면 안 된다.
         now += timedelta(minutes=4, seconds=35)
@@ -81,6 +94,8 @@ def test_web_dashboard_query_detail_and_snapshot_scope(monkeypatch, web_client):
         unavailable = client.post(hospitals_path + "/3", json=_SCOPE).json()
         assert unavailable["sourceErrors"] == ["inventory"]
         assert unavailable["hospital"]["counts"] == {"attention": 0, "unknown": 1, "healthy": 0}
+        assert client.post(hospitals_path + "/3", json=requested).status_code == 503
+        recordings.assert_not_called()
         now += timedelta(seconds=25)
         assert client.post(hospitals_path + "/3", json=_SCOPE).status_code == 503
 
@@ -140,7 +155,6 @@ def test_hospital_directory_prefers_verified_addresses_and_rejects_ambiguous_upd
     redis = Mock()
     redis.load_device_and_agent_states.return_value = {}
     monkeypatch.setattr(dashboard.DeviceStateRedisClient, "from_settings", lambda: redis)
-    monkeypatch.setattr(device_summary, "load_device_recording_summaries", lambda *_: {})
     for name in ("_load_recent_notifications", "_load_recent_led_checks"):
         monkeypatch.setattr(dashboard, name, lambda *_: {})
 
@@ -166,16 +180,12 @@ def test_device_recording_aggregate_uses_single_kst_day_in_utc(monkeypatch):
     monkeypatch.setenv("AWS_REGION", "ap-northeast-2")
     monkeypatch.setattr(device_summary.settings, "DB_QUERY_ENABLED", True)
     connection = MagicMock()
+    connection.__enter__.return_value = connection
     cursor = connection.cursor.return_value.__enter__.return_value
-    cursor.fetchall.return_value = [
-        {"deviceSeq": 1, "recordingCount": 2, "lastRecordedAt": datetime(2026, 12, 4, 1)},
-    ]
+    cursor.fetchone.return_value = {"recordingCount": 2, "lastRecordedAt": datetime(2026, 12, 4, 1)}
     monkeypatch.setattr(device_summary, "_create_db_connection", lambda _: connection)
-    result = device_summary.load_device_recording_summaries([1, 2], date(2026, 12, 4))
-    assert result == {
-        1: {"recordingCount": 2, "lastRecordedAt": "2026-12-04T10:00:00+09:00"},
-        2: {"recordingCount": 0, "lastRecordedAt": None},
-    }
+    result = device_summary.load_recording_summary([1, 2], date(2026, 12, 4))
+    assert result == {"recordingCount": 2, "lastRecordedAt": "2026-12-04T10:00:00+09:00"}
     cursor.execute.assert_called_once()
     sql, params = cursor.execute.call_args.args
     assert "recordedAt >= %s AND recordedAt < %s" in sql
@@ -209,7 +219,7 @@ def test_us_map_only_token_and_24_hour_window_across_dst(monkeypatch, tmp_path, 
     cursor.fetchall.return_value = []
     monkeypatch.setattr(dashboard, "_create_db_connection", lambda _: db)
     monkeypatch.setattr(hospital_locations, "verified_locations", Mock())
-    monkeypatch.setattr(device_summary, "load_device_recording_summaries", Mock())
+    monkeypatch.setattr(device_summary, "load_recording_summary", Mock())
 
     # 이 테스트 프로세스만 미국 배포로 간주하고 실제 호출자 등록과 HTTP 권한 검사를 거친다.
     monkeypatch.setattr("boxer_company_api.app._deployment_matches_process", lambda _: True)
@@ -228,4 +238,4 @@ def test_us_map_only_token_and_24_hour_window_across_dst(monkeypatch, tmp_path, 
     assert cursor.execute.call_args.args[1][:2] == (datetime(2026, 3, 8, 7, 30), datetime(2026, 3, 9, 7, 30))
     load.assert_called_once_with(include_coordinates=False)
     hospital_locations.verified_locations.assert_not_called()
-    device_summary.load_device_recording_summaries.assert_not_called()
+    device_summary.load_recording_summary.assert_not_called()

@@ -92,7 +92,7 @@ class FleetHistory:
             previous = db.execute("SELECT stamp, errors FROM observations ORDER BY stamp DESC LIMIT 1").fetchone()
             if previous and stamp <= previous[0]:
                 return
-            # 연속한 두 장비 목록이 모두 유효해야 증감을 계산한다. 녹화, 알림 등 별도 지표의 실패는
+            # 연속한 두 장비 목록이 모두 유효해야 증감을 계산한다. 알림 등 별도 지표의 실패는
             # 관리 대수에 영향을 주지 않으므로 해당 시점의 변경을 누락시키지 않는다.
             continuous = (
                 previous is not None and stamp - previous[0] < _MAX_GAP
@@ -158,10 +158,17 @@ class FleetHistory:
                 (sample[0], sample[0]),
             )
             hospitals = [_decode(row[0]) for row in rows]
+        # 기존 90일 이력은 그대로 두고 재생할 때만 폐기한 녹화량 지표와 관련 오류를 제외한다.
+        for site in hospitals:
+            metrics = site.get("metrics")
+            if metrics:
+                metrics.pop("recordings", None)
+                metrics.pop("baseline", None)
         hospitals.sort(key=lambda site: (site["hospitalName"], site["hospitalSeq"]))
         return {
             "country": self._scope[0], "asOf": sample[1], "snapshotId": sample[2],
-            "sourceErrors": json.loads(sample[3]), "hospitals": hospitals,
+            "sourceErrors": [key for key in json.loads(sample[3]) if key not in {"recordings", "baseline"}],
+            "hospitals": hospitals,
         }
 
     def summary(self, as_of: datetime) -> dict[int, dict[str, int]]:

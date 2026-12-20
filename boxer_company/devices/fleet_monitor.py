@@ -16,8 +16,6 @@ _LOG = logging.getLogger(__name__)
 class FleetMonitor:
     def __init__(self, history: FleetHistory):
         self.history = history
-        self._baselines: dict[int, float] = {}
-        self._baseline_at: datetime | None = None
         self._since: dict[tuple[int, str], str] = {}
         self._offline: dict[tuple[int, str], str] = {}
         self._previous: datetime | None = None
@@ -25,13 +23,8 @@ class FleetMonitor:
         self.start: str | None = None
         self.end: str | None = None
 
-    def enrich(self, now, hospitals, devices, recordings, names, seqs, redis, collect, errors):
-        # 과거 4주 비교는 장비 수에 비례하는 집계여서 같은 현지 날짜 안에서 15분만 재사용한다.
-        if self._baseline_at is None or self._baseline_at.date() != now.date() or (
-            now.astimezone(UTC) - self._baseline_at.astimezone(UTC) >= timedelta(minutes=15)
-        ):
-            self._baselines = collect("baseline", lambda: fleet_metrics.load_recording_baselines(seqs, now))
-            self._baseline_at = None if "baseline" in errors else now
+    def enrich(self, now, hospitals, devices, names, seqs, redis, collect, errors):
+        # 녹화 실패는 장비 알림만으로 집계한다. 녹화량은 상세 요청에서만 조회해 관측 이력과 분리한다.
         week = collect("weekly", lambda: fleet_metrics.load_weekly_alerts(seqs, now))
         updates = collect("updates", lambda: fleet_metrics.load_update_states(names, now, redis))
 
@@ -76,14 +69,9 @@ class FleetMonitor:
             alerts = Counter()
             for seq in ids:
                 alerts.update(week.get(seq, {}))
-            # 일부 장비만 확인된 병원의 부분합을 0건이나 급감으로 해석하지 않는다.
-            complete = all(seq in recordings for seq in ids)
-            baseline = all(seq in self._baselines for seq in ids)
             ambiguous = any(row["reason"] == "장비명 식별 충돌" for row in rows)
             hospital.metrics = {
                 **hospital.metrics,
-                "recordings": sum(recordings[s]["recordingCount"] for s in ids) if complete else None,
-                "baseline": round(sum(self._baselines[s] for s in ids), 2) if baseline else None,
                 "alerts": dict(alerts) if not ambiguous and "weekly" not in errors else None,
                 "updates": dict(Counter(updates[row["deviceName"]] for row in rows if row["deviceName"] in updates))
                 if not ambiguous and "updates" not in errors else None,

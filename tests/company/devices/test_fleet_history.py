@@ -21,7 +21,9 @@ def test_playback_preserves_scope_and_real_observation_times_across_dst(tmp_path
     first = datetime(2026, 11, 1, 1, 59, tzinfo=zone)
     second = datetime(2026, 11, 1, 1, 0, tzinfo=zone, fold=1)
     history.record(first, [_site(2), _site(1, 2)], [])
-    history.record(second, [_site(2)], ["notifications"])
+    # 구버전 관측의 녹화량은 재생에서 제외하고 장비 알림과 관련 오류는 유지한다.
+    legacy = {**_site(2), "metrics": {"recordings": 7, "baseline": 4.5, "alerts": {"recording": 2}}}
+    history.record(second, [legacy], ["notifications", "baseline", "recordings"])
     # 재시작 뒤 같은 관측 또는 지연된 수집이 이미 저장된 상태를 바꾸면 안 된다.
     reopened = FleetHistory(path, country="us", tenant_id="T1")
     reopened.record(second, [], [])
@@ -29,7 +31,8 @@ def test_playback_preserves_scope_and_real_observation_times_across_dst(tmp_path
     assert reopened.bounds() == (first.isoformat(), second.isoformat())
     assert reopened.at(first)["hospitals"] == [_site(2), _site(1, 2)]
     frame = reopened.at(second.astimezone(UTC) + timedelta(seconds=10))
-    assert frame["hospitals"] == [_site(2)] and frame["sourceErrors"] == ["notifications"]
+    assert frame["hospitals"] == [{**_site(2), "metrics": {"alerts": {"recording": 2}}}]
+    assert frame["sourceErrors"] == ["notifications"]
     assert frame["asOf"] == second.isoformat() and len(frame["snapshotId"]) == 32
     with pytest.raises(ValueError, match="scope"):
         FleetHistory(path, country="kr", tenant_id="T1")
@@ -60,8 +63,8 @@ def test_fleet_only_sampling_skips_local_led_log_and_keeps_country_scope(tmp_pat
 def test_count_movements_exclude_observation_gaps_and_incomplete_inventory(tmp_path):
     history = FleetHistory(tmp_path / "history.db", country="kr", tenant_id="T1")
     start = datetime(2026, 12, 1, tzinfo=UTC)
-    # 녹화만 누락된 1분 전후의 증감은 유지하고, 장비 목록이 누락된 3분 전후만 제외한다.
-    errors = {1: ["recordings"], 3: ["inventory"]}
+    # 알림만 누락된 1분 전후의 증감은 유지하고, 장비 목록이 누락된 3분 전후만 제외한다.
+    errors = {1: ["notifications"], 3: ["inventory"]}
     for minute, count in enumerate([2, 5, 4, 1, 3, 0, 1]):
         history.record(start + timedelta(minutes=minute), [_site(count)] if count else [],
                        errors.get(minute, []))

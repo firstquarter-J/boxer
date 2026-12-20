@@ -22,7 +22,7 @@ from boxer_company.assistant.prompt_security import is_prompt_exfiltration_attem
 from boxer_company.assistant.routing.common import _DEVICE_NAME_TOKEN_PATTERN
 from boxer_company.integrations import box_db
 from boxer_company.recordings.agent_summary import SUMMARY_TOOLS
-from boxer_company.recordings.device_summary import load_device_recording_summaries
+from boxer_company.recordings.device_summary import load_recording_summary
 from boxer_company.recordings.query_dates import recording_count_dates
 
 KST = ZoneInfo("Asia/Seoul")
@@ -151,7 +151,7 @@ def answer_web_recording(
         return WebRecordingAnswer("failed", "질문 처리 시간이 초과됐어요.", used_llm=used_llm)
     try:
         if device and start is not None:
-            row = load_device_recording_summaries([device[0]], start)[device[0]]
+            row = load_recording_summary([device[0]], start)
             last = row["lastRecordedAt"]
         else:
             assert barcode is not None
