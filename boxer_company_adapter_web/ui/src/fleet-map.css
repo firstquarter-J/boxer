@@ -120,6 +120,7 @@
 .fleet-map-count.attention i { background: #d99525; }
 .fleet-map-count.healthy i { background: #39a68b; }
 .fleet-map-detail-meta { padding: 9px 12px 1px; }
+.fleet-map-hospital-body .recording-lookup { margin: 10px 10px 0; }
 .fleet-map-devices { padding: 8px 10px 9px; }
 .fleet-map-device { border: 1px solid #e0e9eb; border-radius: 8px; padding: 9px; }
 .fleet-map-device + .fleet-map-device { margin-top: 7px; }
@@ -130,6 +131,7 @@
 .fleet-map-device-facts > div { border-radius: 6px; background: var(--wash); padding: 5px 6px; }
 .fleet-map-device-facts dt { font-size: 10px; }
 .fleet-map-device-facts dd { font-size: 11px; font-weight: 650; }
+.fleet-map-device-reason { margin-top: 5px; color: var(--subtle); font-size: 11px; }
 .fleet-map-device .text-button { margin-top: 4px; font-size: 11px; }
 
 @media (max-width: 1030px) {

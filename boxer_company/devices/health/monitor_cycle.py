@@ -38,6 +38,7 @@ from boxer_company.devices.health.event_log import (
     start_device_health_monitor_event_archive_once,
 )
 from boxer_company.devices.health.led import redis_device_led_usb_presence
+from boxer_company.devices.health.status_snapshot import publish_connections
 from boxer_company.integrations.device_redis import DeviceStateRedisClient
 from boxer_company.devices.diagnostics.status import (
     _collect_runtime_checks,
@@ -971,7 +972,9 @@ def _load_device_health_monitor_redis_snapshot(
 ) -> Mapping[str, Mapping[str, Any]]:
     client = DeviceStateRedisClient.from_settings()
     client.ping()
-    return client.load_device_and_agent_states(list(device_names))
+    states = client.load_device_and_agent_states(list(device_names))
+    publish_connections(states)
+    return states
 
 
 def _result_from_redis(

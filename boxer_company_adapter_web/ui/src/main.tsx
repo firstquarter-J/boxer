@@ -103,7 +103,7 @@ function Console({session, onSessionError}: {
         {view === "fleet" && selection && <Chat {...chatProps} compact/>}
       </Fleet>
       {view === "map" && <Suspense fallback={<p className="loading-caption" role="status">운영 지도 불러오는 중</p>}>
-        <FleetMap csrf={session.csrfToken ?? ""} onOpenDevice={openDevice} onSessionError={onSessionError}/>
+        <FleetMap onOpenDevice={openDevice} onSessionError={onSessionError}/>
       </Suspense>}
       {view === "chat" && <div className="chat-page">
         <header className="page-heading">
@@ -158,7 +158,7 @@ function App() {
   return <main className="sign-in"><div className="panel sign-in-card">
     <Brand/>
     <h1>박서 운영 웹</h1>
-    <p>한국 장비 현황과 박서 대화</p>
+    <p>4개국 운영 지도, 한국 장비 현황과 박서 대화</p>
     {error ? <p className="inline-error" role="alert">{error}</p> : null}
     {session?.demo ? <button className="primary" onClick={() => setRevision((value) => value + 1)}>
       모의 화면 접속

@@ -3,11 +3,9 @@ from __future__ import annotations
 import asyncio
 import hmac
 import secrets
-import sqlite3
 import ssl
 import time
 from contextlib import AsyncExitStack, asynccontextmanager
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, TypeVar
 from urllib.parse import urlsplit
@@ -17,7 +15,6 @@ from fastapi import FastAPI, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import (
-    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -39,15 +36,16 @@ from boxer_company.access.membership import (
 from .auth import IdentityRejected, exchange_identity, login_url
 from .company_api import (
     CompanyApi,
+    CountryHospitals,
+    DeviceDetail,
     FleetCountry,
     HospitalDetail,
-    MapIntent,
     Status,
     Turn,
     WebProblem,
 )
 from .config import WebSettings
-from .fleet_map import apply_hours, fleet_countries, fleet_hospital
+from .fleet_map import fleet_countries, fleet_hospital
 from .state import (
     CONVERSATION_TTL_SECONDS,
     LOGIN_TTL_SECONDS,
@@ -56,12 +54,6 @@ from .state import (
     Sessions,
     WebSession,
 )
-from .visits import VisitBook, VisitInput
-
-
-class MapQuestion(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
-    question: str = Field(min_length=1, max_length=250)
 
 
 class ConversationInput(BaseModel):
@@ -137,7 +129,7 @@ def create_app(
     def api_client(ca_file: Path | None, client_pem: Path | None = None) -> httpx.AsyncClient:
         verify = ssl.create_default_context(cafile=ca_file) if ca_file or client_pem else True
         if client_pem:
-            # 미국 지도 전용 클라이언트 인증서와 키는 해당 연결 풀에서만 사용한다.
+            # 해외 지도 전용 클라이언트 인증서와 키는 해당 국가의 연결 풀에서만 사용한다.
             verify.load_cert_chain(client_pem)
         return httpx.AsyncClient(transport=company_transport, trust_env=False, verify=verify)
 
@@ -148,16 +140,11 @@ def create_app(
                 httpx.AsyncClient(transport=slack_transport, trust_env=False, timeout=8)
             )
             company = await stack.enter_async_context(api_client(settings.api_ca_file))
-            us = None
-            if settings.us_map_api and not settings.demo:
-                us = await stack.enter_async_context(
-                    api_client(settings.us_map_api.ca_file, settings.us_map_api.client_pem_file)
-                )
-            app.state.company = CompanyApi(settings, company, us)
-            app.state.visits = None
-            if settings.demo or settings.visits_path:
-                app.state.visits = VisitBook(settings.visits_path, settings.workspace_id)
-                stack.callback(app.state.visits.close)
+            map_clients = {}
+            if not settings.demo:
+                for country, api in settings.map_apis.items():
+                    map_clients[country] = await stack.enter_async_context(api_client(api.ca_file, api.client_pem_file))
+            app.state.company = CompanyApi(settings, company, map_clients)
             yield
 
     app = FastAPI(
@@ -323,63 +310,37 @@ def create_app(
         request: Request,
         device_seq: int,
         snapshotId: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+        includeRecordings: bool = False,
     ):
         session = await authorize(request)
         if not 0 < device_seq < 2**63:
             raise WebProblem(404, "device_not_found", "장비 정보를 확인할 수 없습니다.")
-        value = await app.state.company.device(session.user_id, device_seq, snapshotId)
+        value = await app.state.company.device(
+            session.user_id, device_seq, snapshotId, include_recordings=includeRecordings,
+        )
         await authorize(request)
-        return value
+        return _public_detail(value, includeRecordings)
 
     @app.get("/api/fleet-map")
-    async def fleet_map(request: Request, at: AwareDatetime | None = None):
+    async def fleet_map(request: Request) -> dict[str, list[CountryHospitals]]:
         session = await authorize(request)
-        if at is not None and at > datetime.now(UTC) and not settings.demo:
-            raise WebProblem(422, "invalid_time", "관측 시각을 확인해 주세요.")
-        countries = await fleet_countries(app.state.company, session.user_id, at)
-        hours_ok = await run_in_threadpool(apply_hours, settings, countries)
-        visits_ok = app.state.visits is not None
-        if visits_ok:
-            try:
-                await run_in_threadpool(app.state.visits.attach, countries, at)
-            except sqlite3.Error:
-                visits_ok = False
+        # 배포 전 열린 화면의 과거 시점 요청에 현재 상태를 표시하거나 4개국 조회를 반복하지 않는다.
+        if "at" in request.query_params:
+            raise WebProblem(422, "invalid_input", "운영 지도를 새로고침해 주세요.")
+        countries = await fleet_countries(app.state.company, session.user_id)
         await authorize(request)
-        return {"countries": countries, "visitsEnabled": visits_ok, "hoursAvailable": hours_ok}
-
-    @app.post("/api/fleet-map/interpret")
-    async def map_question(request: Request) -> MapIntent:
-        session = await authorize(request, csrf=True)
-        body = await read_input(request, MapQuestion)
-        result = await app.state.company.map_intent(session.user_id, body.question)
-        await authorize(request, csrf=True)
-        return result
-
-    @app.post("/api/fleet-map/{country}/hospitals/{hospital_seq}/visits")
-    async def record_visit(request: Request, country: FleetCountry, hospital_seq: int):
-        session = await authorize(request, csrf=True)
-        body = await read_input(request, VisitInput)
-        if app.state.visits is None:
-            raise WebProblem(503, "visits_disabled", "현장 기록 저장소 설정이 필요합니다.")
-        # 현재 권한으로 다시 읽은 명부의 국가, 번호, 이름이 모두 일치해야 저장한다.
-        latest = await fleet_hospital(app.state.company, session.user_id, country, hospital_seq)
-        # 조회 장애로 대체한 이전 목록은 읽기만 허용한다. 명부 전용 국가의 정상 조회는 유지한다.
-        if {"api", "inventory", "directory"}.intersection(latest.sourceErrors):
-            raise WebProblem(503, "site_unavailable", "병원 목록 갱신 후 다시 시도해 주세요.")
-        if latest.hospital.hospitalName != body.hospitalName:
-            raise WebProblem(409, "site_changed", "병원 정보를 새로고침해 주세요.")
-        await authorize(request, csrf=True)
-        try:
-            return await run_in_threadpool(app.state.visits.append, country, hospital_seq, body, session.user_id)
-        except sqlite3.Error:
-            raise WebProblem(503, "visit_failed", "현장 기록 저장에 실패했습니다.") from None
+        return {"countries": countries}
 
     @app.get("/api/fleet-map/{country}/hospitals/{hospital_seq}")
-    async def map_hospital(request: Request, country: FleetCountry, hospital_seq: int) -> HospitalDetail:
+    async def map_hospital(
+        request: Request, country: FleetCountry, hospital_seq: int, includeRecordings: bool = False,
+    ):
         session = await authorize(request)
-        value = await fleet_hospital(app.state.company, session.user_id, country, hospital_seq)
+        value = await fleet_hospital(
+            app.state.company, session.user_id, country, hospital_seq, include_recordings=includeRecordings,
+        )
         await authorize(request)
-        return value
+        return _public_detail(value, includeRecordings)
 
     @app.post("/api/conversations")
     async def create_conversation(request: Request):
@@ -446,6 +407,11 @@ def create_app(
     if (settings.ui_path / "assets").is_dir():
         app.mount("/assets", StaticFiles(directory=settings.ui_path / "assets"))
     return app
+
+
+def _public_detail(detail: DeviceDetail | HospitalDetail, include_recordings: bool) -> dict:
+    # 일반 상세에는 집계 필드를 생략한다. 요청했지만 조회할 수 없으면 null로 실제 0건과 구분한다.
+    return detail.model_dump(mode="json", exclude=None if include_recordings else {"todayRecordings"})
 
 
 def _public_turn(result: Turn) -> dict:

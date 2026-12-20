@@ -137,7 +137,6 @@ class CompanyApiSettings:
     operations_enabled: bool = True
     natural_language_read_enabled: bool = False
     dashboard_enabled: bool = False
-    fleet_history_path: str = ""
     request_log_enabled: bool = False
     request_log_path: str = _DEFAULT_REQUEST_LOG_SQLITE_PATH
     # 운영 점검이 reporter flag의 resolved 집합을 원문 env 없이 볼 수 있게
@@ -189,7 +188,6 @@ def load_company_api_settings(
         "natural_language_read_enabled": str(
             source.get("BOXER_COMPANY_NATURAL_LANGUAGE_READ_ENABLED", "false")
         ).strip().lower() in _TRUE_VALUES,
-        "fleet_history_path": str(source.get("BOXER_COMPANY_API_FLEET_HISTORY_PATH", "")).strip(),
         "dashboard_enabled": str(
             source.get("BOXER_COMPANY_API_DASHBOARD_ENABLED", "")
         ).strip().lower() in _TRUE_VALUES,
@@ -320,7 +318,6 @@ def load_company_api_settings(
     if country in FLEET_ONLY_COUNTRIES and (
         len(callers) != 1 or not is_company_web_read_caller(callers[0], country=country)
         or not assistant_options["dashboard_enabled"]
-        or not Path(assistant_options["fleet_history_path"]).is_absolute()
         or not all(source.get(key) for key in ("DB_USERNAME", "DB_PASSWORD", "DB_DATABASE"))
         or host != "127.0.0.1"
     ):

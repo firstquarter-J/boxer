@@ -26,7 +26,7 @@ def runtime(monkeypatch):
 @pytest.fixture
 def web_client():
     # 지도와 대화 모두 운영 설정 검증을 거친다. 해외는 지도 권한만 등록한다.
-    def create(country="kr", *, assistant=None, history_path=""):
+    def create(country="kr", *, assistant=None):
         token = "x" * 48
         capabilities = ["assistant.dashboard.read"]
         if country == "kr":
@@ -36,7 +36,6 @@ def web_client():
             "AWS_REGION": "us-east-1" if country == "us" else "ap-northeast-2",
             "BOXER_COMPANY_TIMEZONE": "America/Los_Angeles" if country == "us" else "Asia/Seoul",
             "BOXER_COMPANY_API_DASHBOARD_ENABLED": "true",
-            "BOXER_COMPANY_API_FLEET_HISTORY_PATH": str(history_path),
             "BOXER_COMPANY_NATURAL_LANGUAGE_READ_ENABLED": "true",
             "BOXER_COMPANY_API_CALLERS_JSON": json.dumps([{
                 "callerId": "web", "token": token, "tenantIds": ["T1"], "channels": ["web"],

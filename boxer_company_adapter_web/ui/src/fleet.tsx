@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   ApiError, formatTime, recordingCountLabel, request, statusLabels, statusOrder,
-  type Device, type DeviceDetail, type DeviceSelection, type DeviceSnapshot, type DeviceStatus,
+  type Device, type DeviceDetail, type DeviceSelection, type DeviceSnapshot, type DeviceStatus, type RecordingLookup,
 } from "./api";
 import { Icon } from "./icons";
 
@@ -18,8 +18,6 @@ const sources: Record<string, string> = {
   redis: "연결 상태",
   notifications: "최근 이벤트",
   led: "LED 점검",
-  recordings: "녹화 기록",
-  baseline: "평균 녹화량", weekly: "주간 알림", updates: "업데이트", history: "과거 관측",
 };
 
 export function unavailableSources(errors: string[]) {
@@ -28,6 +26,45 @@ export function unavailableSources(errors: string[]) {
 
 export function DeviceStatusBadge({ status }: {status: DeviceStatus}) {
   return <span className={"status " + status}><i/>{statusLabels[status]}</span>;
+}
+
+// 실시간 화면의 자동 갱신과 분리한다. 사용자가 누른 시점의 결과만 보관하고 대상 변경 시 취소한다.
+export function TodayRecordings({path, onError}: {path: string; onError: (error: unknown) => void}) {
+  const [summary, setSummary] = useState<RecordingLookup["todayRecordings"]>();
+  const [busy, setBusy] = useState(false);
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => () => pending.current?.abort(), []);
+
+  async function lookup() {
+    if (pending.current) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setBusy(true);
+    try {
+      const result = await request<RecordingLookup>(path + "?includeRecordings=true", {signal: controller.signal});
+      if (!controller.signal.aborted) setSummary(result.todayRecordings ?? null);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      onError(error);
+      setSummary(null);
+    } finally {
+      pending.current = null;
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  }
+
+  return <div className="recording-lookup" aria-live="polite">
+    <button type="button" className="text-button" onClick={lookup} disabled={busy}>
+      <Icon name={summary ? "refresh" : "clock"} size={15}/>
+      {busy ? "녹화 조회 중" : summary ? "오늘 녹화 다시 조회" : "오늘 녹화 조회"}
+    </button>
+    {!busy && summary === null && <span>녹화 조회 불가</span>}
+    {!busy && summary && <>
+      <strong>{recordingCountLabel(summary.count)}</strong>
+      {summary.lastRecordedAt && <span>마지막 녹화 {formatTime(summary.lastRecordedAt, true)}</span>}
+      <small>{summary.queriedAt.slice(0, 16).replace("T", " ")} (UTC{summary.queriedAt.slice(-6)}) 기준</small>
+    </>}
+  </div>;
 }
 
 export function Fleet({
@@ -210,7 +247,7 @@ export function Fleet({
         <div className="table-scroll">
           <table className="equipment" aria-busy={busy}>
             <thead><tr><th scope="col">장비 / 병원</th><th scope="col">현재 상태</th>
-              <th scope="col">오늘 녹화</th><th scope="col">마지막 보고</th></tr></thead>
+              <th scope="col">마지막 보고</th></tr></thead>
             <tbody>{snapshot?.devices.map((item) => <tr key={item.deviceSeq}
               className={item.deviceSeq === device?.deviceSeq ? "selected" : ""}
               onClick={() => select(item)}>
@@ -219,7 +256,6 @@ export function Fleet({
                 <small>{item.hospitalName} {item.roomName}</small>
               </td>
               <td><DeviceStatusBadge status={item.status}/></td>
-              <td className="numeral">{recordingCountLabel(item.recordingCount)}</td>
               <td className="numeral muted">{formatTime(item.lastReportedAt)}</td>
             </tr>)}</tbody>
           </table>
@@ -252,17 +288,12 @@ export function Fleet({
         <div className={"device-summary " + (mobilePanel === "chat" ? "mobile-summary-hidden" : "")}>
           <div className="location"><Icon name="hospital" size={16}/>{device.hospitalName} {device.roomName}</div>
           <div className="device-status"><DeviceStatusBadge status={device.status}/><span>{device.reason}</span></div>
-          <dl className="device-measure">
-            <div><dt>오늘 녹화</dt>
-              <dd>{recordingCountLabel(device.recordingCount)}</dd></div>
-            <div><dt>마지막 녹화</dt><dd>{device.recordingCount === 0 ? "없음" : formatTime(device.lastRecordedAt, true)}</dd></div>
-          </dl>
+          {currentDetail && !currentDetail.sourceErrors.includes("inventory") &&
+            <TodayRecordings key={device.deviceSeq} path={`/api/devices/${device.deviceSeq}`} onError={onSessionError}/>}
           <dl className="device-facts">
             <div><dt>등록 버전</dt><dd>{device.version ?? "미확인"}</dd></div>
             <div><dt>마지막 보고</dt><dd>{formatTime(device.lastReportedAt)}</dd></div>
             <div><dt>조회 시각</dt><dd>{formatTime(currentDetail?.asOf ?? selected?.asOf)} KST</dd></div>
-            {currentDetail?.sourceAsOf?.recordings && <div><dt>녹화 집계 시각</dt>
-              <dd>{formatTime(currentDetail.sourceAsOf.recordings)} KST</dd></div>}
           </dl>
           <details className="recent">
             <summary>최근 24시간 이상 이력</summary>

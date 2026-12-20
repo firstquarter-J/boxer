@@ -22,15 +22,12 @@ export interface Device {
   status: DeviceStatus;
   reason: string;
   lastReportedAt: string | null;
-  recordingCount: number | null;
-  lastRecordedAt: string | null;
   events: DeviceEvent[];
 }
 
 interface Snapshot {
   snapshotId: string;
   asOf: string;
-  sourceAsOf?: Record<string, string | null>;
   sourceErrors: string[];
 }
 
@@ -43,6 +40,10 @@ export interface DeviceSnapshot extends Snapshot {
 
 export interface DeviceDetail extends Snapshot {
   device: Device;
+}
+
+export interface RecordingLookup {
+  todayRecordings?: {count: number; queriedAt: string; lastRecordedAt?: string | null} | null;
 }
 
 export type DeviceSelection = Pick<DeviceDetail, "device" | "snapshotId" | "asOf">;
