@@ -1,18 +1,16 @@
-
-from boxer_company.config.deployment import localize_wall_datetime
 import base64
-import json
 import hashlib
 import hmac
+import json
 import os
 import re
 import shlex
-import socket
-import tempfile
 import threading
+from collections.abc import Callable
+from contextlib import suppress
 from datetime import datetime
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, BinaryIO
 
 try:
     import paramiko
@@ -24,13 +22,28 @@ try:
 except ImportError:  # pragma: no cover - runtime guard
     requests = None
 
-from boxer_company.config import settings as cs
 from boxer.core.utils import _truncate_text
 from boxer_company.common.formatting import _display_value
+from boxer_company.config import settings as cs
+from boxer_company.config.deployment import localize_wall_datetime
+from boxer_company.devices.file_transfer import (
+    FileOperationTimeout,
+    receive_device_file,
+    remaining_seconds,
+    watch_device_ssh,
+)
+from boxer_company.devices.ssh_security import (
+    DeviceSshSecurityError,
+    _mark_company_api_mutation_attempted,
+    _prepare_device_ssh_client,
+)
+from boxer_company.integrations.box_db import _lookup_device_contexts_by_barcode
+from boxer_company.integrations.mda import _wait_for_mda_device_agent_ssh
+from boxer_company.integrations.s3 import _fetch_s3_device_log_lines
 from boxer_company.recordings.barcode_log import (
     _build_phase2_scope_request_message,
-    _error_lines_in_session,
     _device_analysis_limit,
+    _error_lines_in_session,
     _extract_recording_sessions,
     _extract_scan_events_with_line_no,
     _find_error_lines,
@@ -38,21 +51,6 @@ from boxer_company.recordings.barcode_log import (
     _find_recording_recovery_context,
     _merge_device_contexts_with_recordings_hospital_scope,
 )
-from boxer_company.integrations.box_db import (
-    _lookup_device_contexts_by_barcode,
-)
-from boxer.retrieval.connectors.s3 import _build_s3_client
-from boxer_company.integrations.mda import (
-    _open_mda_device_ssh,
-    _wait_for_mda_device_agent_ssh,
-)
-from boxer_company.devices.ssh_security import (
-    DeviceSshSecurityError,
-    _mark_company_api_mutation_attempted,
-    _prepare_device_ssh_client,
-)
-from boxer_company.integrations.s3 import _fetch_s3_device_log_lines
-
 
 _DEVICE_FILE_LIST_HINTS = (
     "목록",
@@ -129,7 +127,8 @@ def _cleanup_device_temp_dir() -> None:
     temp_dir = (cs.DEVICE_FILE_TEMP_DIR or "").strip()
     if not temp_dir or not os.path.isdir(temp_dir):
         return
-    retention_sec = max(0, int(cs.DEVICE_FILE_TEMP_RETENTION_SEC))
+    # 정상 작업은 직접 삭제한다. 청소 주기를 짧게 설정해도 다른 진행 중인 수신은 건드리지 않는다.
+    retention_sec = max(cs.DEVICE_FILE_OPERATION_TIMEOUT_SEC, cs.DEVICE_FILE_TEMP_RETENTION_SEC)
     now = datetime.now().timestamp()
     try:
         for entry in os.scandir(temp_dir):
@@ -137,7 +136,7 @@ def _cleanup_device_temp_dir() -> None:
                 continue
             if not entry.name.startswith(_TEMP_FILE_PREFIXES):
                 continue
-            if retention_sec <= 0 or now - entry.stat().st_mtime >= retention_sec:
+            if now - entry.stat().st_mtime >= retention_sec:
                 try:
                     os.remove(entry.path)
                 except OSError:
@@ -174,9 +173,21 @@ def _build_device_file_recovery_config_message() -> str:
     )
 
 
+def _file_interruption_message(reason: str) -> str:
+    """시간 초과와 수신 실패는 파일이 없거나 업로드에 실패한 경우와 구분한다."""
+    return {
+        "file_operation_timeout": "장비 파일 작업의 전체 제한 시간을 넘겨서 중단했어.",
+        "ssh_command_timeout": "장비에서 파일 검색이 끝나지 않아 중단했어.",
+        "sftp_open_timeout": "장비가 파일 전송 연결에 응답하지 않아 중단했어.",
+        "sftp_idle_timeout": f"{cs.DEVICE_FILE_IDLE_TIMEOUT_SEC}초 동안 장비에서 받은 데이터가 늘지 않아 전송을 중단했어.",
+        "sftp_download_failed": "장비에서 영상 파일을 끝까지 받지 못해 전송을 중단했어.",
+        "uploader_result_unknown": "복구 요청을 보냈지만 결과를 확인하지 못했어. 다시 요청하기 전에 MDA에서 확인해줘.",
+    }[reason]
+
+
 def _display_device_probe_reason(reason: str | None) -> str:
     normalized = str(reason or "").strip().lower()
-    if normalized in {"agent_ssh_not_ready", "novalidconnectionserror", "timeout", "oerror"}:
+    if normalized in {"agent_ssh_not_ready", "novalidconnectionserror", "timeout", "timeouterror", "oserror"}:
         return "장비 SSH 연결 준비 실패. SSH 연결 상태 먼저 확인하고, 필요하면 장비 재부팅 또는 네트워크 점검이 필요해"
     if normalized == "ssh_auth_failed":
         return "장비 SSH 인증 실패"
@@ -200,6 +211,8 @@ def _display_device_probe_reason(reason: str | None) -> str:
         return "업로더 전송 실패"
     if normalized.startswith("uploader_http_"):
         return f"업로더 HTTP 오류 ({normalized.split('_')[-1]})"
+    if normalized == "sftp_file_unavailable":
+        return "검색한 장비 파일을 읽을 수 없음"
     if normalized == "s3_upload_failed":
         return "S3 업로드 실패"
     if normalized == "presigned_url_failed":
@@ -211,7 +224,7 @@ def _display_device_probe_reason(reason: str | None) -> str:
     return normalized
 
 
-def _connect_device_ssh_client(host: str, port: int) -> Any:
+def _connect_device_ssh_client(host: str, port: int, *, deadline: float | None = None) -> Any:
     if paramiko is None:
         return {
             "ok": False,
@@ -225,6 +238,9 @@ def _connect_device_ssh_client(host: str, port: int) -> Any:
             "retryable": False,
         }
 
+    timeout = max(1, cs.DEVICE_SSH_CONNECT_TIMEOUT_SEC)
+    if deadline is not None:
+        timeout = min(timeout, remaining_seconds(deadline))
     client = paramiko.SSHClient()
     try:
         connect_host = _prepare_device_ssh_client(
@@ -238,9 +254,9 @@ def _connect_device_ssh_client(host: str, port: int) -> Any:
             port=int(port),
             username=cs.DEVICE_SSH_USER,
             password=cs.DEVICE_SSH_PASSWORD,
-            timeout=max(1, cs.DEVICE_SSH_CONNECT_TIMEOUT_SEC),
-            banner_timeout=max(1, cs.DEVICE_SSH_CONNECT_TIMEOUT_SEC),
-            auth_timeout=max(1, cs.DEVICE_SSH_CONNECT_TIMEOUT_SEC),
+            timeout=timeout,
+            banner_timeout=timeout,
+            auth_timeout=timeout,
             look_for_keys=False,
             allow_agent=False,
         )
@@ -258,13 +274,7 @@ def _connect_device_ssh_client(host: str, port: int) -> Any:
             "reason": "ssh_auth_failed",
             "retryable": False,
         }
-    except (
-        paramiko.SSHException,
-        paramiko.ssh_exception.NoValidConnectionsError,
-        socket.timeout,
-        TimeoutError,
-        OSError,
-    ) as exc:
+    except (paramiko.SSHException, OSError, EOFError) as exc:
         client.close()
         return {
             "ok": False,
@@ -284,6 +294,8 @@ def _find_device_files_by_file_id(
     host: str,
     port: int,
     file_id: str,
+    *,
+    deadline: float,
 ) -> dict[str, Any]:
     if not host or not port or not file_id:
         return {
@@ -302,7 +314,7 @@ def _find_device_files_by_file_id(
         f"find {path_args} -type f -name {shlex.quote(pattern)} 2>/dev/null | sort -u"
     )
 
-    connection = _connect_device_ssh_client(host, int(port))
+    connection = _connect_device_ssh_client(host, int(port), deadline=deadline)
     if not connection.get("ok"):
         return {
             "ok": False,
@@ -312,20 +324,15 @@ def _find_device_files_by_file_id(
 
     client = connection["client"]
     try:
-        _, stdout, stderr = client.exec_command(
-            remote_cmd,
-            timeout=max(1, cs.DEVICE_SSH_COMMAND_TIMEOUT_SEC),
-        )
-        exit_status = stdout.channel.recv_exit_status()
-        stdout_text = (stdout.read() or b"").decode("utf-8", errors="replace").strip()
-        stderr_text = (stderr.read() or b"").decode("utf-8", errors="replace").strip()
-    except (
-        paramiko.SSHException,
-        paramiko.ssh_exception.NoValidConnectionsError,
-        socket.timeout,
-        TimeoutError,
-        OSError,
-    ) as exc:
+        timeout = max(1, cs.DEVICE_SSH_COMMAND_TIMEOUT_SEC)
+        with watch_device_ssh(client, deadline, timeout_sec=timeout, timeout_reason="ssh_command_timeout"):
+            _, stdout, stderr = client.exec_command(remote_cmd, timeout=timeout)
+            stdout_text = (stdout.read() or b"").decode("utf-8", errors="replace").strip()
+            stderr_text = (stderr.read() or b"").decode("utf-8", errors="replace").strip()
+            exit_status = stdout.channel.recv_exit_status()
+    except FileOperationTimeout:
+        raise
+    except (paramiko.SSHException, OSError, EOFError) as exc:
         return {
             "ok": False,
             "reason": type(exc).__name__.lower(),
@@ -445,11 +452,77 @@ def _build_uploader_targets(remote_files: list[str]) -> list[dict[str, str]]:
     return targets
 
 
+class UploadResultUnknown(Exception):
+    """복구 요청을 보낸 뒤에 처리 결과를 확인하지 못한 경우."""
+
+
+def _transfer_device_files(
+    host: str,
+    port: int,
+    remote_files: list[str],
+    *,
+    deadline: float,
+    publish: Callable[[str, BinaryIO], dict[str, Any]],
+    result_key: str,
+) -> dict[str, Any]:
+    """한 연결에서 파일을 순서대로 받아 전송하고, 중단돼도 앞서 완료한 결과는 유지한다."""
+    remaining_seconds(deadline)
+    temp_dir = _ensure_device_temp_dir()
+    _cleanup_device_temp_dir()
+    connection = _connect_device_ssh_client(host, port, deadline=deadline)
+    if not connection.get("ok"):
+        return {"ok": False, "reason": connection.get("reason"), result_key: []}
+
+    client = connection["client"]
+    sftp = None
+    items: list[dict[str, Any]] = []
+    stop_reason = ""
+    try:
+        # open_sftp 자체도 서버의 subsystem 승인과 버전 응답을 무한정 기다릴 수 있다.
+        with watch_device_ssh(
+            client, deadline, timeout_sec=cs.DEVICE_FILE_IDLE_TIMEOUT_SEC, timeout_reason="sftp_open_timeout",
+        ):
+            sftp = client.open_sftp()
+        for remote_path in remote_files:
+            try:
+                with receive_device_file(client, sftp, remote_path, temp_dir, deadline) as local:
+                    items.append(publish(remote_path, local))
+            except (FileNotFoundError, PermissionError):
+                # 검색 뒤 이동되거나 삭제된 파일은 다운로드 목록에서만 빼고 다음 영상을 확인한다.
+                if result_key != "downloads":
+                    raise
+                items.append({
+                    "ok": False, "fileName": PurePosixPath(remote_path).name, "reason": "sftp_file_unavailable",
+                })
+    except FileOperationTimeout as exc:
+        stop_reason = str(exc)
+    except UploadResultUnknown:
+        stop_reason = "uploader_result_unknown"
+    except (paramiko.SSHException, paramiko.SFTPError, EOFError, OSError):
+        # 업로드 단계의 오류는 각 전송처에서 구분한다. SSH 경로나 예외 원문을 노출하지 않는다.
+        stop_reason = "sftp_download_failed"
+    finally:
+        # 먼저 전용 transport를 닫아 SFTP 종료 패킷을 보내다 다시 대기하지 않도록 한다.
+        with suppress(EOFError, OSError, paramiko.SSHException):
+            client.close()
+        if sftp is not None:
+            with suppress(EOFError, OSError, paramiko.SSHException):
+                sftp.close()
+
+    return {
+        "ok": any(item["ok"] for item in items),
+        "reason": stop_reason or next((item["reason"] for item in items if not item["ok"]), "ok"),
+        "stopReason": stop_reason,
+        result_key: items,
+    }
+
+
 def _upload_device_files_to_uploader(
     host: str,
     port: int,
     remote_files: list[str],
     *,
+    deadline: float,
     barcode: str,
     device_name: str,
     log_date: str,
@@ -496,209 +569,103 @@ def _upload_device_files_to_uploader(
             "uploads": [],
         }
 
-    connection = _connect_device_ssh_client(host, int(port))
-    if not connection.get("ok"):
-        return {
-            "ok": False,
-            "reason": connection.get("reason"),
-            "uploads": [],
-        }
+    by_path = {target["remotePath"]: target for target in targets}
+    token = _build_uploader_bearer_token(device_name)
 
-    client = connection["client"]
-    uploads: list[dict[str, Any]] = []
-    temp_paths: list[str] = []
-    upload_url = f"{uploader_base_url}{uploader_path}"
-    request_timeout_sec = max(1, int(cs.BOX_UPLOADER_TIMEOUT_SEC))
-    temp_dir = _ensure_device_temp_dir()
-    _cleanup_device_temp_dir()
-
-    try:
-        sftp = client.open_sftp()
+    def upload_recording(remote_path: str, local: BinaryIO) -> dict[str, Any]:
+        """한 파일을 한 번만 복구한다. 응답을 못 받으면 다음 파일도 보내지 않는다."""
+        target = by_path[remote_path]
+        upload_name = target["uploadName"]
+        timeout = min(max(1, cs.BOX_UPLOADER_TIMEOUT_SEC), remaining_seconds(deadline))
+        _mark_company_api_mutation_attempted()
         try:
-            token = _build_uploader_bearer_token(device_name)
-            for target in targets:
-                upload_name = target["uploadName"]
-                with tempfile.NamedTemporaryFile(
-                    prefix="device-upload-",
-                    suffix=f"-{upload_name}",
-                    dir=temp_dir,
-                    delete=False,
-                ) as tmp_file:
-                    local_temp_path = tmp_file.name
-                temp_paths.append(local_temp_path)
-                sftp.get(target["remotePath"], local_temp_path)
+            response = requests.post(
+                f"{uploader_base_url}{uploader_path}",
+                headers={"Authorization": f"Bearer {token}"},
+                data={
+                    "deviceName": device_name,
+                    "barcode": barcode,
+                    "fileId": target["fileId"],
+                    "recordedAt": recorded_at_ms,
+                },
+                files={"recording": (upload_name, local, "video/mp4")},
+                timeout=timeout,
+                allow_redirects=False,
+            )
+            payload = response.json()
+            # 게이트웨이 실패나 응답 계약 위반은 저장 여부를 확정할 수 없다.
+            if not isinstance(payload, dict) or 300 <= response.status_code < 400 or response.status_code >= 500:
+                raise UploadResultUnknown
+        except (requests.RequestException, ValueError) as exc:
+            raise UploadResultUnknown from exc
 
-                with open(local_temp_path, "rb") as recording_fp:
-                    # uploader는 복구 write라 실제 POST 직전에만 API mutation
-                    # state를 표시해 앞선 SSH/S3 precheck 실패와 구분한다.
-                    _mark_company_api_mutation_attempted()
-                    response = requests.post(
-                        upload_url,
-                        headers={"Authorization": f"Bearer {token}"},
-                        data={
-                            "deviceName": device_name,
-                            "barcode": barcode,
-                            "fileId": target["fileId"],
-                            "recordedAt": recorded_at_ms,
-                        },
-                        files={
-                            "recording": (upload_name, recording_fp, "video/mp4"),
-                        },
-                        timeout=request_timeout_sec,
-                    )
-
-                try:
-                    payload = response.json()
-                except ValueError:
-                    payload = {}
-
-                status = _display_value(payload.get("status"), default="")
-                data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-                item_ok = response.status_code < 400 and status in {"success", "alreadyExists"}
-                item_reason = "ok" if item_ok else (
-                    f"uploader_http_{response.status_code}"
-                    if response.status_code >= 400
-                    else "uploader_request_failed"
-                )
-                uploads.append(
-                    {
-                        "ok": item_ok,
-                        "reason": item_reason,
-                        "status": status or "unknown",
-                        "fileNames": [upload_name],
-                        "sourceFileName": target["sourceName"],
-                        "uploadedFileId": target["fileId"],
-                        "ultrasoundSeq": _display_value(data.get("ultrasoundSeq"), default=""),
-                        "mdaUrl": f"{cs.MDA_UI_BASE_URL}/cs?search={barcode}",
-                        "message": _display_value(payload.get("message"), default=""),
-                    }
-                )
-        finally:
-            sftp.close()
-    except requests.RequestException:
+        status = _display_value(payload.get("status"), default="")
+        if response.status_code < 300 and not status:
+            raise UploadResultUnknown
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        ok = response.status_code < 300 and status in {"success", "alreadyExists"}
         return {
-            "ok": False,
-            "reason": "uploader_request_failed",
-            "uploads": [],
+            "ok": ok,
+            "reason": "ok" if ok else (
+                f"uploader_http_{response.status_code}" if response.status_code >= 400 else "uploader_request_failed"
+            ),
+            "status": status or "unknown",
+            "fileNames": [upload_name],
+            "sourceFileName": target["sourceName"],
+            "uploadedFileId": target["fileId"],
+            "ultrasoundSeq": _display_value(data.get("ultrasoundSeq"), default=""),
+            "mdaUrl": f"{cs.MDA_UI_BASE_URL}/cs?search={barcode}",
+            "message": _display_value(payload.get("message"), default=""),
         }
-    except Exception as exc:
-        return {
-            "ok": False,
-            "reason": type(exc).__name__.lower(),
-            "uploads": [],
-        }
-    finally:
-        client.close()
-        for temp_path in temp_paths:
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
-        _cleanup_device_temp_dir()
-    any_success = any(item.get("ok") for item in uploads)
-    return {
-        "ok": any_success,
-        "reason": "ok" if any_success else "uploader_request_failed",
-        "uploads": uploads,
-    }
+
+    return _transfer_device_files(
+        host, port, list(by_path), deadline=deadline, publish=upload_recording, result_key="uploads",
+    )
 
 
 def _download_device_files_to_s3(
+    s3_client: Any,
     host: str,
     port: int,
     remote_files: list[str],
+    *,
+    deadline: float,
 ) -> dict[str, Any]:
     bucket = (cs.DEVICE_FILE_DOWNLOAD_BUCKET or "").strip()
     if not bucket:
-        return {
-            "ok": False,
-            "reason": "missing_download_bucket",
-            "downloads": [],
-        }
+        return {"ok": False, "reason": "missing_download_bucket", "downloads": []}
 
-    connection = _connect_device_ssh_client(host, int(port))
-    if not connection.get("ok"):
-        return {
-            "ok": False,
-            "reason": connection.get("reason"),
-            "downloads": [],
-        }
-
-    client = connection["client"]
-    s3_client = _build_s3_client()
-    downloads: list[dict[str, Any]] = []
-    temp_dir = _ensure_device_temp_dir()
-    _cleanup_device_temp_dir()
-    try:
-        sftp = client.open_sftp()
+    def upload_to_s3(remote_path: str, local: BinaryIO) -> dict[str, Any]:
+        """수신이 완료된 파일만 S3에 올리고 서명이 끝난 링크만 전달 대상으로 남긴다."""
+        file_name = PurePosixPath(remote_path).name
+        key = _build_device_download_s3_key(file_name)
+        reason = "s3_upload_failed"
         try:
-            for remote_path in remote_files:
-                file_name = PurePosixPath(_display_value(remote_path, default="")).name
-                if not file_name:
-                    continue
-                key = _build_device_download_s3_key(file_name)
-                temp_path = ""
-                try:
-                    with tempfile.NamedTemporaryFile(
-                        prefix="device-file-",
-                        suffix=f"-{file_name}",
-                        dir=temp_dir,
-                        delete=False,
-                    ) as tmp_file:
-                        temp_path = tmp_file.name
-                    sftp.get(remote_path, temp_path)
-                    # 로컬 임시 다운로드는 제외하고 S3 object write부터 표시한다.
-                    _mark_company_api_mutation_attempted()
-                    s3_client.upload_file(temp_path, bucket, key)
-                    presigned_url = s3_client.generate_presigned_url(
-                        "get_object",
-                        Params={"Bucket": bucket, "Key": key},
-                        ExpiresIn=max(60, cs.DEVICE_FILE_DOWNLOAD_PRESIGNED_EXPIRES_SEC),
-                    )
-                    downloads.append(
-                        {
-                            "ok": True,
-                            "fileName": file_name,
-                            "key": key,
-                            "url": presigned_url,
-                        }
-                    )
-                except Exception as exc:
-                    reason = "s3_upload_failed"
-                    if "presigned" in type(exc).__name__.lower():
-                        reason = "presigned_url_failed"
-                    downloads.append(
-                        {
-                            "ok": False,
-                            "fileName": file_name,
-                            "key": key,
-                            "reason": reason,
-                        }
-                    )
-                finally:
-                    if temp_path:
-                        try:
-                            os.remove(temp_path)
-                        except OSError:
-                            pass
-        finally:
-            sftp.close()
-    finally:
-        client.close()
-        _cleanup_device_temp_dir()
+            remaining_seconds(deadline)
+            _mark_company_api_mutation_attempted()
+            s3_client.upload_file(local.name, bucket, key, Callback=lambda _: remaining_seconds(deadline))
+            reason = "presigned_url_failed"
+            url = s3_client.generate_presigned_url(
+                "get_object",
+                Params={"Bucket": bucket, "Key": key},
+                ExpiresIn=max(60, cs.DEVICE_FILE_DOWNLOAD_PRESIGNED_EXPIRES_SEC),
+            )
+        except FileOperationTimeout:
+            raise
+        except Exception:  # noqa: BLE001 - SDK의 예외 원문과 서명 주소는 파일별 결과에 남기지 않는다.
+            remaining_seconds(deadline)
+            return {"ok": False, "fileName": file_name, "key": key, "reason": reason}
+        return {"ok": True, "fileName": file_name, "key": key, "url": url}
 
-    return {
-        "ok": any(item.get("ok") for item in downloads),
-        "reason": "ok" if any(item.get("ok") for item in downloads) else "s3_upload_failed",
-        "downloads": downloads,
-    }
+    return _transfer_device_files(
+        host, port, remote_files, deadline=deadline, publish=upload_to_s3, result_key="downloads",
+    )
 
 
 def _probe_device_files_for_record(
     record: dict[str, Any],
     *,
-    retry_remote_probe: bool = True,
-    resend_ssh_open: bool = True,
+    deadline: float,
 ) -> dict[str, Any]:
     device_name = str(record.get("deviceName") or "").strip()
     if not device_name:
@@ -707,10 +674,12 @@ def _probe_device_files_for_record(
             "sshReason": "missing_device_name",
         }
 
+    # 파일 작업은 장비별로 한 번만 준비한다. 조회 실패나 시간 초과로 SSH를 다시 열지 않는다.
+    remaining_seconds(deadline)
     wait_result = _wait_for_mda_device_agent_ssh(
-        device_name,
-        resend_enabled=resend_ssh_open,
+        device_name, operation_deadline=deadline, resend_enabled=False,
     )
+    remaining_seconds(deadline)
     device_info = wait_result.get("device") if isinstance(wait_result, dict) else {}
     agent_ssh = (device_info or {}).get("agentSsh") if isinstance(device_info, dict) else None
     if not wait_result.get("ready") or not isinstance(agent_ssh, dict):
@@ -722,55 +691,25 @@ def _probe_device_files_for_record(
             "reusedExisting": bool(wait_result.get("reusedExisting")),
         }
 
-    def build_results(current_agent_ssh: dict[str, Any]) -> list[dict[str, Any]]:
-        host = str(current_agent_ssh.get("host") or "").strip()
-        port = current_agent_ssh.get("port")
-        built: list[dict[str, Any]] = []
-        for session in record.get("sessions") or []:
-            file_id = str(session.get("fileId") or "").strip()
-            if not file_id:
-                built.append(
-                    {
-                        "fileId": "",
-                        "ok": False,
-                        "reason": "file_id_missing",
-                        "files": [],
-                    }
-                )
-                continue
-            built.append(
-                {
-                    "fileId": file_id,
-                    **_find_device_files_by_file_id(host, int(port), file_id),
-                }
-            )
-        return built
-
-    results = build_results(agent_ssh)
-    should_retry = any(
-        item.get("reason") in {"novalidconnectionserror", "timeout", "oerror"}
-        for item in results
-        if isinstance(item, dict) and not item.get("ok")
-    )
-
-    if retry_remote_probe and should_retry:
-        _open_mda_device_ssh(device_name)
-        wait_result = _wait_for_mda_device_agent_ssh(
-            device_name,
-            resend_enabled=resend_ssh_open,
-        )
-        device_info = wait_result.get("device") if isinstance(wait_result, dict) else {}
-        retried_agent_ssh = (device_info or {}).get("agentSsh") if isinstance(device_info, dict) else None
-        if wait_result.get("ready") and isinstance(retried_agent_ssh, dict):
-            agent_ssh = retried_agent_ssh
-            results = build_results(agent_ssh)
+    host = _display_value(agent_ssh.get("host"), default="")
+    port = int(agent_ssh.get("port") or 0)
+    results = []
+    # 같은 녹화가 여러 세션에 걸쳐 반복돼도 동일 장비의 파일 검색은 한 번만 실행한다.
+    file_ids = dict.fromkeys(str(session.get("fileId") or "").strip() for session in record["sessions"])
+    for file_id in file_ids:
+        if not file_id:
+            results.append({"fileId": "", "ok": False, "reason": "file_id_missing", "files": []})
+            continue
+        probe = _find_device_files_by_file_id(host, port, file_id, deadline=deadline)
+        remaining_seconds(deadline)
+        results.append({"fileId": file_id, **probe})
 
     return {
         "sshReady": True,
         "sshReason": "ready",
         "agentSsh": {
-            "host": _display_value(agent_ssh.get("host"), default=""),
-            "port": int(agent_ssh.get("port") or 0),
+            "host": host,
+            "port": port,
             "status": _display_value(agent_ssh.get("status"), default=""),
         },
         "opened": wait_result.get("opened"),
@@ -814,6 +753,23 @@ def _build_session_file_candidate_entry(
     }
 
 
+def _append_device_file_list(lines: list[str], record: dict[str, Any], file_names: list[str]) -> None:
+    """검색 실패나 시간 초과를 장비에 영상이 없는 것으로 안내하지 않는다."""
+    probe = record.get("deviceProbe") or {}
+    failures = {
+        _display_device_probe_reason(item.get("reason"))
+        for item in probe.get("results", [])
+        if not item["ok"]
+    }
+    if probe and not probe.get("sshReady"):
+        failures.add(_display_device_probe_reason(probe.get("sshReason")))
+    if file_names or not failures:
+        lines.append(f"• 장비에 존재하는 영상 목록: `{len(file_names)}개`")
+        lines.extend(f"  - `{name}`" for name in file_names)
+    for failure in sorted(failures):
+        lines.append(f"• 장비 파일 확인: 실패 ({failure})")
+
+
 def _render_file_candidate_result(
     *,
     barcode: str,
@@ -826,7 +782,25 @@ def _render_file_candidate_result(
     compact_file_id: bool = False,
     compact_download: bool = False,
     compact_recovery: bool = False,
+    stop_reason: str = "",
 ) -> str:
+    if stop_reason:
+        lines = [f"바코드 `{barcode}`, 날짜 `{log_date}`", _file_interruption_message(stop_reason)]
+        if compact_recovery:
+            # 이미 처리된 본편과 모션을 다시 요청하지 않도록 완료한 파일을 한 번씩 명시한다.
+            completed = dict.fromkeys(
+                name
+                for record in records
+                for session in record["sessions"]
+                for item in (session.get("upload") or {}).get("uploads", [])
+                if item["ok"]
+                for name in item["fileNames"]
+            )
+            if completed:
+                lines.append("• 복구 확인 완료 " + ", ".join(f"`{name}`" for name in completed))
+            lines.append(f"• MDA 🎣 <{cs.MDA_UI_BASE_URL}/cs?search={barcode}|열기>")
+        return "\n".join(lines)
+
     if logs_found_any == 0:
         return (
             "*파일 확인 대상 세션 조회 결과*\n"
@@ -875,18 +849,7 @@ def _render_file_candidate_result(
                     if file_name and file_name not in seen:
                         seen.add(file_name)
                         file_names.append(file_name)
-            if file_names:
-                lines.append(f"• 장비에 존재하는 영상 목록: `{len(file_names)}개`")
-                for file_name in file_names:
-                    lines.append(f"  - `{file_name}`")
-            else:
-                record_probe = record.get("deviceProbe") if isinstance(record.get("deviceProbe"), dict) else None
-                if record_probe and not record_probe.get("sshReady"):
-                    lines.append(
-                        f"• 장비 파일 확인: 실패 ({_display_device_probe_reason(record_probe.get('sshReason'))})"
-                    )
-                else:
-                    lines.append("• 장비에 존재하는 영상 목록: `0개`")
+            _append_device_file_list(lines, record, file_names)
         return _truncate_text("\n".join(lines), 38000)
 
     if compact_file_id:
@@ -960,6 +923,11 @@ def _render_file_candidate_result(
                 ]
                 if download_entries:
                     for item in download_entries:
+                        if not item.get("ok"):
+                            reason = _display_device_probe_reason(item.get("reason"))
+                            if reason not in download_failures:
+                                download_failures.append(reason)
+                            continue
                         file_name = _display_value(item.get("fileName"), default="")
                         if not file_name or file_name in seen_download_names:
                             continue
@@ -970,23 +938,11 @@ def _render_file_candidate_result(
                     if failure_reason not in download_failures:
                         download_failures.append(failure_reason)
 
-            if file_names:
-                lines.append(f"• 장비에 존재하는 영상 목록: `{len(file_names)}개`")
-                for file_name in file_names:
-                    lines.append(f"  - `{file_name}`")
-            else:
-                record_probe = record.get("deviceProbe") if isinstance(record.get("deviceProbe"), dict) else None
-                if record_probe and not record_probe.get("sshReady"):
-                    lines.append(
-                        f"• 장비 파일 확인: 실패 ({_display_device_probe_reason(record_probe.get('sshReason'))})"
-                    )
-                else:
-                    lines.append("• 장비에 존재하는 영상 목록: `0개`")
+            _append_device_file_list(lines, record, file_names)
 
-            successful_items = [item for item in download_items if item.get("ok")]
-            if successful_items:
-                lines.append(f"• 다운로드 링크: `{len(successful_items)}개` (1시간)")
-                for item in successful_items:
+            if download_items:
+                lines.append(f"• 다운로드 링크: `{len(download_items)}개` (1시간)")
+                for item in download_items:
                     file_name = _display_value(item.get("fileName"), default="파일")
                     url = _display_value(item.get("url"), default="")
                     if url:
@@ -1060,18 +1016,7 @@ def _render_file_candidate_result(
                     if failure_reason not in upload_failures:
                         upload_failures.append(failure_reason)
 
-            if file_names:
-                lines.append(f"• 장비에 존재하는 영상 목록: `{len(file_names)}개`")
-                for file_name in file_names:
-                    lines.append(f"  - `{file_name}`")
-            else:
-                record_probe = record.get("deviceProbe") if isinstance(record.get("deviceProbe"), dict) else None
-                if record_probe and not record_probe.get("sshReady"):
-                    lines.append(
-                        f"• 장비 파일 확인: 실패 ({_display_device_probe_reason(record_probe.get('sshReason'))})"
-                    )
-                else:
-                    lines.append("• 장비에 존재하는 영상 목록: `0개`")
+            _append_device_file_list(lines, record, file_names)
 
             if upload_items:
                 lines.append(f"• 복구 업로드 결과: `{len(upload_items)}개`")
@@ -1167,13 +1112,69 @@ def _render_file_candidate_result(
                     lines.append(f"• 복구 업로드: 실패 ({reason})")
 
         record_probe = record.get("deviceProbe") if isinstance(record.get("deviceProbe"), dict) else None
-        if record_probe:
-            if not record_probe.get("sshReady"):
-                lines.append(
-                    f"• 장비 파일 확인: 실패 ({_display_device_probe_reason(record_probe.get('sshReason'))})"
-                )
+        if record_probe and not record_probe.get("sshReady"):
+            lines.append(
+                f"• 장비 파일 확인: 실패 ({_display_device_probe_reason(record_probe.get('sshReason'))})"
+            )
 
     return _truncate_text("\n".join(lines), 38000)
+
+
+def _process_device_file_records(
+    s3_client: Any,
+    records: list[dict[str, Any]],
+    *,
+    barcode: str,
+    log_date: str,
+    download: bool,
+    recover: bool,
+    deadline: float,
+) -> str:
+    """장비별 조회 결과를 세션에 연결하고 중단 사유가 있으면 남은 장비와 세션을 건너뛴다."""
+    for record in records:
+        device_probe = _probe_device_files_for_record(record, deadline=deadline)
+        record["deviceProbe"] = device_probe
+        agent_ssh = device_probe.get("agentSsh") or {}
+        host = str(agent_ssh.get("host") or "").strip()
+        port = int(agent_ssh.get("port") or 0)
+        results = {item["fileId"]: item for item in device_probe.get("results", [])}
+        # 한 장비에서 동일한 파일을 가리킨 세션은 한 번만 전송한다.
+        # 복구는 녹화별 fileId와 시각이 다를 수 있어 기존 구분을 유지한다.
+        cache: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
+        for session in record["sessions"]:
+            file_id = str(session.get("fileId") or "").strip()
+            probe = results.get(file_id)
+            session["probe"] = probe
+            if not (download or recover) or not host or not port or not probe or not probe.get("ok"):
+                continue
+            paths = tuple(dict.fromkeys(path for path in probe.get("files", []) if path.strip()))
+            if not paths:
+                continue
+            cache_key = (file_id if recover else "", paths)
+            if cache_key not in cache:
+                remaining_seconds(deadline)
+                if download:
+                    # 같은 요청의 로그 조회와 파일 저장은 동일한 국가 설정과 S3 연결을 사용한다.
+                    cache[cache_key] = _download_device_files_to_s3(
+                        s3_client, host, port, list(paths), deadline=deadline,
+                    )
+                else:
+                    cache[cache_key] = _upload_device_files_to_uploader(
+                        host, port, list(paths),
+                        deadline=deadline,
+                        barcode=barcode,
+                        device_name=_display_value(record.get("deviceName"), default=""),
+                        log_date=log_date,
+                        started_time=_display_value(session.get("startedRecordingTime"), default=""),
+                        added_time=_display_value(session.get("addedRecordingTime"), default=""),
+                        spawned_time=_display_value(session.get("spawnedRecordingTime"), default=""),
+                        session_start_time=_display_value(session.get("startTime"), default=""),
+                    )
+            transfer = cache[cache_key]
+            session["download" if download else "upload"] = transfer
+            if transfer.get("stopReason"):
+                return transfer["stopReason"]
+    return ""
 
 
 def _locate_barcode_file_candidates(
@@ -1181,6 +1182,7 @@ def _locate_barcode_file_candidates(
     barcode: str,
     log_date: str,
     *,
+    deadline: float,
     recordings_context: dict[str, Any] | None = None,
     device_contexts: list[dict[str, Any]] | None = None,
     allow_hospital_expansion: bool = True,
@@ -1191,8 +1193,6 @@ def _locate_barcode_file_candidates(
     compact_download: bool = False,
     recover_remote_files: bool = False,
     compact_recovery: bool = False,
-    retry_remote_probe: bool = True,
-    resend_ssh_open: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     mapped_device_contexts = device_contexts
     if mapped_device_contexts is None:
@@ -1217,6 +1217,7 @@ def _locate_barcode_file_candidates(
     mapped_device_count = len(mapped_device_contexts)
     all_device_contexts, used_expanded_scope = mapped_device_contexts, False
     if allow_hospital_expansion:
+        remaining_seconds(deadline)
         all_device_contexts, used_expanded_scope = _merge_device_contexts_with_recordings_hospital_scope(
             recordings_context,
             mapped_device_contexts,
@@ -1233,6 +1234,7 @@ def _locate_barcode_file_candidates(
             if not device_name:
                 continue
 
+            remaining_seconds(deadline)
             log_data = _fetch_s3_device_log_lines(
                 s3_client,
                 device_name,
@@ -1279,80 +1281,22 @@ def _locate_barcode_file_candidates(
                 }
             )
 
-    _analyze_batch(target_device_contexts)
-
-    if probe_remote_files and records:
-        for record in records:
-            device_probe = _probe_device_files_for_record(
-                record,
-                retry_remote_probe=retry_remote_probe,
-                resend_ssh_open=resend_ssh_open,
+    stop_reason = ""
+    try:
+        _analyze_batch(target_device_contexts)
+        remaining_seconds(deadline)
+        if probe_remote_files:
+            stop_reason = _process_device_file_records(
+                s3_client,
+                records,
+                barcode=barcode,
+                log_date=log_date,
+                download=download_remote_files,
+                recover=recover_remote_files,
+                deadline=deadline,
             )
-            record["deviceProbe"] = device_probe
-            download_cache: dict[tuple[str, int, tuple[str, ...]], dict[str, Any]] = {}
-            upload_cache: dict[tuple[str, int, tuple[str, ...], str], dict[str, Any]] = {}
-            results_by_file_id = {
-                str(item.get("fileId") or "").strip(): item
-                for item in (device_probe.get("results") or [])
-                if isinstance(item, dict)
-            }
-            for session in record.get("sessions") or []:
-                file_id = str(session.get("fileId") or "").strip()
-                session["probe"] = results_by_file_id.get(file_id)
-                probe = session.get("probe") if isinstance(session.get("probe"), dict) else None
-                if download_remote_files and probe and probe.get("ok"):
-                    agent_ssh = device_probe.get("agentSsh") if isinstance(device_probe, dict) else None
-                    if isinstance(agent_ssh, dict):
-                        host = str(agent_ssh.get("host") or "").strip()
-                        port = int(agent_ssh.get("port") or 0)
-                        remote_files = tuple(
-                            dict.fromkeys(
-                                [
-                            _display_value(item, default="")
-                            for item in (probe.get("files") or [])
-                            if _display_value(item, default="")
-                                ]
-                            )
-                        )
-                        if host and port and remote_files:
-                            cache_key = (host, port, remote_files)
-                            if cache_key not in download_cache:
-                                download_cache[cache_key] = _download_device_files_to_s3(
-                                    host,
-                                    port,
-                                    list(remote_files),
-                                )
-                            session["download"] = download_cache[cache_key]
-                if recover_remote_files and probe and probe.get("ok"):
-                    agent_ssh = device_probe.get("agentSsh") if isinstance(device_probe, dict) else None
-                    if isinstance(agent_ssh, dict):
-                        host = str(agent_ssh.get("host") or "").strip()
-                        port = int(agent_ssh.get("port") or 0)
-                        remote_files = tuple(
-                            dict.fromkeys(
-                                [
-                            _display_value(item, default="")
-                            for item in (probe.get("files") or [])
-                            if _display_value(item, default="")
-                                ]
-                            )
-                        )
-                        if host and port and remote_files:
-                            cache_key = (host, port, remote_files, file_id)
-                            if cache_key not in upload_cache:
-                                upload_cache[cache_key] = _upload_device_files_to_uploader(
-                                    host,
-                                    port,
-                                    list(remote_files),
-                                    barcode=barcode,
-                                    device_name=_display_value(record.get("deviceName"), default=""),
-                                    log_date=log_date,
-                                    started_time=_display_value(session.get("startedRecordingTime"), default=""),
-                                    added_time=_display_value(session.get("addedRecordingTime"), default=""),
-                                    spawned_time=_display_value(session.get("spawnedRecordingTime"), default=""),
-                                    session_start_time=_display_value(session.get("startTime"), default=""),
-                                )
-                            session["upload"] = upload_cache[cache_key]
+    except FileOperationTimeout as exc:
+        stop_reason = str(exc)
 
     result_text = _render_file_candidate_result(
         barcode=barcode,
@@ -1365,10 +1309,12 @@ def _locate_barcode_file_candidates(
         compact_file_id=compact_file_id,
         compact_download=compact_download,
         compact_recovery=compact_recovery,
+        stop_reason=stop_reason,
     )
     payload = {
         "route": "device_file_candidate_lookup",
         "source": "box_db+s3",
+        "stopReason": stop_reason,
         "request": {
             "barcode": barcode,
             "date": log_date,

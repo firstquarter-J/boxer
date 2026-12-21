@@ -6,6 +6,7 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -36,11 +37,13 @@ from boxer_company.assistant.transport_contracts import (
     build_trusted_mda_recovery_scope_metadata,
 )
 from boxer_company.config import settings as cs
+from boxer_company.devices.file_transfer import FileOperationTimeout, remaining_seconds
 from boxer_company.devices.files import (
     _build_device_file_download_config_message,
     _build_device_file_probe_config_message,
     _build_device_file_recovery_config_message,
     _build_device_file_scope_request_message,
+    _file_interruption_message,
     _locate_barcode_file_candidates,
     _should_render_compact_device_file_list,
 )
@@ -192,6 +195,12 @@ class DeviceFileOperationsAssistantRoute:
             if route == DEVICE_LOG_UPLOAD_ROUTE:
                 return self._handle_log_upload(request, command)
             return self._handle_file_operation(request, command=command)
+        except FileOperationTimeout as exc:
+            # 대상 범위를 확정하기 전에 조회 기한이 끝나면 장비 접속을 시작하지 않는다.
+            self._log_failure(request, route, exc)
+            return build_message_result(
+                route=route, outcome="failed", body=_file_interruption_message(str(exc)), fallback_reason=str(exc),
+            )
         except ValueError as exc:
             self._log_failure(request, route, exc)
             return build_message_result(
@@ -312,7 +321,10 @@ class DeviceFileOperationsAssistantRoute:
                 fallback_reason="barcode_scope_required",
             )
 
+        # 한 요청의 모든 장비, 녹화 세션과 본편, 모션 파일이 같은 마감 시각을 쓴다.
+        deadline = monotonic() + cs.DEVICE_FILE_OPERATION_TIMEOUT_SEC
         recordings_context = self._deps.recordings_loader(barcode)
+        remaining_seconds(deadline)
         has_exact_scope = bool(hospital_name and room_name) or explicit_device is not None
         device_contexts: list[dict[str, Any]] | None
         if hospital_name and room_name:
@@ -405,10 +417,12 @@ class DeviceFileOperationsAssistantRoute:
 
         download = route == DEVICE_FILE_DOWNLOAD_ROUTE
         recovery = route == DEVICE_FILE_RECOVERY_ROUTE
+        remaining_seconds(deadline)
         result_text, payload = self._deps.locate_files(
             self._deps.s3_client_factory(),
             barcode,
             log_date,
+            deadline=deadline,
             # 바코드로 범위를 찾는 경우에만 녹화 이력의 다른 장비를 보탠다.
             recordings_context=recordings_context,
             device_contexts=device_contexts,
@@ -423,11 +437,13 @@ class DeviceFileOperationsAssistantRoute:
             compact_file_id=not probe_remote,
             compact_download=download,
             compact_recovery=recovery,
-            # API는 실패한 SSH probe를 이유로 tunnel을 다시 열지 않고,
-            # 최초 open 뒤 poll도 조회만 수행한다.
-            retry_remote_probe=False,
-            resend_ssh_open=False,
         )
+        stop_reason = payload.get("stopReason")
+        if stop_reason:
+            self._logger.warning(
+                "Device file operation stopped request_id=%s route=%s reason=%s",
+                request.request_id, route, stop_reason,
+            )
         if not download:
             rendered_body = slack_mrkdwn_to_commonmark(result_text)
             mda_search_uri = (
@@ -448,9 +464,11 @@ class DeviceFileOperationsAssistantRoute:
             )
             return build_message_result(
                 route=route,
-                outcome="answered",
+                outcome="failed" if stop_reason else "answered",
                 body=rendered_body,
                 sources=sources,
+                # 복구 POST가 이미 도착했을 수 있어 기존 변경 작업 보호 정책을 적용한다.
+                fallback_reason="operation_error" if stop_reason == "uploader_result_unknown" else stop_reason or None,
             )
         download_records = _collect_device_download_records(payload)
         links, link_contexts = _collect_private_download_links(
@@ -459,7 +477,8 @@ class DeviceFileOperationsAssistantRoute:
         if not links:
             return build_message_result(
                 route=route,
-                outcome="answered",
+                outcome="failed" if stop_reason else "answered",
+                fallback_reason=stop_reason or None,
                 body=slack_mrkdwn_to_commonmark(
                     _remove_slack_links(result_text)
                 ),
@@ -478,6 +497,7 @@ class DeviceFileOperationsAssistantRoute:
             records=download_records,
             links=links,
             link_contexts=link_contexts,
+            stop_reason=stop_reason,
             used_expanded_scope=used_expanded_scope,
         )
 
@@ -632,6 +652,7 @@ def _download_pending_result(
     records: list[dict[str, Any]],
     links: tuple[AssistantLink, ...],
     link_contexts: tuple[dict[str, str], ...],
+    stop_reason: str | None,
     used_expanded_scope: bool,
 ) -> CompanyAssistantResult:
     """링크를 공개하지 않고 Slack의 DM receipt를 기다리는 결과를 만든다."""
@@ -641,6 +662,8 @@ def _download_pending_result(
         log_date,
         records,
     )
+    if stop_reason:
+        private_body += "\n" + _file_interruption_message(stop_reason)
     failure_notice = _render_device_download_dm_failure_notice(
         barcode,
         log_date,
