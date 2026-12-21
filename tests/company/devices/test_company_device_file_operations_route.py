@@ -2,17 +2,20 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import date
+from threading import Event
 from unittest.mock import Mock, patch
 
 from boxer_company.assistant.contracts import CompanyAssistantRequest
 from boxer_company.assistant.routing.files import resolve_device_file_operation_scope
 from boxer_company.assistant.routing.operations import match_company_operation_route
+from boxer_company.devices import file_transfer, files
 from boxer_company.devices.files import _build_device_file_scope_request_message
 from boxer_company.devices.routes.files import (
     DeviceFileOperationsAssistantRoute,
     DeviceFileOperationsRouteDeps,
     build_trusted_mda_recovery_scope_metadata,
 )
+from boxer_company.devices.ssh_security import company_api_device_ssh_context
 
 _BARCODE = "48194663047"
 _DEVICE = "MB2-C00419"
@@ -296,8 +299,6 @@ def test_download_uses_single_api_probe_with_private_links() -> None:
         {"deviceName": _DEVICE}
     ]
     assert locate.call_args.kwargs.get("allow_hospital_expansion", True) is True
-    assert locate.call_args.kwargs["retry_remote_probe"] is False
-    assert locate.call_args.kwargs["resend_ssh_open"] is False
 
 
 def test_download_receipt_only_confirms_the_original_request_once() -> None:
@@ -404,3 +405,100 @@ def test_trusted_mda_recovery_scope_must_match_turn_barcode_and_date() -> None:
     assert result.outcome == "needs_input"
     assert result.fallback_reason == "device_scope_required"
     locate.assert_not_called()
+
+
+def _transfer_route(monkeypatch, tmp_path):
+    """합성 장비 로그에서 실제 다운로드, 복구 경로를 실행하고 외부 입출력만 대체한다."""
+    monkeypatch.setattr(files.cs, "DEVICE_FILE_TEMP_DIR", str(tmp_path))
+    monkeypatch.setattr(files.cs, "DEVICE_FILE_DOWNLOAD_BUCKET", "test")
+    monkeypatch.setattr(files.cs, "BOX_UPLOADER_BASE_URL", "https://example.test")
+    monkeypatch.setattr(files.cs, "UPLOADER_JWT_SECRET", "test")
+    lines = [
+        f"[12:20:29] Scanned : {_BARCODE}",
+        "[12:20:32] addRecording(recording1234567)",
+        "[12:24:22] Scanned : C_STOPSESS",
+    ]
+    monkeypatch.setattr(files, "_fetch_s3_device_log_lines", Mock(return_value={"found": True, "lines": lines}))
+    monkeypatch.setattr(files, "_wait_for_mda_device_agent_ssh", Mock(return_value={
+        "ready": True, "device": {"agentSsh": {"host": "test", "port": 22}},
+    }))
+    client = Mock()
+    sftp = client.open_sftp.return_value
+    sftp.stat.return_value.st_size = 1
+    sftp.open.return_value.readv.return_value = [b"a"]
+    sftp.open.return_value.read.return_value = b""
+    stdout = Mock()
+    stdout.read.return_value = b"/video/a.mp4\n/video/a.motion.mp4\n/video/a.1.mp4\n"
+    stdout.channel.recv_exit_status.return_value = 0
+    client.exec_command.return_value = None, stdout, Mock(read=Mock(return_value=b""))
+    monkeypatch.setattr(files, "_connect_device_ssh_client", Mock(return_value={"ok": True, "client": client}))
+    s3 = Mock()
+    s3.generate_presigned_url.return_value = "https://example.test/private"
+    route = DeviceFileOperationsAssistantRoute(
+        _deps(locate_files=files._locate_barcode_file_candidates, s3_client_factory=lambda: s3)
+    )
+    return route, client, s3
+
+
+def test_stalled_download_interrupts_ssh_and_keeps_only_completed_private_link(monkeypatch, tmp_path):
+    route, client, s3 = _transfer_route(monkeypatch, tmp_path)
+    monkeypatch.setattr(files.cs, "DEVICE_FILE_IDLE_TIMEOUT_SEC", 0.15)
+    closed = Event()
+    client.get_transport.return_value.close.side_effect = closed.set
+    sftp = client.open_sftp.return_value
+
+    def stalled_read():
+        # SSH가 끊길 때 오류 없이 반환해도 두 번째 파일을 S3에 보내면 안 된다.
+        assert closed.wait(2)
+        yield b"b"
+
+    sftp.open.return_value.readv.side_effect = [[b"a"], stalled_read()]
+    result = route.handle(_request(f"{_DEVICE} {_BARCODE} 2026-03-06 영상다운"))
+    assert closed.is_set() and sftp.open.call_count == 2
+    assert result.messages[0].delivery_scope == "requester"
+    assert "전송을 중단" in result.messages[0].body
+    assert [link.label for link in result.messages[0].private_links] == ["a.mp4"]
+    files._wait_for_mda_device_agent_ssh.assert_called_once()
+    assert files._wait_for_mda_device_agent_ssh.call_args.kwargs["resend_enabled"] is False
+    s3.upload_file.assert_called_once()
+    sftp.close.assert_called_once()
+    assert not list(tmp_path.iterdir())
+
+
+def test_recovery_cannot_extend_the_request_deadline_with_progress(monkeypatch, tmp_path):
+    route, client, _ = _transfer_route(monkeypatch, tmp_path)
+    post = Mock()
+    monkeypatch.setattr(files.requests, "post", post)
+    sftp = client.open_sftp.return_value
+    start = file_transfer.monotonic()
+
+    def receive(chunks):
+        # 전송량은 계속 늘었지만 같은 요청의 전체 기한이 지난 상황이다.
+        yield b"a" * chunks[0][1]
+        monkeypatch.setattr(file_transfer, "monotonic", lambda: start + files.cs.DEVICE_FILE_OPERATION_TIMEOUT_SEC + 5)
+        yield b"b" * chunks[1][1]
+
+    sftp.stat.return_value.st_size = 32769
+    sftp.open.return_value.readv.side_effect = receive
+    with company_api_device_ssh_context() as state:
+        result = route.handle(_request(f"{_DEVICE} {_BARCODE} 2026-03-06 영상 복구"))
+    assert result.outcome == "failed" and result.fallback_reason == "file_operation_timeout"
+    assert not state.mutation_attempted
+    post.assert_not_called()
+    sftp.open.assert_called_once()
+    assert not list(tmp_path.iterdir())
+
+
+def test_unconfirmed_recovery_stops_without_losing_previous_success(monkeypatch, tmp_path):
+    route, _, _ = _transfer_route(monkeypatch, tmp_path)
+    post = Mock(side_effect=[
+        Mock(status_code=200, json=lambda: {"status": "success"}),
+        files.requests.Timeout(),
+    ])
+    monkeypatch.setattr(files.requests, "post", post)
+    with company_api_device_ssh_context() as state:
+        result = route.handle(_request(f"{_DEVICE} {_BARCODE} 2026-03-06 영상 복구"))
+    assert state.mutation_attempted and post.call_count == 2
+    assert result.outcome == "failed" and result.fallback_reason == "operation_error"
+    assert "a.mp4" in result.messages[0].body and "결과를 확인하지 못했어" in result.messages[0].body
+    assert not list(tmp_path.iterdir())
