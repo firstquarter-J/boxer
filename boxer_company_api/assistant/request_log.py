@@ -180,7 +180,7 @@ def persist_turn_request_log(
     elif fallback_reason == STRUCTURED_BARCODE_ROUTE_CONFLICT:
         request_text = "[요청 분류 불일치]"
         normalized_question = request_text
-    elif turn.routeGroup == "natural_language_read":
+    elif turn.routeGroup in {"question", "natural_language_read"}:
         # 분류로 처음 들어온 발화가 별도 원문 감사 기록을 늘리지 않게 한다.
         request_text = "[자연어 읽기 요청]"
         normalized_question = request_text
@@ -204,7 +204,7 @@ def persist_turn_request_log(
         "domainOutcome": outcome,
     }
     if (
-        (turn.routeGroup == "natural_language_read" and fallback_reason in {"invalid_output", "timeout", "provider_error"})
+        (turn.routeGroup in {"question", "natural_language_read"} and fallback_reason in {"invalid_output", "timeout", "provider_error"})
         or fallback_reason == STRUCTURED_BARCODE_ROUTE_CONFLICT
     ):
         request_log_metadata["failureReason"] = fallback_reason

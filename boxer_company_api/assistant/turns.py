@@ -11,7 +11,11 @@ from typing import Any, Protocol, cast
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from boxer_company.assistant.contracts import AssistantMessage, CompanyAssistantResult
+from boxer_company.assistant.contracts import (
+    AssistantMessage,
+    CompanyAssistantRequest,
+    CompanyAssistantResult,
+)
 from boxer_company.assistant.operations import (
     is_retryable_company_mutation_result,
     is_uncertain_company_mutation_result,
@@ -23,10 +27,12 @@ from boxer_company.assistant.routing.request_failure import (
     REQUEST_FAILURE_DIAGNOSIS_ROUTE,
 )
 from boxer_company.assistant.transport_contracts import (
+    AGENT_READ_ROUTE,
     BARCODE_RECORDING_INVESTIGATION_ROUTE,
 )
 from boxer_company.config import settings as company_settings
 from boxer_company.devices.ssh_security import company_api_device_ssh_context
+from boxer_company.memory.commands import MEMORY_MANAGE_ROUTE
 from boxer_company_api.assistant.request_log import (
     STRUCTURED_BARCODE_ROUTE_CONFLICT,
     diagnose_request_failure,
@@ -46,11 +52,15 @@ from boxer_company_api.transport.auth import CallerRegistry
 from boxer_company_api.transport.policies import (
     authorize_turn,
     authorize_web_read,
+    can_execute_operation,
+    can_probe_device,
     validate_request_id,
     validate_traceparent,
 )
 from boxer_company_api.transport.problems import CompanyApiProblem
 from boxer_company_api.transport.request_guard import MutationRequestGuard
+
+_RUNTIME_STAGES = {"device_detail": "structured", "health": "freeform", "fun": "freeform"}
 
 
 class AssistantRuntime(Protocol):
@@ -69,6 +79,13 @@ class AssistantRuntime(Protocol):
         *,
         on_partial_result: Callable[[Any], None] | None = None,
     ) -> Any:
+        ...
+
+    def answer_question(
+        self, request: CompanyAssistantRequest, *,
+        conversation: Callable[[], CompanyAssistantRequest | CompanyAssistantResult],
+        stored_only: bool, allow_device_reads: bool, allow_operation_reads: bool,
+    ) -> CompanyAssistantResult:
         ...
 
     def answer_natural_language_read(self, request: Any) -> Any:
@@ -130,20 +147,20 @@ def execute_assistant_turn(
             raise CompanyApiProblem(status=422, code="validation_failed", request_id=request_id)
         dashboard = getattr(request.app.state, "device_dashboard", None)
         web_runtime = getattr(request.app.state, "web_recording_turns", None)
-        plan_web_read = getattr(runtime, "plan_web_recording_read", None)
+        agent = getattr(runtime, "read_agent", None)
         if (
             api_settings.deployment_country != "kr"
             or not api_settings.natural_language_read_enabled
             or dashboard is None
             or web_runtime is None
-            or plan_web_read is None
+            or agent is None
             or not is_ready()
         ):
             raise CompanyApiProblem(
                 status=503, code="service_not_ready", request_id=request_id, retryable=True,
             )
         payload = web_runtime.execute(
-            turn, request_id=request_id, dashboard=dashboard, plan=plan_web_read,
+            turn, request=hinted_domain_request, dashboard=dashboard, agent=agent,
         )
         emit_event(
             "company_api_web_turn_completed", request_id=request_id,
@@ -158,9 +175,23 @@ def execute_assistant_turn(
         request_id,
         effective_route_group=route_decision.route_group,
     )
+    # 구버전의 후속 조회도 일반 질문의 저장 진단 조회와 같은 두 권한이 필요하다.
+    # 작업 권한은 위에서 확인했고, 명시적 요청과 스레드 기반 요청 모두 장비 권한을 확인한다.
+    if route_decision.operation_route == "device_diagnostic_followup" and not can_probe_device(principal):
+        raise CompanyApiProblem(status=403, code="caller_not_allowed", request_id=request_id)
+    # 슬랙 멘션은 예약에 쓰는 요청 ID와 감사 행의 메시지가 같아야 한다. 다른 발화의
+    # ID로 같은 작업을 재실행하거나 기존 행을 덮기 전에 막는다. 직접 호출과 진단
+    # 프로브는 멘션과 별도 형식의 ID를 사용한다.
+    audit = turn.auditContext
+    if (
+        audit is not None
+        and request_id.startswith("slack:")
+        and request_id != f"slack:{turn.tenantId}:{audit.channelId}:{audit.messageId}"
+    ):
+        raise CompanyApiProblem(status=409, code="request_id_conflict", request_id=request_id)
     # 신구 Slack과 API가 섞일 때도 조사 요청을 실시간 operation으로
     # 바꾸지 않는다. 표식은 서버의 자체 판정과 양방향으로 일치해야 한다.
-    agent_unavailable = turn.agentRoute is not None and not (
+    agent_unavailable = (turn.agentRoute is not None or turn.routeGroup == "question") and not (
         company_settings.AGENT_ENABLED and api_settings.natural_language_read_enabled
     )
     investigation_mismatch = (turn.agentRoute == BARCODE_RECORDING_INVESTIGATION_ROUTE) != (
@@ -176,6 +207,10 @@ def execute_assistant_turn(
             and match_structured_read_route(hinted_domain_request) == "recordings_filter"
             and route_decision.operation_route
             in {"barcode_validation_status", "barcode_pink_classification_reason"}
+            # 유효성 검사로 종료하는 요청도 기존 작업의 감사 행을 덮지 않는다.
+            and mutation_request_guard.reserve(
+                caller_id=principal.caller_id, request_id=request_id, turn=turn, mutation_capable=False,
+            ).status == "bypass"
         ):
             # 인증된 분류 충돌도 종료 전에 기존 감사 로그에 원문 없이 기록한다.
             persist_turn(
@@ -229,15 +264,19 @@ def execute_assistant_turn(
             request_id=request_id,
             retryable=False,
         )
-    live_device_route = (
-        None
-        if request_log_delivery_receipt
-        else "device_detail"
-        if turn.routeGroup == "device_detail"
-        else match_live_device_company_operation_route(domain_request)
-        if turn.routeGroup == "operations"
-        else None
-    )
+    # 접속 허용 여부와 중복 실행 방지는 권한 검사와 같은 서버 판정을 사용한다.
+    # 발송 확인은 장비 작업을 재예약하지 않고 기존 요청과의 일치 여부만 검사한다.
+    live_device_route = mutation_route = None
+    if turn.routeGroup == "device_detail":
+        live_device_route = mutation_route = "device_detail"
+    elif turn.routeGroup == "operations" and not request_log_delivery_receipt:
+        live_device_route = match_live_device_company_operation_route(
+            domain_request, resolved_route=route_decision.operation_route,
+        )
+        if not delivery_receipt:
+            mutation_route = match_mutation_capable_company_operation_route(
+                domain_request, resolved_route=route_decision.operation_route,
+            )
     if live_device_route is not None and not api_settings.live_device_enabled:
         # 코드 우선 배포 상태에서는 read-only operations를 유지하되,
         # MDA/SSH 설정을 검증하지 않은 live 장비 경로만 닫는다.
@@ -254,6 +293,35 @@ def execute_assistant_turn(
             request_id=request_id,
             retryable=True,
         )
+
+    # 읽기 요청도 기존 작업의 ID를 쓸 수 없고, 발송 확인은 저장 중인 원래 요청과
+    # 일치해야 감사를 마감한다.
+    guard_decision = mutation_request_guard.reserve(
+        caller_id=principal.caller_id,
+        request_id=request_id,
+        turn=turn,
+        mutation_capable=mutation_route is not None,
+        delivery_receipt=delivery_receipt,
+    )
+    if guard_decision.status == "conflict":
+        raise CompanyApiProblem(
+            status=409,
+            code="request_id_conflict",
+            request_id=request_id,
+            retryable=False,
+        )
+    if guard_decision.status == "busy":
+        raise CompanyApiProblem(
+            status=409,
+            code="operation_in_progress",
+            request_id=request_id,
+            retryable=False,
+        )
+    if guard_decision.status == "replay":
+        # NDJSON을 요청했어도 완료 replay는 기존 JSON 200 하나로 반환한다.
+        # client는 이를 final-only 응답으로 해석해 runtime을 재실행하지 않는다.
+        return JSONResponse(content=dict(guard_decision.payload or {}))
+    reservation = guard_decision.reservation
 
     if request_log_delivery_receipt:
         # Slack 전달 receipt는 domain route를 재실행하지 않고 같은
@@ -322,46 +390,6 @@ def execute_assistant_turn(
         )
         return JSONResponse(content=receipt_payload)
 
-    # operations라는 넓은 transport stage가 아니라 공통 domain matcher가
-    # 확정한 side-effect route와 SSH open 가능 device_detail만 예약한다.
-    mutation_route: str | None = None
-    if delivery_receipt:
-        # 초기 다운로드/장비 작업 turn은 이미 같은 request ID로 완료
-        # cache에 있다. URL 없는 typed receipt와 각 route의 completed
-        # guard가 별도로 멱등 처리하므로 원 요청 guard를 우회한다.
-        mutation_route = None
-    elif turn.routeGroup == "device_detail":
-        mutation_route = "device_detail"
-    elif turn.routeGroup == "operations":
-        mutation_route = match_mutation_capable_company_operation_route(
-            domain_request
-        )
-    guard_decision = mutation_request_guard.reserve(
-        caller_id=principal.caller_id,
-        request_id=request_id,
-        turn=turn,
-        mutation_capable=mutation_route is not None,
-    )
-    if guard_decision.status == "conflict":
-        raise CompanyApiProblem(
-            status=409,
-            code="request_id_conflict",
-            request_id=request_id,
-            retryable=False,
-        )
-    if guard_decision.status == "busy":
-        raise CompanyApiProblem(
-            status=409,
-            code="operation_in_progress",
-            request_id=request_id,
-            retryable=False,
-        )
-    if guard_decision.status == "replay":
-        # NDJSON을 요청했어도 완료 replay는 기존 JSON 200 하나로 반환한다.
-        # client는 이를 final-only 응답으로 해석해 runtime을 재실행하지 않는다.
-        return JSONResponse(content=dict(guard_decision.payload or {}))
-    reservation = guard_decision.reservation
-
     operation_action_name = str(
         getattr(turn.operationAction, "name", None) or ""
     )
@@ -397,6 +425,27 @@ def execute_assistant_turn(
                 retryable=False,
             )
 
+    # 두 조회 경로 모두 서버에 등록한 권한만 신뢰한다. 호출자가 보낸 표식은
+    # 구버전의 응답 형식만 구분하며 조회 권한을 부여하지 않는다.
+    allow_device_reads = (
+        turn.routeGroup in {"question", "natural_language_read"}
+        and api_settings.live_device_enabled
+        and can_probe_device(principal)
+    )
+
+    def answer_question(assistant: AssistantRuntime) -> CompanyAssistantResult:
+        """계획에서 대화 기억을 격리하고 대화 스킬이 선택된 뒤에만 서버에서 조회한다."""
+        stored_only = memory_runtime.is_stored_history_request(domain_request)
+        question = replace(domain_request, context_entries=()) if stored_only else domain_request
+        return assistant.answer_question(
+            question,
+            conversation=lambda: memory_runtime.bind_stored(question, stored_only=stored_only),
+            stored_only=stored_only,
+            allow_device_reads=allow_device_reads,
+            # 명시적 작업의 읽기 부분도 해당 호출자의 작업 권한 안에서만 노출한다.
+            allow_operation_reads=api_settings.operations_enabled and can_execute_operation(principal),
+        )
+
     def execute_turn(
         on_partial_result: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
@@ -408,12 +457,15 @@ def execute_assistant_turn(
             typed_runtime = cast(AssistantRuntime, runtime)
             conversation_stage = (turn.routeGroup in {"freeform", "fun"}
                 or (turn.routeGroup is None and memory_runtime.is_stored_history_request(domain_request)))
-            # route·권한 판정이 끝난 대화 경로에만 검증된 기억을 결합한다.
+            # 전용 명령으로 확정된 경우에만 기억 관리에 진입한다. 다른 작업이나
+            # 버튼에 함께 전달된 원문을 기억 수정 명령으로 다시 해석하지 않는다.
+            memory_management = (
+                turn.routeGroup == "operations"
+                and route_decision.operation_route == MEMORY_MANAGE_ROUTE
+            )
             memory_request = (
                 memory_runtime.bind_verified(domain_request)
-                if (conversation_stage
-                    or (turn.routeGroup == "operations"
-                        and route_decision.operation_route == "conversation_memory_manage"))
+                if conversation_stage or memory_management
                 else domain_request
             )
             # 기간 합계는 LLM 준비 상태나 모델 입력에 의존하지 않고 API가 확정한 숫자만 쓴다.
@@ -422,16 +474,14 @@ def execute_assistant_turn(
                 turn.routeGroup == "operations"
                 and route_decision.operation_route == REQUEST_FAILURE_DIAGNOSIS_ROUTE
             )
-            if turn.routeGroup == "operations":
-                if not failure_diagnosis:
-                    memory_result = memory_runtime.manage(memory_request)
+            if memory_management:
+                memory_result = memory_runtime.manage(memory_request)
             elif conversation_stage:
                 memory_request = memory_runtime.stored_history_request(memory_request)
-                memory_result = memory_runtime.conversation_count(memory_request)
-                if memory_result is None:
-                    # 지원 시작일 전의 대화 질문은 모델 추정이나 원문 재수집 없이 안내한다.
-                    memory_result = memory_runtime.stored_history_response(memory_request,
-                        route="company_team_fun" if turn.routeGroup == "fun" else "company_freeform")
+                memory_result = memory_runtime.stored_history_response(
+                    memory_request,
+                    route="company_team_fun" if turn.routeGroup == "fun" else "company_freeform",
+                )
             # API context는 host 선택을 바꾸지 않고 side-effect marker와
             # 요청당 mutation/open 횟수 제한만 활성화한다.
             with company_api_device_ssh_context() as device_ssh_state:
@@ -444,6 +494,8 @@ def execute_assistant_turn(
                     )
                 elif memory_result is not None:
                     result = memory_result
+                elif turn.routeGroup == "question":
+                    result = answer_question(typed_runtime)
                 elif turn.routeGroup == "natural_language_read":
                     # 구버전 Slack은 기존 해석기 응답만 이해한다. 표식 유무는
                     # 서버 라우팅과 권한 판정이 끝난 뒤에만 해석기 선택에 쓴다.
@@ -453,6 +505,11 @@ def execute_assistant_turn(
                             domain_request,
                             metadata={**domain_request.metadata, "legacy_natural_language_read": True},
                         )
+                    elif turn.agentRoute == AGENT_READ_ROUTE and allow_device_reads:
+                        read_request = replace(
+                            domain_request,
+                            metadata={**domain_request.metadata, "allow_device_reads": True},
+                        )
                     # 명시한 읽기 단계만 해석하고 저장된 대화 질문은 제외한다.
                     result = (
                         typed_runtime.answer_natural_language_read(read_request)
@@ -460,39 +517,16 @@ def execute_assistant_turn(
                         and not memory_runtime.is_stored_history_request(domain_request)
                         else None
                     )
-                elif turn.routeGroup is None:
-                    result = (
-                        typed_runtime.answer(
-                            memory_request,
-                            on_partial_result=on_partial_result,
-                        )
-                        if on_partial_result is not None
-                        else typed_runtime.answer(memory_request)
-                    )
                 else:
-                    # rollout client가 고른 route group만 실행해 thread scope가
-                    # 앞선 DB/MDA route를 뜻하지 않게 선점하는 일을 막는다.
-                    # live 장비 상세는 wire 권한 경계는 별도로 유지하되,
-                    # runtime에서는 기존 structured stage 안의 전용 route를 실행한다.
-                    runtime_stage = (
-                        "structured"
-                        if turn.routeGroup == "device_detail"
-                        else "freeform"
-                        if turn.routeGroup in {"health", "fun"}
-                        else turn.routeGroup
-                    )
-                    result = (
-                        typed_runtime.answer_stage(
-                            memory_request,
-                            runtime_stage,
-                            on_partial_result=on_partial_result,
+                    # 구버전은 지정된 단계만 실행한다. 장비 상세와 팀 대화의 권한은
+                    # API에서 이미 검증했으므로 여기서는 실행 단계 이름만 변환한다.
+                    progress = {"on_partial_result": on_partial_result} if on_partial_result is not None else {}
+                    if turn.routeGroup is None:
+                        result = typed_runtime.answer(memory_request, **progress)
+                    else:
+                        result = typed_runtime.answer_stage(
+                            memory_request, _RUNTIME_STAGES.get(turn.routeGroup, turn.routeGroup), **progress,
                         )
-                        if on_partial_result is not None
-                        else typed_runtime.answer_stage(
-                            memory_request,
-                            runtime_stage,
-                        )
-                    )
             payload = serialize_result(result, request_id)
             # 분할·잘림을 끝낸 실제 wire part를 capture identity로 삼는다.
             result = memory_runtime.capture(memory_request, result, answer_parts=tuple(

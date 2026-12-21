@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import re
-from typing import Callable
+from collections.abc import Callable
 
 from boxer_company.assistant.routing.common import (
-    CompanyOperationRequestContract as CompanyAssistantRequest,
-)
-from boxer_company.assistant.routing.common import (
+    COMMAND_SUFFIX,
     _extract_barcode,
     _extract_device_name_scope,
     window_assistant_context_entries,
 )
+from boxer_company.assistant.routing.common import (
+    CompanyOperationRequestContract as CompanyAssistantRequest,
+)
 from boxer_company.assistant.routing.devices import (
     _extract_device_name_for_diagnostic_freeform,
     _has_device_diagnostic_network_hint,
+    is_explicit_device_command,
 )
 from boxer_company.assistant.routing.files import is_recording_recovery_guide
 from boxer_company.team.aliases import matches_team_member_alias
@@ -473,10 +475,11 @@ def _match_notion_playbook_route(
 ) -> str | None:
     """조회 없이 직접·후속 플레이북 질문의 공통 route만 확정한다."""
 
-    # 명시 문서 요청은 보존하되, 본문 장비명과 네트워크 live 진단 의도가 있으면
-    # 마미박스 같은 주제 토큰으로 문서가 선점하지 않게 한다. Slack 사전 분류,
-    # operation 우선순위와 API 실제 route가 모두 이 한 경계를 공유한다.
+    # '메모리' 같은 문서 키워드가 완결된 단일 장비 진단 명령을 가로채지 않는다.
+    # 사용법이나 원인 질문은 명령 전체가 일치하지 않아 기존 조회 경로로 간다.
     question = str(request.question or "").strip()
+    if is_explicit_device_command(question, "device_diagnostic_analysis"):
+        return None
     has_document_request = any(hint in question.lower() for hint in _EXPLICIT_PLAYBOOK_REQUEST_HINTS)
     # 제품 이름만으로 장비 수량 질문을 문서 검색으로 보내지 않는다.
     if (
@@ -521,28 +524,19 @@ def match_notion_playbook_route(
 
 
 def _is_thread_playbook_learning_request(question: str) -> bool:
-    normalized = re.sub(r"\s+", "", (question or "").strip().lower())
-    if not normalized:
-        return False
-    return any(
-        token in normalized
-        for token in (
-            "이스레드학습",
-            "스레드학습",
-            "스레드학습해",
-            "스레드학습저장",
-            "스레드학습시켜",
-            "thread학습",
-            "thread저장",
-            "쓰레드학습",
-        )
-    )
+    """학습은 노션에 저장되므로 현재 발화 전체가 단독 명령일 때만 허용한다."""
+    return re.fullmatch(
+        r"(?:이\s*)?(?:(?:스레드|쓰레드|thread)(?:를)?\s*학습(?:\s*(?:저장|시켜))?|thread\s*저장)"
+        + COMMAND_SUFFIX,
+        (question or "").strip(),
+        re.IGNORECASE,
+    ) is not None
 
 
-def match_thread_playbook_learning_candidate_route(
+def match_thread_playbook_learning_route(
     request: CompanyAssistantRequest,
 ) -> str | None:
-    """질문형까지 포함해 thread 학습 guard가 선점할 후보를 분류한다."""
+    """슬랙 요청 분류와 API의 저장 직전 검사에 같은 명령 기준을 사용한다."""
 
     if str(request.metadata.get("route_group") or "").strip() != "operations":
         return None
@@ -551,11 +545,3 @@ def match_thread_playbook_learning_candidate_route(
     if not _is_thread_playbook_learning_request(request.question):
         return None
     return "thread_playbook_learning"
-
-
-def match_thread_playbook_learning_route(
-    request: CompanyAssistantRequest,
-) -> str | None:
-    """기존 Slack과 같은 thread 학습 matcher 결과를 그대로 반환한다."""
-
-    return match_thread_playbook_learning_candidate_route(request)

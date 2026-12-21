@@ -167,16 +167,6 @@ def _is_actual_error_line(line: str) -> bool:
     return any(token in lowered for token in ("traceback", "unhandled exception", "fatal error", "panic:"))
 
 
-def _is_error_focused_request(question: str) -> bool:
-    lowered = (question or "").lower()
-    return any(keyword in lowered for keyword in cs.LOG_ERROR_KEYWORDS)
-
-
-def _is_scan_focused_request(question: str) -> bool:
-    lowered = (question or "").lower()
-    return any(keyword in lowered for keyword in cs.SCAN_FOCUSED_HINTS)
-
-
 def _extract_time_label_from_line(line: str) -> str:
     matched = cs.LOG_LINE_TIME_PATTERN.search(line)
     if matched:
@@ -2976,7 +2966,19 @@ def _append_session_sections(
     recordings_on_date_count: int | None = None,
     recordings_on_date_rows: list[dict[str, Any]] | None = None,
     extra_lifecycle_events_by_session: dict[int, list[dict[str, Any]]] | None = None,
+    *,
+    errors_only: bool = False,
 ) -> None:
+    # 같은 로그에서 추출한 세션별 오류만 표시한다. 스캔 정보는 원인 분석의 근거로
+    # 유지하되 오류 조회에서 타임라인을 다시 구성하지 않는다.
+    if errors_only:
+        for index, session in enumerate(sessions, start=1):
+            lines.extend(("", f"*세션 {index}*"))
+            _append_error_lines_section(lines, _error_lines_in_session(error_lines, session), show_all=True)
+        if not sessions:
+            _append_error_lines_section(lines, error_lines, show_all=True)
+        return
+
     diagnostic_scan_events = diagnostic_scan_events or scan_events
     extra_lifecycle_events_by_session = extra_lifecycle_events_by_session or {}
     if not sessions:
@@ -3409,6 +3411,7 @@ def _analyze_barcode_log_phase1_window(
     max_days: int,
     *,
     include_live_enrichment: bool = False,
+    errors_only: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     title = "*로그 분석 결과 (1차 자동 범위)*"
     summary = recordings_context.get("summary") or {}
@@ -3630,6 +3633,7 @@ def _analyze_barcode_log_phase1_window(
                 session_motion_events,
                 session_restart_events,
                 session_error_lines,
+                errors_only=errors_only,
                 diagnostic_scan_events=events,
                 recordings_on_date_count=len(recordings_on_date_rows),
                 recordings_on_date_rows=recordings_on_date_rows,
@@ -3671,6 +3675,44 @@ def _analyze_barcode_log_phase1_window(
     )
 
 
+def _daily_log_devices(
+    barcode: str,
+    recordings_context: dict[str, Any] | None,
+    device_contexts: list[dict[str, Any]] | None,
+    *,
+    allow_hospital_expansion: bool,
+) -> tuple[int, list[dict[str, Any]], bool]:
+    """스캔과 오류 분석이 같은 장비 범위를 쓰도록 매핑 수, 조회 대상과 확장 여부를 반환한다."""
+    # 장비나 병실을 지정한 경우에는 대상이 비어도 과거 녹화 이력으로 대체하지 않는다.
+    if not allow_hospital_expansion:
+        targets = device_contexts or []
+        return len(targets), targets, False
+    mapped = device_contexts
+    if mapped is None:
+        mapped = _lookup_device_contexts_by_barcode(barcode, recordings_context=recordings_context)
+    if not mapped:
+        return 0, [], False
+    targets, expanded = _merge_device_contexts_with_recordings_hospital_scope(recordings_context, mapped)
+    return len(mapped), targets, expanded
+
+
+def _daily_device_recordings(
+    barcode: str,
+    log_date: str,
+    device: dict[str, Any],
+    *,
+    explicit_target: bool,
+) -> list[dict[str, Any]]:
+    """명시한 장비는 장비 번호가 없어도 이름으로 제한해 다른 장비의 녹화와 섞지 않는다."""
+    device_seq = device.get("deviceSeq")
+    return _load_recordings_rows_on_date_by_barcode(
+        barcode,
+        log_date,
+        device_seq=int(device_seq) if device_seq is not None else None,
+        device_name=str(device["deviceName"]) if explicit_target else None,
+    )
+
+
 def _analyze_barcode_log_scan_events(
     s3_client: Any,
     barcode: str,
@@ -3678,16 +3720,13 @@ def _analyze_barcode_log_scan_events(
     recordings_context: dict[str, Any] | None = None,
     device_contexts: list[dict[str, Any]] | None = None,
     *,
+    allow_hospital_expansion: bool = True,
     include_live_enrichment: bool = False,
 ) -> tuple[str, dict[str, Any]]:
-    mapped_device_contexts = device_contexts
-    if mapped_device_contexts is None:
-        mapped_device_contexts = _lookup_device_contexts_by_barcode(
-            barcode,
-            recordings_context=recordings_context,
-        )
-
-    if not mapped_device_contexts:
+    mapped_device_count, all_device_contexts, used_expanded_scope = _daily_log_devices(
+        barcode, recordings_context, device_contexts, allow_hospital_expansion=allow_hospital_expansion,
+    )
+    if not all_device_contexts:
         result_text = (
             "*로그 분석 결과*\n"
             f"• 바코드: `{barcode}`\n"
@@ -3702,11 +3741,6 @@ def _analyze_barcode_log_scan_events(
             records=[],
         )
 
-    mapped_device_count = len(mapped_device_contexts)
-    all_device_contexts, used_expanded_scope = _merge_device_contexts_with_recordings_hospital_scope(
-        recordings_context,
-        mapped_device_contexts,
-    )
     max_devices = _device_analysis_limit(include_hospital_scope=used_expanded_scope)
     target_device_contexts = all_device_contexts[:max_devices]
     omitted_device_count = max(0, len(all_device_contexts) - len(target_device_contexts))
@@ -3739,14 +3773,11 @@ def _analyze_barcode_log_scan_events(
             device_name = str(device_context.get("deviceName") or "")
             if not device_name:
                 continue
-            device_seq = device_context.get("deviceSeq")
             recordings_on_date_rows = (
-                _load_recordings_rows_on_date_by_barcode(
-                    barcode,
-                    log_date,
-                    device_seq=int(device_seq) if device_seq is not None else None,
+                _daily_device_recordings(
+                    barcode, log_date, device_context, explicit_target=not allow_hospital_expansion,
                 )
-                if barcode and recordings_context is not None
+                if barcode and (recordings_context is not None or not allow_hospital_expansion)
                 else []
             )
             recordings_on_date_statuses = sorted(
@@ -3936,16 +3967,14 @@ def _analyze_barcode_log_errors(
     recordings_context: dict[str, Any] | None = None,
     device_contexts: list[dict[str, Any]] | None = None,
     *,
+    allow_hospital_expansion: bool = True,
     include_live_enrichment: bool = False,
+    errors_only: bool = False,
 ) -> tuple[str, dict[str, Any]]:
-    mapped_device_contexts = device_contexts
-    if mapped_device_contexts is None:
-        mapped_device_contexts = _lookup_device_contexts_by_barcode(
-            barcode,
-            recordings_context=recordings_context,
-        )
-
-    if not mapped_device_contexts:
+    mapped_device_count, all_device_contexts, used_expanded_scope = _daily_log_devices(
+        barcode, recordings_context, device_contexts, allow_hospital_expansion=allow_hospital_expansion,
+    )
+    if not all_device_contexts:
         result_text = (
             "*바코드 로그 에러 분석 결과*\n"
             f"• 바코드: `{barcode}`\n"
@@ -3960,11 +3989,6 @@ def _analyze_barcode_log_errors(
             records=[],
         )
 
-    mapped_device_count = len(mapped_device_contexts)
-    all_device_contexts, used_expanded_scope = _merge_device_contexts_with_recordings_hospital_scope(
-        recordings_context,
-        mapped_device_contexts,
-    )
     max_devices = _device_analysis_limit(include_hospital_scope=used_expanded_scope)
     target_device_contexts = all_device_contexts[:max_devices]
     omitted_device_count = max(0, len(all_device_contexts) - len(target_device_contexts))
@@ -3995,14 +4019,11 @@ def _analyze_barcode_log_errors(
             device_name = str(device_context.get("deviceName") or "")
             if not device_name:
                 continue
-            device_seq = device_context.get("deviceSeq")
             recordings_on_date_rows = (
-                _load_recordings_rows_on_date_by_barcode(
-                    barcode,
-                    log_date,
-                    device_seq=int(device_seq) if device_seq is not None else None,
+                _daily_device_recordings(
+                    barcode, log_date, device_context, explicit_target=not allow_hospital_expansion,
                 )
-                if barcode and recordings_context is not None
+                if barcode and (recordings_context is not None or not allow_hospital_expansion)
                 else []
             )
             recordings_on_date_statuses = sorted(
@@ -4102,6 +4123,7 @@ def _analyze_barcode_log_errors(
                 session_motion_events,
                 session_restart_events,
                 session_error_lines,
+                errors_only=errors_only,
                 diagnostic_scan_events=events,
                 recordings_on_date_count=len(recordings_on_date_rows),
                 recordings_on_date_rows=recordings_on_date_rows,

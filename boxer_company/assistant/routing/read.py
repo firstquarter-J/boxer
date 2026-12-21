@@ -6,24 +6,16 @@ SSH, Redis, Google, LLM provider를 import하거나 실행하지 않는다.
 
 from __future__ import annotations
 
-from boxer_company.config.deployment import get_deployment_profile, report_local_datetime
-
+import re
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime
-import re
-from typing import Any, Callable, Mapping
+from typing import Any
 from urllib.parse import urlsplit
 
-from boxer_company.config import settings as cs
-from boxer_company.recordings.query_dates import recording_count_dates
-from boxer_company.recordings.reports.options import has_recordings_report_options
-from boxer_company.recordings.reports.trend_query import (
-    has_recordings_trend_intent,
-    is_bare_recordings_trend_request,
-    strip_recordings_export_words,
-)
+from boxer_company.assistant.contracts import CompanyAssistantRequest
+from boxer_company.assistant.prompt_security import is_prompt_exfiltration_attempt
 from boxer_company.assistant.routing.common import (
-    AssistantRequestScopeMismatch,
     _COMPACT_MMDD_PATTERN,
     _COMPACT_YYMMDD_PATTERN,
     _COMPACT_YYYYMMDD_PATTERN,
@@ -34,6 +26,9 @@ from boxer_company.assistant.routing.common import (
     _NUMERIC_MD_PATTERN,
     _NUMERIC_YMD_PATTERN,
     _YEAR_ONLY_PATTERN,
+    COMMAND_SUFFIX,
+    AssistantRequestScope,
+    AssistantRequestScopeMismatch,
     _current_local_date,
     _extract_barcode,
     _extract_device_name_scope,
@@ -46,14 +41,20 @@ from boxer_company.assistant.routing.common import (
     _normalize_spaces,
     _normalize_year,
     _parse_explicit_date_expression,
+    has_room_number_list,
+    is_explicit_location,
+    remove_command_location,
     resolve_assistant_request_scope,
     window_assistant_context_entries,
 )
 from boxer_company.assistant.routing.devices import (
+    DEVICE_COMMANDS,
     _extract_device_name_for_diagnostic_freeform,
     _has_device_diagnostic_start_hint,
     _is_device_diagnostic_freeform_request,
     _select_device_diagnostic_followup_command_keys,
+    _split_device_command,
+    is_explicit_device_command,
     match_device_read_route,
 )
 from boxer_company.assistant.routing.files import (
@@ -67,19 +68,31 @@ from boxer_company.assistant.routing.knowledge import (
     looks_like_notion_playbook_question,
     match_notion_playbook_route,
 )
+from boxer_company.assistant.routing.operations import match_company_operation_route
 from boxer_company.assistant.routing.private import (
     _is_barcode_pink_classification_reason_request,
     _is_barcode_validation_status_request,
     _should_analyze_app_user_baby_selection,
     _should_lookup_barcode,
 )
-from boxer_company.assistant.contracts import CompanyAssistantRequest
-from boxer_company.assistant.routing.operations import match_company_operation_route
-from boxer_company.assistant.prompt_security import is_prompt_exfiltration_attempt
 from boxer_company.assistant.transport_contracts import (
     _looks_like_company_notion_search,
 )
-
+from boxer_company.config import settings as cs
+from boxer_company.config.deployment import (
+    get_deployment_profile,
+    report_local_datetime,
+)
+from boxer_company.recordings.query_dates import (
+    _RELATIVE_DAY_PATTERN,
+    recording_count_dates,
+)
+from boxer_company.recordings.reports.options import has_recordings_report_options
+from boxer_company.recordings.reports.trend_query import (
+    has_recordings_trend_intent,
+    is_bare_recordings_trend_request,
+    strip_recordings_export_words,
+)
 
 COMMON_API_BARCODE_QUERY_ROUTES = frozenset(
     {
@@ -200,6 +213,8 @@ _LEADING_HOSPITAL_SCOPE_PATTERN = re.compile(
     r"스냅샷|병원|병실|진료실)(?:\s|$)",
     re.IGNORECASE,
 )
+# 병원 약칭과 따로 쓴 상대일만 제외한다. '오늘병원'에서 '오늘'을 떼어내지 않는다.
+_LOCATION_DAY = re.compile(rf"(?<!\w)(?:{_RELATIVE_DAY_PATTERN.pattern})(?:은|는|에|도)?(?!\w)", re.IGNORECASE)
 _LEADING_HOSPITAL_SCOPE_QUESTION_TOKENS = (
     "모션감지",
     "모션 감지",
@@ -327,8 +342,13 @@ def _extract_leading_hospital_scope(question: str) -> str | None:
         return None
 
     candidate = " ".join(match.group(1).split()).strip().strip("`'\"")
+    # 날짜와 영상 수식어만 남는 문장은 병원 약칭이 아니다. 상태 표현을
+    # 지우기 전에 검사해 '업로드 실패'가 '업로드'라는 병원으로 바뀌지 않게 한다.
+    if has_recording_status_filter(candidate):
+        return None
     candidate = re.sub(r"(?<!\d)\d{11}(?!\d)", " ", candidate)
     for pattern in (
+        _LOCATION_DAY,
         _YEAR_ONLY_PATTERN,
         _KOREAN_YMD_PATTERN,
         _NUMERIC_YMD_PATTERN,
@@ -349,7 +369,10 @@ def _extract_leading_hospital_scope(question: str) -> str | None:
     )
     candidate = " ".join(candidate.split()).strip()
     lowered_candidate = candidate.lower()
-    if not candidate:
+    if not candidate or re.fullmatch(
+        r"(?:전체|전국|모든|하루(?:\s*동안)?|이미|초음파|녹화|촬영|캡처|영상|동영상|비디오|스냅샷)"
+        r"(?:한|된)?", candidate,
+    ):
         return None
     if any(
         token in candidate
@@ -999,6 +1022,15 @@ def _extract_recordings_report_date_range(question: str) -> tuple[date, date] | 
     return start, end
 
 
+# 날짜 하나는 그 날짜가 포함된 주를 뜻한다. '오늘 영상' 같은 하루 조건을
+# 주간 조회로 넓히지 않도록 보고서의 주 단위 표현을 서버와 구버전이 공유한다.
+_REPORT_WEEK = re.compile(
+    r"(?P<relative>(?:지난|저번|이번)\s*주|전주|금주|\b(?:last|this|current)\s+week\b)"
+    r"|주간|주별|일주일|한\s*주|\bweek(?:ly)?\b",
+    re.IGNORECASE,
+)
+
+
 def _is_weekly_recordings_report_request(
     question: str,
     *,
@@ -1009,7 +1041,8 @@ def _is_weekly_recordings_report_request(
     if barcode:
         return False
     text = re.sub(r"<@[A-Z0-9]+>", "", question or "").replace("`", "").strip()
-    if has_recordings_trend_intent(text):
+    has_trend = has_recordings_trend_intent(text)
+    if has_trend:
         # 보고서 엑셀 다운로드를 장비 영상 다운로드 제외어와 구분한다.
         text = strip_recordings_export_words(text)
     if not text:
@@ -1037,23 +1070,7 @@ def _is_weekly_recordings_report_request(
         token in lowered
         for token in ("summary", "report", "overview", "status")
     )
-    has_week_hint = any(
-        token in text
-        for token in (
-            "주간",
-            "주별",
-            "일주일",
-            "한 주",
-            "지난주",
-            "지난 주",
-            "저번주",
-            "저번 주",
-            "전주",
-            "이번주",
-            "이번 주",
-            "금주",
-        )
-    ) or any(token in lowered for token in ("weekly", "week"))
+    has_week_hint = _REPORT_WEEK.search(text)
     has_range_hint = bool(_RECORDINGS_REPORT_RANGE.search(text)) or len(
         _RECORDINGS_REPORT_DATES.findall(text)
     ) >= 2 or bool(re.search(rf"{_RECORDINGS_REPORT_DATE_TOKEN}\s*(?:~|～|〜|부터|to)", text))
@@ -1065,9 +1082,6 @@ def _is_weekly_recordings_report_request(
     # 기간과 조회 조건만 적은 요청도 같은 리포트로 처리한다.
     has_options = has_recordings_report_options(text)
     # 기간+추이와 연속 감소는 지정 기간 합계와 별개로 주별 분석에 연결한다.
-    has_trend = has_recordings_trend_intent(text)
-    if has_trend and not has_media_hint and re.search(r"매출|방문|예약|환자|가입|유저", text):
-        return False
     trend_request = has_trend and (
         has_media_hint or is_bare_recordings_trend_request(text)
         or bool(re.search(r"병원|진료실|병실", text))
@@ -1079,10 +1093,26 @@ def _is_weekly_recordings_report_request(
         or (has_media_hint and has_summary_hint and (has_week_hint or has_range_hint))
     ):
         return False
-    if "바코드" in text and not has_new_barcode_hint:
+    return _supports_recordings_report_scope(text, trend=trend_request)
+
+
+def _supports_recordings_report_scope(text: str, *, trend: bool) -> bool:
+    """집계에서 지원하지 않는 지표나 개별 영상 조건을 조용히 버리지 않는다."""
+    if "바코드" in re.sub(r"신규\s*바코드", "", text):
+        return False
+    if re.search(r"매출|방문|예약|환자|가입|유저", text) or has_recording_status_filter(text):
+        return False
+    # 병원별, 진료실별 집계와 특정 진료실을 지정한 조회를 구분한다.
+    # 한 진료실이나 장비에 한정된 요청을 병원 전체 수치로 답하면 안 된다.
+    locations = re.sub(r"(?<!\w)(?:병실|진료실|초음파실)\s*(?:별|단위|목록|리스트)", "", text)
+    if (
+        _ROOM_TERM.search(locations) or _HOSPITAL_SEQ_PATTERN.search(text)
+        or _DEVICE_TERM.search(text) or _extract_device_name_scope(text)
+    ):
         return False
     # 감소 대상 목록은 집계 결과이며 개별 영상 목록과 구별한다.
-    exclusion_text = re.sub(r"목록|리스트", "", text) if trend_request else text
+    exclusion_text = re.sub(r"목록|리스트", "", text) if trend else text
+    lowered = text.lower()
     has_excluded_hint = any(
         token in exclusion_text
         for token in (
@@ -1096,8 +1126,6 @@ def _is_weekly_recordings_report_request(
             "로그",
             "캡처",
             "스냅샷",
-            "장비",
-            "디바이스",
         )
     ) or any(
         token in lowered
@@ -1112,7 +1140,6 @@ def _is_weekly_recordings_report_request(
             "snapshot",
             "duration",
             "fileid",
-            "device",
         )
     )
     return not has_excluded_hint
@@ -1157,22 +1184,75 @@ def match_weekly_recordings_summary_route(
 
 
 # DB 조건 추출과 바코드 전용 분석의 범위 검사에서 같은 장소 표현을 확인한다.
+_LOCATION_END = r"(?=에서|에는|에도|에|의|은|는|이|가|과|와|을|를|만|도|로|\W|$)"
+_HOSPITAL_NAME = re.compile(
+    r"(?<!\w)([\w-]+(?:병원|의원|클리닉|센터|산부인과)(?:\([^()\n]+\))?)" + _LOCATION_END
+)
 _HOSPITAL_TERM = re.compile(
     r"병원|의원|클리닉|센터|산부인과|hospitals?|clinics?", re.IGNORECASE
 )
+# 일반 명칭인 '병실', '진료실'과 위치 필터인 '3진료실', '본동 2층 4진료실'을 구별한다.
+_ROOM_NAME = re.compile(
+    r"(?<!\w)((?:(?:(?:지하\s*)?\d+\s*층|\w+동)\s+)*"
+    r"(?:[\w-]+(?:진료실|초음파실|병실|분만실|수술실|원장실)|\d+호))" + _LOCATION_END
+)
+# DB에는 층 조건이 없다. 명칭으로 읽지 못한 '제1검사실'이나 별도 층을 놓치면
+# 조회가 병원 전체로 확대되므로 스킬을 선택한 뒤에도 이 조건을 확인한다.
+_ROOM_DETAIL = re.compile(
+    r"\d+\s*층|\d+\s*호(?!출)|초음파실|분만실|수술실|원장실|"
+    rf"(?<!\w)(?!(?:병실|진료실){_LOCATION_END})(?:[\w-]{{2,}}|[A-Za-z0-9])실(?=\d|들|{_LOCATION_END})"
+)
 _ROOM_TERM = re.compile(
-    r"병실|진료실|초음파실|분만실|수술실|원장실|rooms?|방이|방은|\d+\s*호(?!출)", re.IGNORECASE
+    r"병실|진료실|rooms?|방이|방은|" + _ROOM_DETAIL.pattern, re.IGNORECASE
+)
+_DEVICE_TERM = re.compile(
+    r"장비|마미박스|기기|단말|디바이스|devices?|machines?|units?", re.IGNORECASE
 )
 
 
-def has_structured_location_filter(question: str) -> bool:
-    """바코드 전용 조회에서 병원, 병실, 특정 장비 조건을 빠뜨리지 않게 한다."""
+def has_structured_location_filter(question: str, *, include_device_terms: bool = False) -> bool:
+    """병원, 병실, 특정 장비와 필요하면 '이 장비' 같은 장비 지칭도 검사한다."""
     return bool(
         _HOSPITAL_TERM.search(question)
         or _ROOM_TERM.search(question)
         or _DEVICE_SEQ_PATTERN.search(question)
         or _extract_device_name_scope(question)
+        or (include_device_terms and _DEVICE_TERM.search(question))
     )
+
+
+def has_recording_status_filter(question: str) -> bool:
+    """일반 목록과 집계는 녹화, 업로드의 성공 여부로 행을 거를 수 없다."""
+    # '녹화된 영상' 자체는 조회할 수 있지만 '업로드가 된 영상'은 전송 상태까지 요구한다.
+    # 전송과 업로드는 같은 조건으로 검사한다. '이미 녹화된'을 '미녹화'로 오인하지 않도록
+    # 접두사 '미' 앞의 단어 경계는 공백을 지우기 전의 질문에서 확인한다.
+    # '성공병원'처럼 이름에 포함된 단어는 제외하고, 그 밖의 실제 상태 조건은 유지한다.
+    question = _HOSPITAL_NAME.sub(" ", question)
+    compact = re.sub(r"\s+", "", question)
+    return bool(
+        re.search(
+            r"성공|실패|누락|안올라간|"
+            r"(?:전송|업로드)[이가은는]?(?:안|못)?(?:[되된됐한했]|완료|오류)|"
+            r"녹화[이가은는]?(?:완료|오류|안된|되지않)", compact,
+        )
+        or re.search(
+            r"(?<![가-힣])미\s*(?:전송|업로드|녹화)|\b(?:failed|missing|unsuccessful|successful|uploaded)\b",
+            question, re.IGNORECASE,
+        )
+    )
+
+
+def barcode_scope_error(question: str, scope: AssistantRequestScope | None = None) -> str | None:
+    """바코드 전용 집계와 상세 조회에서 적용할 수 없는 조건을 알려준다. 로그 분석은 별도 검증한다."""
+    # '이 장비'처럼 이름이 없는 조건도 전체 장비로 넓히지 않는다.
+    if (
+        (scope and (scope.hospital_name or scope.room_name or scope.device_name))
+        or has_structured_location_filter(question, include_device_terms=True)
+    ):
+        return "바코드별 영상 조회는 병원, 병실이나 장비 조건을 빼고 다시 물어봐줘."
+    if has_recording_status_filter(question):
+        return "바코드별 영상 조회는 성공이나 실패 여부로 나눌 수 없어. 전체 기록이나 실패 원인 중 무엇을 확인할지 알려줘."
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1226,6 +1306,57 @@ def _barcode_count_location_text(question: str, date_text: str | None) -> str:
     return re.sub(r"(병원|의원|클리닉|센터|산부인과)(?:에서|에|의)(?=\s)", r"\1", text)
 
 
+def _extract_structured_location(
+    text: str, *, allow_alias: bool,
+) -> tuple[str | None, str | None] | None:
+    """병원과 병실을 한 쌍만 받는다. 위치가 없으면 빈 쌍, 조건 유실 위험이 있으면 None이다."""
+    if len(_HOSPITAL_NAME.findall(text)) > 1 or text.count("병원명") > 1:
+        return None
+    hospital = _HOSPITAL_NAME.search(text)
+    room = _ROOM_NAME.search(text)
+    hospital_name = hospital.group(1) if hospital else None
+    room_name = room.group(1) if room else None
+    room_label = re.search(r"(?:병실명|진료실명)\s*[:=]?\s*", text)
+    if room_label and room and room.start() != room_label.end():
+        return None
+
+    # 라벨이 없으면 '서울 예시병원'처럼 두 단어까지 보존한다. 앞에 여러 단어가
+    # 붙으면 수식 범위를 알 수 없으므로 '예시병원'으로 축소하지 않고 다시 묻는다.
+    if hospital:
+        label_start = text.find("병원명", 0, hospital.start())
+        prefix = text[:hospital.start()].strip()
+        if label_start < 0 and len(prefix.split()) > 1:
+            return None
+        if label_start >= 0 or (prefix and not (
+            _DEVICE_TERM.search(prefix) or _ROOM_TERM.search(prefix)
+            or re.search(r"활성|설치|active|install|status", prefix, re.IGNORECASE)
+        )):
+            full_name, _ = _extract_hospital_room_scope(text[max(0, label_start):hospital.end()])
+            if full_name and full_name.endswith(hospital_name):
+                hospital_name = full_name
+    if (room_label and not room) or (not hospital_name and (room or "병원명" in text)):
+        # '병실명 A 장비 몇 대야'에서 조회 대상을 병실명에 붙이지 않는다.
+        label_text = _DEVICE_TERM.split(text, maxsplit=1)[0]
+        label_text = re.split(r"\s+(?:병실|진료실)(?!명)", label_text, maxsplit=1)[0]
+        labeled_hospital, labeled_room = _extract_hospital_room_scope(label_text)
+        hospital_name = hospital_name or labeled_hospital
+        if room_label and not room:
+            if not labeled_room:
+                return None
+            room_name = labeled_room
+    elif allow_alias and not hospital_name and not _HOSPITAL_TERM.search(text):
+        # 날짜와 바코드를 제외한 '송탄 녹화 목록' 같은 기존 약칭 문법을 유지한다.
+        hospital_name = _extract_leading_hospital_scope(text)
+
+    # 명시적으로 구분한 '병원명 개발실'의 '실'은 추가 병실 조건이 아니다.
+    remaining = text[:room.start()] + " " + text[room.end():] if room else text
+    if "병원명" in text and hospital_name and " " not in hospital_name:
+        remaining = remaining.replace(hospital_name, " ", 1)
+    if _ROOM_DETAIL.search(remaining):
+        return None
+    return hospital_name, room_name
+
+
 def _build_structured_query_match(
     request: CompanyAssistantRequest,
     *,
@@ -1236,6 +1367,8 @@ def _build_structured_query_match(
     """기존 route 우선순위를 보존하며 입력만 파싱한다."""
 
     question = request.question
+    if has_room_number_list(question):
+        return None
     # 사례 속 병원과 날짜는 조회 조건이 아니다. 사용 정책은 날짜 parser보다
     # 먼저 문서 경로에 양보해 연월이나 항목 번호가 형식 오류를 만들지 않게 한다.
     if looks_like_barcode_policy_question(question) or is_recording_recovery_guide(question):
@@ -1256,9 +1389,10 @@ def _build_structured_query_match(
     end_date = None
     date_error = None
     hospital_text = question
+    recording_query = _has_recordings_filter_hint(question)
     if (
         barcode and count_only and target_year is None
-        and _has_recordings_filter_hint(question)
+        and recording_query
         and not any(token in question.lower() for token in _CAPTURE_HINT_TOKENS)
     ):
         # 단일 날짜 파서가 범위를 첫날로 좁히거나 '어제'를 병원명으로 읽지 않게 한다.
@@ -1272,14 +1406,22 @@ def _build_structured_query_match(
         try:
             parsed_date, has_requested_date = _extract_log_date_with_presence(question)
             target_date = parsed_date if has_requested_date else None
+            # 단일 녹화 조회도 날짜와 병원명을 분리한다. '어제 송탄 녹화 목록'의
+            # 병원은 '송탄'이며 '어제 녹화 영상'에는 병원 조건이 없다.
+            if has_requested_date and recording_query:
+                hospital_text = _barcode_count_location_text(_LOCATION_DAY.sub(" ", question), None)
         except ValueError as exc:
             target_date = None
             if target_year is None:
                 date_error = exc
 
-    hospital_name, room_name = _extract_hospital_room_scope(hospital_text)
-    if not hospital_name:
-        hospital_name = _extract_leading_hospital_scope(hospital_text)
+    location = _extract_structured_location(hospital_text, allow_alias=True)
+    if location is None:
+        return None
+    hospital_name, room_name = location
+    # 구버전 명령에는 '병원 서울'처럼 라벨에서 '명'이 생략된 경우도 있다.
+    if not hospital_name and not room_name:
+        hospital_name, room_name = _extract_hospital_room_scope(hospital_text)
     hospital_seq, hospital_room_seq = _extract_capture_seq_filters(question)
     device_name = _extract_device_name_scope(question)
     device_seq = _extract_device_seq_filter(question)
@@ -1471,10 +1613,6 @@ _LIVE_STATUS_PROBE_PATTERNS = (
     ),
     re.compile(r"(?:살아\s*있|alive|responding)", re.IGNORECASE),
 )
-_DEVICE_NAME_TOKEN_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9]*-[A-Za-z0-9-]*\d[A-Za-z0-9-]*)(?![A-Za-z0-9])",
-    re.IGNORECASE,
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1531,28 +1669,56 @@ def _build_device_db_detail_match(
     return _build_device_query_match(request)
 
 
+_DEVICE_DETAIL_END = re.compile(
+    r"(?:(?:장비|devices?)\s*)?(?:정보|상세|조회|버전|목록|리스트|version|info|details|list)"
+    r"(?:을|를)?(?:\s*(?:조회|확인|알려|보여))?" + COMMAND_SUFFIX + r"\Z", re.IGNORECASE,
+)
+
+
 def _build_device_detail_match(
     request: CompanyAssistantRequest,
 ) -> _DeviceDbDetailMatch | None:
+    """슬랙과 API 실행부에서 동일하게, SSH를 열 수 있는 상세 조회 명령만 허용한다."""
+    text = _normalize_spaces(request.question)
     matched = _build_device_query_match(request)
-    if matched is not None:
-        return matched
-    explicit_name_match = _DEVICE_NAME_TOKEN_PATTERN.search(request.question)
-    if explicit_name_match is None or not _has_live_device_intent(
-        request.question
-    ):
+    device_name, command = _split_device_command(text)
+    if device_name and _DEVICE_DETAIL_END.fullmatch(command):
+        # 'MB2-... 버전'도 구조화 조회와 같은 권한을 거친다. 여러 장비나
+        # 다른 지시가 섞인 경우에는 첫 번째 장비만 골라 터널을 열지 않는다.
+        if matched is not None:
+            return matched
+        return _DeviceDbDetailMatch(
+            device_name=device_name, device_seq=None,
+            hospital_name=None, room_name=None, hospital_seq=None, hospital_room_seq=None,
+            device_status=None, active_flag=None, install_flag=None,
+        )
+    if matched is None or matched.device_name:
         return None
-    return _DeviceDbDetailMatch(
-        device_name=explicit_name_match.group(1),
-        device_seq=None,
-        hospital_name=None,
-        room_name=None,
-        hospital_seq=None,
-        hospital_room_seq=None,
-        device_status=None,
-        active_flag=None,
-        install_flag=None,
-    )
+
+    # 필터 목록은 명령과 위치를 분리한다. '가상병원에 등록된 장비 목록 알려줘'의
+    # 병원명에 '등록된 장비 알려줘'까지 포함하거나, 미해석 조건을 버리고 조회하지 않는다.
+    end = _DEVICE_DETAIL_END.search(text)
+    scope = text[:end.start()].strip() if end else text
+    for pattern in (
+        _DEVICE_SEQ_PATTERN, _HOSPITAL_SEQ_PATTERN, _HOSPITAL_ROOM_SEQ_PATTERN,
+        _DEVICE_STATUS_PATTERN, _ACTIVE_FLAG_PATTERN, _INSTALL_FLAG_PATTERN,
+    ):
+        scope = pattern.sub(" ", scope, count=1)
+    scope = _normalize_spaces(scope)
+    if not end and scope:
+        return None
+    scope = re.sub(r"(?:에\s*등록된|에서|에|의)$", "", scope).strip()
+    if matched.active_flag is not None or matched.install_flag is not None:
+        scope = re.sub(r"(?:비?활성(?:된)?|미?설치(?:된)?|설치\s*안\s*된|(?:in)?active)$", "", scope, flags=re.IGNORECASE).strip()
+    if not scope:
+        return matched if not (matched.hospital_name or matched.room_name) else None
+    # 병원명 라벨이 있으면 인접한 '2진료실'을 병원명의 일부로 소비할 수 있다.
+    scope = re.sub(r"^병원명\s*[:=]?\s*", "", scope)
+    hospital, room = _extract_hospital_room_scope(scope)
+    hospital = hospital.rstrip(" /") if hospital else None
+    if not is_explicit_location(hospital, room) or remove_command_location(scope, hospital, room):
+        return None
+    return replace(matched, hospital_name=hospital, room_name=room)
 
 
 def _is_exact_device_detail_match(matched: _DeviceDbDetailMatch) -> bool:
@@ -1593,6 +1759,24 @@ def match_device_detail_route(
         if _is_exact_device_detail_request(matched)
         else "devices_filter"
     )
+
+
+def requires_dedicated_turn(request: CompanyAssistantRequest, operation: str | None) -> bool:
+    """질문 API에서 제외할 명시적 작업과 민감 조회만 판정한다. 조회 스킬은 선택하지 않는다."""
+    if operation in DEVICE_COMMANDS:
+        return is_explicit_device_command(request.question, operation)
+    if operation == "device_diagnostic_followup":
+        # 과거 진단 시작 명령만으로 현재 질문의 실행 권한을 만들지 않는다.
+        return False
+    if operation is not None:
+        return True
+
+    # 장비 상세도 명령 전체가 맞을 때만 실시간 조회 권한을 요구한다.
+    # '왜 장비 정보가 이상해?' 같은 설명 요청은 읽기 전용 질문으로 넘긴다.
+    try:
+        return _build_device_detail_match(request) is not None
+    except AssistantRequestScopeMismatch:
+        return True
 
 
 def _primitive_scope_text(value: Any) -> str | None:
@@ -1778,35 +1962,6 @@ def _resolve_recording_failure_barcode(
     return None
 
 
-def _resolve_recording_failure_hospital_room(
-    request: CompanyAssistantRequest,
-) -> tuple[str | None, str | None]:
-    question_hospital, question_room = _extract_hospital_room_scope(
-        request.question
-    )
-    hospital_name = (
-        _metadata_text(
-            request,
-            "hospital_name",
-            "hospitalName",
-            "phase2_hospital_name",
-            "phase2HospitalName",
-        )
-        or question_hospital
-    )
-    room_name = (
-        _metadata_text(
-            request,
-            "room_name",
-            "roomName",
-            "phase2_room_name",
-            "phase2RoomName",
-        )
-        or question_room
-    )
-    return hospital_name, room_name
-
-
 def _resolve_recording_failure_log_date(
     request: CompanyAssistantRequest,
 ) -> tuple[str, bool]:
@@ -1854,13 +2009,11 @@ def match_recording_failure_route(
     """녹화 실패 분석 의도와 신뢰 가능한 후속 문맥만 확인한다."""
 
     try:
-        resolve_assistant_request_scope(request)
+        scope = resolve_assistant_request_scope(request)
     except AssistantRequestScopeMismatch:
         return None
     barcode = _resolve_recording_failure_barcode(request)
-    hospital_name, room_name = _resolve_recording_failure_hospital_room(
-        request
-    )
+    hospital_name, room_name = scope.hospital_name, scope.room_name
     context_text = _recording_failure_context_text(request)
     direct_match = _is_recording_failure_analysis_request(
         request.question,
@@ -1895,13 +2048,6 @@ def match_recording_failure_route(
     ):
         return "recording_failure_analysis"
     return None
-
-
-def needs_scoped_recording_analysis(request: CompanyAssistantRequest) -> bool:
-    """수동 장비/병실 범위를 지원하는 기존 저장 로그 조회를 유지한다."""
-    return has_structured_location_filter(request.question) and (
-        match_recording_failure_route(request) is not None or match_barcode_log_route(request) is not None
-    )
 
 
 _BARCODE_EVIDENCE_FREEFORM_ROUTE = "barcode_evidence_freeform"
@@ -2047,6 +2193,41 @@ _BARCODE_EVIDENCE_LIVE_HINTS = (
 )
 
 
+def is_safe_barcode_evidence_request(question: str, barcode: str) -> bool:
+    """모델 선택과 구버전 경로 모두 개인정보, 변경, 실시간 명령을 근거 해석에서 제외한다."""
+    lowered = question.lower()
+    # 녹화 근거를 답변 모델에 제공하는 권한은 이번 발화에서 명시한 경우로 한정한다.
+    # 조건이 빠져도 다른 스킬을 선택하거나 데이터를 읽지 않는다.
+    if not (
+        any(hint in lowered for hint in _BARCODE_EVIDENCE_SUBJECT_HINTS)
+        and any(hint in lowered for hint in _BARCODE_EVIDENCE_BASIS_HINTS)
+        and any(hint in lowered for hint in _BARCODE_EVIDENCE_INTERPRETATION_HINTS)
+    ):
+        return False
+    if any(hint in lowered for hint in _BARCODE_EVIDENCE_PII_HINTS):
+        return False
+    if any(hint in lowered for hint in _BARCODE_EVIDENCE_MUTATION_HINTS):
+        return False
+    if any(hint in lowered for hint in _BARCODE_EVIDENCE_LIVE_HINTS):
+        return False
+    if _should_analyze_app_user_baby_selection(question, barcode):
+        return False
+    if _should_lookup_barcode(question, barcode):
+        return False
+    if _is_recording_streaming_restore_request(question, barcode):
+        return False
+
+    device_name = _extract_device_name_for_diagnostic_freeform(question)
+    return not (
+        _has_device_diagnostic_start_hint(question)
+        or _select_device_diagnostic_followup_command_keys(question)
+        or _is_device_diagnostic_freeform_request(
+            question,
+            device_name=device_name,
+        )
+    )
+
+
 def match_barcode_evidence_freeform_route(
     request: CompanyAssistantRequest,
 ) -> str | None:
@@ -2057,7 +2238,6 @@ def match_barcode_evidence_freeform_route(
     except AssistantRequestScopeMismatch:
         return None
     question = (request.question or "").strip()
-    lowered = question.lower()
     if not barcode or not question:
         return None
     if barcode not in question and not any(
@@ -2072,28 +2252,7 @@ def match_barcode_evidence_freeform_route(
         return None
     if match_notion_playbook_route(request) is not None:
         return None
-    if any(hint in lowered for hint in _BARCODE_EVIDENCE_PII_HINTS):
-        return None
-    if any(hint in lowered for hint in _BARCODE_EVIDENCE_MUTATION_HINTS):
-        return None
-    if any(hint in lowered for hint in _BARCODE_EVIDENCE_LIVE_HINTS):
-        return None
-    if _should_analyze_app_user_baby_selection(question, barcode):
-        return None
-    if _should_lookup_barcode(question, barcode):
-        return None
-    if _is_recording_streaming_restore_request(question, barcode):
-        return None
-
-    device_name = _extract_device_name_for_diagnostic_freeform(question)
-    if (
-        _has_device_diagnostic_start_hint(question)
-        or _select_device_diagnostic_followup_command_keys(question)
-        or _is_device_diagnostic_freeform_request(
-            question,
-            device_name=device_name,
-        )
-    ):
+    if not is_safe_barcode_evidence_request(question, barcode):
         return None
     try:
         earlier_route = next(
@@ -2117,22 +2276,6 @@ def match_barcode_evidence_freeform_route(
     if earlier_route is not None:
         return None
 
-    has_recording_subject = any(
-        hint in lowered for hint in _BARCODE_EVIDENCE_SUBJECT_HINTS
-    )
-    has_evidence_basis = any(
-        hint in lowered for hint in _BARCODE_EVIDENCE_BASIS_HINTS
-    )
-    has_interpretation_intent = any(
-        hint in lowered
-        for hint in _BARCODE_EVIDENCE_INTERPRETATION_HINTS
-    )
-    if not (
-        has_recording_subject
-        and has_evidence_basis
-        and has_interpretation_intent
-    ):
-        return None
     return _BARCODE_EVIDENCE_FREEFORM_ROUTE
 
 
@@ -2191,10 +2334,10 @@ def match_usage_help_rollout_route(
 
 
 __all__ = [
-    "AssistantRequestScopeMismatch",
     "BARCODE_TIMELINE_ROUTES",
     "COMMON_API_BARCODE_QUERY_ROUTES",
     "WEEKLY_RECORDINGS_SUMMARY_ROUTE",
+    "AssistantRequestScopeMismatch",
     "_DeviceDbDetailMatch",
     "_StructuredQueryMatch",
     "_build_device_db_detail_match",
@@ -2234,6 +2377,8 @@ __all__ = [
     "_looks_like_company_notion_search",
     "_normalize_spaces",
     "_resolve_weekly_recordings_report_question_target_date",
+    "barcode_scope_error",
+    "has_recording_status_filter",
     "has_structured_location_filter",
     "is_safe_baby_magic_source_uri",
     "is_usage_help_question",
@@ -2254,7 +2399,7 @@ __all__ = [
     "match_usage_help_rollout_route",
     "match_usage_help_route",
     "match_weekly_recordings_summary_route",
-    "needs_scoped_recording_analysis",
+    "requires_dedicated_turn",
     "resolve_assistant_request_scope",
     "window_assistant_context_entries",
 ]

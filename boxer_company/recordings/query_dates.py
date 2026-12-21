@@ -8,11 +8,14 @@ from datetime import date
 
 from boxer_company.assistant.routing.common import (
     _DAY_BEFORE_YESTERDAY_HINTS,
+    _DEVICE_NAME_SCOPE_PATTERN,
+    _DEVICE_NAME_TOKEN_PATTERN,
     _LOG_DATE_PATTERNS,
     _TODAY_HINTS,
     _TOMORROW_HINTS,
     _extract_log_date_with_presence,
     _is_embedded_numeric_date_match,
+    _is_log_date_field,
 )
 from boxer_company.config import settings as company_settings
 
@@ -29,8 +32,9 @@ _DATE_RANGE_WORDS = re.compile(
     re.IGNORECASE,
 )
 _TIME_OF_DAY_PATTERN = re.compile(
-    r"(?:오전|오후|새벽|아침|점심|저녁|밤)(?=[\d\s.,!?]|[에는도쯤경]|$)|"
-    r"(?<!\d)\d{1,2}\s*시(?!간)|\b\d{1,2}:\d{2}\b|"
+    r"(?:오전|오후|새벽|아침|점심|저녁|낮|밤)(?=[\d\s.,!?]|[에는도쯤경]|$)|"
+    # '12:00에'의 조사도 단어 문자이므로 숫자 경계로 시각을 확인한다.
+    r"(?<!\d)\d{1,2}\s*시(?!간)|(?<!\d)\d{1,2}\s*:\s*\d{2}(?!\d)|"
     r"\b(?:morning|afternoon|evening|night|noon|midnight)\b|"
     r"\b\d{1,2}\s*[ap]\.?m\.?(?!\w)|\d+\s*(?:시간|분\s*(?:전|간|동안)|hours?\b|minutes?\b)",
     re.IGNORECASE,
@@ -38,6 +42,13 @@ _TIME_OF_DAY_PATTERN = re.compile(
 _VAGUE_RECENCY = re.compile(
     r"최근|요즘|요새|방금|\brecent(?:ly)?\b|\blately\b", re.IGNORECASE
 )
+# 지원 날짜를 걷어낸 뒤 남은 기간과 연도는 조회 조건 누락이다. '한주병원'처럼
+# 이름의 일부인 경우는 제외하고, '일주일 전'이나 '한 달간'은 날짜를 다시 묻는다.
+_UNRESOLVED_PERIOD = re.compile(
+    r"(?<!\d)\d+\s*(?:일|주|개월|달|년)|"
+    r"(?<![가-힣])(?:일주일|[한두세네]\s*(?:주|달))(?=전|후|동안|간|치|내|의|은|는|도|\W|$)"
+)
+_SAME_DAY = re.compile(r"(?:그|같은)\s*날(?:짜)?")
 
 _RELATIVE_DAY_PATTERN = re.compile(
     "|".join(
@@ -65,6 +76,14 @@ _DATE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _RANGE_JOINER = re.compile(r"\s*(?:[~～〜–—-]|부터|to|through|until)\s*", re.IGNORECASE)
+# 로그에서 이미 구분하는 이벤트에 직접 붙은 순서 표현만 날짜 조건과 분리한다.
+# '날짜 이후'나 '자정 이후'처럼 이벤트를 확인할 수 없는 범위는 그대로 검증한다.
+_LOG_EVENT = "|".join(map(re.escape, (*company_settings.SCAN_FOCUSED_HINTS, *company_settings.LOG_ERROR_KEYWORDS)))
+_LOG_EVENT_ORDER = re.compile(
+    rf"(?<!\w)(?:{_LOG_EVENT})\s*(?:이후|이전|전후)|"
+    rf"\b(?:after|before)\s+(?:the\s+)?(?:{_LOG_EVENT})\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,11 +93,19 @@ class _DateCandidate:
     ambiguous: bool = False
     depends_on_turn_date: bool = False
     end_date: date | None = None
+    references_same_day: bool = False
+
+
+def _without_identifiers(text: str) -> str:
+    """일자와 기간을 세기 전에 식별자를 뺀다. MB2-1218은 12월 18일 조건이 아니다."""
+    text = _DEVICE_NAME_SCOPE_PATTERN.sub(" ", text)
+    text = _DEVICE_NAME_TOKEN_PATTERN.sub(" ", text)
+    return company_settings.BARCODE_PATTERN.sub(" ", text)
 
 
 def _date_candidate(text: str, reference_date: date) -> _DateCandidate:
     # 복수 날짜, 기간과 오류를 먼저 살펴 단일 날짜 파서가 첫 값만 채택하는 일을 막는다.
-    date_input = company_settings.BARCODE_PATTERN.sub(" ", text)
+    date_input = _without_identifiers(text)
     if _DATE_RANGE_WORDS.search(
         _RELATIVE_DAY_PATTERN.sub(" ", date_input)
     ) or _TIME_OF_DAY_PATTERN.search(date_input):
@@ -98,6 +125,11 @@ def _date_candidate(text: str, reference_date: date) -> _DateCandidate:
         ):
             continue
         raw_date = match.group()
+        # 장비 파일 명령처럼 불완전한 연도와 혼합 구분자를 거부하고 '12/1,2'의 첫날만 쓰지 않는다.
+        if (kind in {"numeric_ymd", "korean_ymd"} and not _is_log_date_field(raw_date)) or re.match(
+            r"\s*[,，]\s*\d{1,2}(?=[일에는]|\W|$)", date_input[match.end():]
+        ):
+            return _DateCandidate(ambiguous=True)
         try:
             parsed, present = _extract_log_date_with_presence(
                 raw_date,
@@ -126,15 +158,32 @@ def _date_candidate(text: str, reference_date: date) -> _DateCandidate:
         _, present = _extract_log_date_with_presence(unparsed, reference_date=reference_date)
     except ValueError:
         return _DateCandidate(ambiguous=True)
-    if present or len(candidates) > 1 or re.search(r"\d+\s*일", unparsed):
+    if present or len(candidates) > 1 or _UNRESOLVED_PERIOD.search(unparsed):
         return _DateCandidate(ambiguous=True)
+    # 직전 발화의 대상과 하루를 함께 검증하는 호출자만 '그날'을 해소할 수 있다.
+    # 명시한 날짜나 미지원 조건이 섞였다면 이전 날짜로 대체하지 않는다.
+    if same_day := _SAME_DAY.search(date_input):
+        if candidates:
+            return _DateCandidate(ambiguous=True)
+        return _DateCandidate(text=same_day.group(), ambiguous=True, references_same_day=True)
     return next(iter(candidates.values()), _DateCandidate())
+
+
+def log_date_candidate(text: str, reference_date: date) -> _DateCandidate:
+    """이벤트 순서 외에 유효한 하루가 명시돼야 그날의 로그만 조회할 수 있다."""
+    conditions, events = _LOG_EVENT_ORDER.subn(" ", text)
+    day = _date_candidate(conditions, reference_date)
+    # 날짜가 없으면 여러 날의 기본 검색으로 확대하지 않는다. '그날'은 호출자가
+    # 같은 바코드의 직전 하루만 이어받도록 기존 확인 절차를 유지한다.
+    if events and not day.target_date and not day.references_same_day:
+        return _DateCandidate(ambiguous=True)
+    return day
 
 
 def recording_count_dates(text: str, reference_date: date) -> _DateCandidate:
     """시작일과 종료일이 모두 명시된 범위만 양 끝을 포함한 집계로 보낸다."""
     # '지금까지 총 몇 개'는 별도 시작일이 없는 전체 개수 질문이다.
-    date_input = company_settings.BARCODE_PATTERN.sub(" ", text).replace("`", "")
+    date_input = _without_identifiers(text).replace("`", "")
     date_input = re.sub(r"지금\s*까지|현재\s*까지", " ", date_input)
     if _VAGUE_RECENCY.search(date_input):
         return _DateCandidate(ambiguous=True)

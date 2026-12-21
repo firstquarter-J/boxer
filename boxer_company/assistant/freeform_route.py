@@ -84,6 +84,10 @@ class CompanyFreeformAssistantRoute:
     ) -> CompanyAssistantResult | None:
         if match_company_freeform_route(request) is None:
             return None
+        return self.answer_selected(request, "conversation")
+
+    def answer_selected(self, request: CompanyAssistantRequest, skill: str) -> CompanyAssistantResult:
+        """서버가 대화를 허용한 요청만 받는다. 프롬프트와 인용 안전성은 경로에 관계없이 확인한다."""
         if not str(request.question or "").strip():
             return build_message_result(
                 route=self.name,

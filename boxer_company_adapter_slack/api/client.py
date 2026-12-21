@@ -396,10 +396,15 @@ class CompanyAssistantApiClient:
         *,
         route_group: transport.AssistantRouteGroup | None = None,
     ) -> CompanyAssistantResult:
+        # 전달 확인에도 최초 질문이 포함된다. 원문 검증과 기억 조회는 최초 요청에서만 한다.
         if (
-            (route_group in {"freeform", "fun"} or (route_group == "operations" and parse_memory_command(request.question) is not None))
-            and request.memory_context is not None
+            request.memory_context is not None
             and self.memory_request_preparer is not None
+            and request.metadata.get("operation_action") is None
+            and (
+                route_group in {"freeform", "fun"}
+                or (route_group == "operations" and parse_memory_command(request.question) is not None)
+            )
         ):
             try:
                 request = self.memory_request_preparer(request)
@@ -434,7 +439,7 @@ class CompanyAssistantApiClient:
         # 같은 HTTP 요청을 다시 보내지 않는다.
         retry_limit = (
             0
-            if route_group in {"device_detail", "operations", "natural_language_read"}
+            if route_group in {"question", "device_detail", "operations", "natural_language_read"}
             else self._settings.max_retries
         )
         for attempt in range(retry_limit + 1):
@@ -1049,14 +1054,20 @@ def _bounded_int_setting(
     return value
 
 
+def normalize_request_id(value: object) -> str | None:
+    """HTTP 헤더와 장애 로그에 공통으로 허용되는 요청 식별자만 반환한다."""
+    request_id = str(value or "").strip()
+    return request_id if _REQUEST_ID_PATTERN.fullmatch(request_id) else None
+
+
 def _validate_request(
     request: CompanyAssistantRequest,
     *,
     route_group: transport.AssistantRouteGroup | None,
 ) -> str:
-    request_id = str(request.request_id or "").strip()
+    request_id = normalize_request_id(request.request_id)
     if (
-        not _REQUEST_ID_PATTERN.fullmatch(request_id)
+        request_id is None
         or not _IDENTIFIER_PATTERN.fullmatch(
             str(request.tenant_id or "").strip()
         )
@@ -1074,7 +1085,7 @@ def _validate_request(
     ):
         raise CompanyApiContractError(
             "company_api_request_invalid",
-            request_id=request_id or None,
+            request_id=request_id,
         )
     question = str(request.question or "").strip()
     if (
@@ -1108,9 +1119,17 @@ def _serialize_request(
         "contextEntries": _serialize_context_entries(
             request.context_entries,
             route_group=route_group,
+            # 기억 관리만 이전 원문 검증 요청과 같은 잘림 규칙을 유지한다.
+            whole_messages=route_group == "question" or (
+                route_group == "operations"
+                and (request.memory_context is None or parse_memory_command(request.question) is None)
+            ),
         ),
     }
     scope = _serialize_scope(request.metadata)
+    # 일반 질문에서는 서버가 원문을 기준으로 대상을 검증한다. 채널 외의 범위는 보내지 않는다.
+    if route_group == "question" and scope.keys() != {"channelContextId"}:
+        raise CompanyApiContractError("company_api_scope_invalid", request_id=request.request_id)
     if scope:
         payload["scope"] = scope
     if route_group is not None:
@@ -1128,9 +1147,9 @@ def _serialize_request(
                 "company_api_agent_route_invalid", request_id=request.request_id,
             )
         payload["agentRoute"] = agent_route
-    if request.memory_context is not None and route_group in {"freeform", "fun", "operations"}:
+    if request.memory_context is not None and route_group in {"question", "freeform", "fun", "operations"}:
         # 기억 metadata는 generic scope나 질문에 섞지 않고 전용 계약으로 보낸다.
-        payload["memoryContext"] = _serialize_memory_context(request)
+        payload["memoryContext"] = _serialize_memory_context(request, route_group=route_group)
     raw_audit_context = request.metadata.get("audit_context")
     if raw_audit_context is not None:
         if route_group != "operations":
@@ -1704,6 +1723,7 @@ def _serialize_context_entries(
     entries: tuple[Mapping[str, Any], ...],
     *,
     route_group: transport.AssistantRouteGroup | None,
+    whole_messages: bool = False,
 ) -> list[dict[str, Any]]:
     selected: list[dict[str, Any]] = []
     max_entries, remaining_chars = transport.context_limits(route_group)
@@ -1718,6 +1738,10 @@ def _serialize_context_entries(
         text = str(entry.get("text") or "").strip()
         if not text:
             continue
+        # 원글의 두 번째 병실이나 이전 명령의 장비명, 취소 문구가 잘리면
+        # 조회 대상이 바뀐다. 해당 발화와 이보다 오래된 발화를 함께 제외한다.
+        if whole_messages and len(text) > remaining_chars:
+            break
         # 최신 메시지부터 전체 한도 안에서 남은 문맥을 보존한다.
         text = text[:remaining_chars]
         serialized: dict[str, Any] = {
@@ -2394,11 +2418,16 @@ def _deserialize_result_payload(
     )
 
 
-def _serialize_memory_context(request: CompanyAssistantRequest) -> dict[str, Any]:
+def _serialize_memory_context(
+    request: CompanyAssistantRequest, *, route_group: transport.AssistantRouteGroup,
+) -> dict[str, Any]:
     value = request.memory_context
     if not isinstance(value, Mapping):
         raise CompanyApiContractError("company_memory_context_invalid")
-    allowed = {"workspaceId", "channelId", "threadTs", "currentMessageTs", "actorId", "channelKind", "triggerKind", "currentMessagePermalink", "currentMessageText", "currentMessageEditedAt", "retrievalId", "verifications"}
+    allowed = {"workspaceId", "channelId", "threadTs", "currentMessageTs", "actorId", "channelKind", "triggerKind"}
+    # 일반 질문은 API가 라우팅 후 필요할 때만 기억을 조회한다. 이전 조회나 정정용 값은 받지 않는다.
+    if route_group != "question":
+        allowed.update({"currentMessagePermalink", "currentMessageText", "currentMessageEditedAt", "retrievalId", "verifications"})
     if (
         set(value) - allowed
         or value.get("workspaceId") != request.tenant_id
@@ -2871,4 +2900,5 @@ __all__ = [
     "CompanyApiPolicyError",
     "CompanyAssistantApiClient",
     "load_company_api_client_settings",
+    "normalize_request_id",
 ]

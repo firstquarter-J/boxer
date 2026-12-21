@@ -1,6 +1,7 @@
 import logging
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from boxer_company.assistant import (
     AssistantMessage,
@@ -15,10 +16,9 @@ from boxer_company_adapter_slack.dispatch.assistant_bridge import (
 class CompanyAssistantSlackBridgeTests(unittest.TestCase):
     def test_requester_message_uses_dm_without_public_fallback(self) -> None:
         public_replies: list[str] = []
-        dm_calls: list[dict] = []
         client = SimpleNamespace(
-            conversations_open=lambda **kwargs: {"channel": {"id": "D1"}},
-            chat_postMessage=lambda **kwargs: dm_calls.append(kwargs),
+            conversations_open=lambda **kwargs: {"ok": True, "channel": {"id": "D1"}},
+            chat_postMessage=Mock(return_value={"ok": True}),
         )
         result = CompanyAssistantResult(
             route="private",
@@ -41,8 +41,9 @@ class CompanyAssistantSlackBridgeTests(unittest.TestCase):
 
         self.assertEqual(sent, 1)
         self.assertEqual(public_replies, [])
-        self.assertEqual(dm_calls[0]["channel"], "D1")
-        self.assertEqual(dm_calls[0]["text"], "개인 결과")
+        dm = client.chat_postMessage.call_args.kwargs
+        self.assertEqual(dm["channel"], "D1")
+        self.assertEqual(dm["text"], "개인 결과")
 
     def test_raw_mentions_and_malformed_links_are_not_rendered_as_slack_tokens(
         self,

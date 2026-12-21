@@ -3,6 +3,7 @@ import re
 import shlex
 import subprocess
 import time
+from collections.abc import Callable
 from typing import Any
 from urllib import error, request
 
@@ -25,8 +26,43 @@ _FINAL_SECTION_MARKERS = (
 )
 _CLAUDE_JSON_SCHEMA_MODELS = frozenset({
     "claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-5",
-    "claude-sonnet-4-6", "claude-opus-4-6", "claude-sonnet-5-5", "claude-opus-5-5",
+    "claude-sonnet-4-6", "claude-opus-4-6",
+    "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5",
 })
+
+UsageCallback = Callable[[dict[str, int]], None]
+
+
+class InvalidStructuredOutput(ValueError):
+    """공급자가 거부하거나 중단한 구조화 응답은 유효한 JSON처럼 보여도 사용할 수 없다."""
+
+
+def _supports_claude_json_schema(model: str | None) -> bool:
+    """프롬프트와 API가 동일한 기준으로 날짜 접미사까지 포함한 지원 모델을 판정한다."""
+    selected = (model or "").strip() or s.ANTHROPIC_MODEL
+    return re.sub(r"-\d{8}$", "", selected) in _CLAUDE_JSON_SCHEMA_MODELS
+
+
+def _report_token_usage(
+    on_usage: UsageCallback | None,
+    *,
+    input_tokens: int | None,
+    output_tokens: int | None,
+    cache_creation_input_tokens: int | None = None,
+    cache_read_input_tokens: int | None = None,
+) -> None:
+    """요청별 수치만 전달한다. 응답 원문과 공급자의 추가 필드는 노출하지 않는다."""
+    if on_usage is None or input_tokens is None or output_tokens is None:
+        return
+    # Claude의 일반 입력에는 캐시에 쓰거나 캐시에서 읽은 토큰이 포함되지 않는다.
+    counts = {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cache_creation_input_tokens": cache_creation_input_tokens or 0,
+        "cache_read_input_tokens": cache_read_input_tokens or 0,
+    }
+    if all(type(count) is int and count >= 0 for count in counts.values()):
+        on_usage(counts)
 
 
 def _flatten_error_text(value: Any) -> str:
@@ -168,23 +204,41 @@ def _ask_claude_with_meta(
     *,
     max_tokens: int | None = None,
     output_schema: dict[str, Any] | None = None,
+    model: str | None = None,
+    cache_system_prompt: bool = False,
+    on_usage: UsageCallback | None = None,
 ) -> dict[str, str]:
     _refresh_claude_oauth_token(client)
     prompt = (system_prompt or s.DEFAULT_SYSTEM_PROMPT).strip()
+    selected_model = (model or "").strip() or s.ANTHROPIC_MODEL
     # 고정 SDK 0.74.1은 GA 필드를 extra_body로 전달한다. 구형 모델과
     # 알 수 없는 별칭은 요청을 반복하지 않고 기존 프롬프트 기반 응답을 사용한다.
     options: dict[str, Any] = {}
-    if output_schema is not None and re.sub(r"-\d{8}$", "", s.ANTHROPIC_MODEL) in _CLAUDE_JSON_SCHEMA_MODELS:
+    if output_schema is not None and _supports_claude_json_schema(selected_model):
         options["extra_body"] = {
             "output_config": {"format": {"type": "json_schema", "schema": output_schema}}
         }
+    # 호출자가 고정 지침임을 명시한 시스템 블록까지만 캐시한다. 요청 전체에
+    # cache_control을 지정하면 뒤에 붙는 질문, 스레드, 조회 근거까지 저장될 수 있다.
     result = client.messages.create(
-        model=s.ANTHROPIC_MODEL,
+        model=selected_model,
         max_tokens=max_tokens or s.ANTHROPIC_MAX_TOKENS,
-        system=prompt,
+        system=(
+            [{"type": "text", "text": prompt, "cache_control": {"type": "ephemeral"}}]
+            if cache_system_prompt else prompt
+        ),
         messages=[{"role": "user", "content": question}],
         **options,
     )
+    usage = getattr(result, "usage", None)
+    if usage is not None:
+        _report_token_usage(
+            on_usage,
+            input_tokens=getattr(usage, "input_tokens", None),
+            output_tokens=getattr(usage, "output_tokens", None),
+            cache_creation_input_tokens=getattr(usage, "cache_creation_input_tokens", None),
+            cache_read_input_tokens=getattr(usage, "cache_read_input_tokens", None),
+        )
     text_blocks = [
         block.text
         for block in result.content
@@ -295,6 +349,8 @@ def _ask_ollama_chat(
     max_tokens: int | None = None,
     temperature: float | None = None,
     think: bool | None = None,
+    output_schema: dict[str, Any] | None = None,
+    on_usage: UsageCallback | None = None,
 ) -> str:
     prompt = (system_prompt or s.DEFAULT_SYSTEM_PROMPT).strip()
     actual_timeout = max(1, timeout_sec if timeout_sec is not None else s.OLLAMA_TIMEOUT_SEC)
@@ -315,6 +371,9 @@ def _ask_ollama_chat(
     }
     if think is not None:
         payload["think"] = think
+    # 로컬 /api/chat은 JSON 스키마를 format 필드로 받는다.
+    if output_schema is not None:
+        payload["format"] = output_schema
 
     req = request.Request(
         url=f"{s.OLLAMA_BASE_URL}/api/chat",
@@ -340,10 +399,25 @@ def _ask_ollama_chat(
     except json.JSONDecodeError as exc:
         raise RuntimeError("Ollama API returned invalid JSON") from exc
 
+    _report_token_usage(
+        on_usage,
+        input_tokens=data.get("prompt_eval_count"),
+        output_tokens=data.get("eval_count"),
+    )
     message = data.get("message")
-    if not isinstance(message, dict):
-        return ""
-    return _sanitize_ollama_output(str(message.get("content", "")).strip())
+    content = message.get("content") if isinstance(message, dict) else None
+    if output_schema is not None:
+        # 종료 표식이 없는 구버전은 본문으로 검증하되 중간 조각과 오류 응답은 거부한다.
+        if (
+            data.get("error")
+            or data.get("done", True) is not True
+            or data.get("done_reason") not in (None, "", "stop")
+            or not isinstance(content, str)
+        ):
+            raise InvalidStructuredOutput
+        # 일반 답변의 추론 태그 제거가 JSON 필드 값이나 문서 경계를 바꾸지 않게 한다.
+        return content.strip()
+    return _sanitize_ollama_output(str(content or "").strip())
 
 
 def _check_ollama_health(

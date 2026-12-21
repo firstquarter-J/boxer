@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
 import hashlib
 import logging
 import re
+from dataclasses import dataclass, replace
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
@@ -17,15 +17,15 @@ from boxer_adapter_slack.events.handlers import (
     _set_request_log_skip_persist,
     _set_request_log_status,
 )
-from boxer_company_adapter_slack.dispatch.assistant_bridge import (
-    _commonmark_to_slack,
-    build_company_assistant_request,
-)
+from boxer_company.assistant.routing.common import COMMAND_SUFFIX
 from boxer_company_adapter_slack.api.client import (
     CompanyApiContractError,
     CompanyAssistantApiClient,
 )
-
+from boxer_company_adapter_slack.dispatch.assistant_bridge import (
+    _commonmark_to_slack,
+    build_company_assistant_request,
+)
 
 _SECURITY_REVIEW_ROUTE = "security_review"
 _MENTION_RE = re.compile(r"<@([A-Z0-9]+)(?:\|[^>]+)?>")
@@ -54,27 +54,28 @@ class SecurityReviewMessageContext:
 
 
 def _looks_like_security_review_request(question: str) -> bool:
-    text = str(question or "").strip()
-    lowered = text.casefold()
-    return bool(text) and (
-        ("보안" in text and any(token in text for token in ("검토", "검증", "테스트", "취약")))
-        or "취약점" in text
-        or "인젝션" in text
-        or "injection" in lowered
-        or "security review" in lowered
-        or "security test" in lowered
-        or (
-            any(token in text for token in ("검증", "테스트"))
-            and any(token in text for token in ("봇", "멘션", "호출"))
-        )
-    )
+    """지정 봇에 실제 메시지를 보내는 세션은 완결된 검토 명령으로만 시작한다."""
+    # 공개 어댑터는 박서 멘션만 제거한다. 명령 앞이나 뒤의 대상 한 개만
+    # 분리하고, 중간 멘션이나 추가 대상이 있는 문장은 명령으로 합치지 않는다.
+    text = question.strip()
+    target = _MENTION_RE.search(text)
+    if target and target.start() == 0:
+        text = text[target.end():].strip()
+    elif target and target.end() == len(text):
+        text = text[:target.start()].strip()
+    return bool(re.fullmatch(
+        r"(?:(?:봇\s*)?(?:보안성?|취약점|(?:프롬프트\s*)?인젝션|봇\s*(?:멘션|호출))"
+        r"\s*(?:검토|검증|테스트|점검)|security\s+(?:review|test))"
+        r"(?:\s*(?:시작|진행|start))?" + COMMAND_SUFFIX, text, re.IGNORECASE,
+    ))
 
 
 def _looks_like_security_review_summary_request(question: str) -> bool:
-    text = str(question or "").strip()
-    return bool(text) and "보안" in text and any(
-        token in text for token in ("결과", "요약", "상태", "마무리")
-    )
+    # 요약 API가 현재 세션도 종료하므로 단순 상태 문의로는 호출하지 않는다.
+    return bool(re.fullmatch(
+        r"(?:봇\s*)?보안(?:성)?\s*(?:검토|테스트|검증)?\s*(?:결과(?:\s*요약)?|요약|마무리)"
+        r"(?:\s*(?:보여|알려))?" + COMMAND_SUFFIX, question.strip(),
+    ))
 
 
 def _get_self_bot_user_id(client: Any, logger: logging.Logger) -> str:
@@ -90,10 +91,11 @@ def _get_self_bot_user_id(client: Any, logger: logging.Logger) -> str:
 
 
 def _extract_target_user_id(raw_text: str, self_user_id: str) -> str:
-    mentions = _MENTION_RE.findall(raw_text or "")
-    if self_user_id:
-        return next((item for item in mentions if item != self_user_id), "")
-    return mentions[1] if len(mentions) >= 2 else ""
+    # 원문에도 인증된 박서와 검토 대상이 각각 한 번씩 있어야 한다.
+    mentions = _MENTION_RE.findall(raw_text)
+    if len(mentions) != 2 or mentions.count(self_user_id) != 1:
+        return ""
+    return mentions[1] if mentions[0] == self_user_id else mentions[0]
 
 
 def _resolve_target_bot(

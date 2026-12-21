@@ -90,6 +90,7 @@ class OperationDelivery:
         request: Any,
         result: Any,
     ) -> bool:
+        """요청한 결과가 모두 전달됐는지 반환한다. 발송 뒤 활동 기록 실패는 재전송하지 않는다."""
         operation_receipt = result.operation_result
         if (
             result.route == DEVICE_FILE_DOWNLOAD_ROUTE
@@ -134,7 +135,7 @@ class OperationDelivery:
                     client=self.client,
                     logger=self.logger,
                 )
-            return True
+            return delivered
 
         sent_count = self.render_result(
             result,
@@ -143,13 +144,17 @@ class OperationDelivery:
             client=self.client,
             logger=self.logger,
         )
+        # 일반 렌더러는 공개 답변, DM 본문과 각 비공개 링크를 따로 센다.
+        # 일부 DM이 실패해도 공개 답변은 남으므로 한 건 성공만으로 마감하지 않는다.
+        expected_count = sum(1 + len(message.private_links) for message in result.messages)
+        if not sent_count or sent_count < expected_count:
+            return False
         if (
             result.route in PROGRESS_OPERATION_ROUTES
             and isinstance(operation_receipt, dict)
             and operation_receipt.get("kind")
             == DEVICE_OPERATION_DELIVERY_ACTION
             and operation_receipt.get("status") == "pending"
-            and sent_count > 0
         ):
             # 최종 Slack 전달 뒤 같은 request ID의 activity receipt만 보낸다.
             try:

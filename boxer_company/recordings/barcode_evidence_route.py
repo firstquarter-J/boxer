@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import logging
+from dataclasses import dataclass, replace
 from typing import Any, Callable
 
 from boxer_company.assistant.answer_composer import (
@@ -17,26 +17,29 @@ from boxer_company.assistant.contracts import (
     build_message_result,
 )
 from boxer_company.assistant.freeform_prompt import build_company_freeform_system_prompt
+from boxer_company.assistant.natural_language_read import _clean_message
 from boxer_company.assistant.prompt_security import (
     build_prompt_security_refusal,
     is_prompt_exfiltration_attempt,
 )
 from boxer_company.assistant.routing.knowledge import _request_context_text
 from boxer_company.assistant.routing.read import (
-    AssistantRequestScopeMismatch,
     _BARCODE_EVIDENCE_FREEFORM_ROUTE,
+    AssistantRequestScopeMismatch,
+    is_safe_barcode_evidence_request,
+    match_barcode_evidence_freeform_route,
     resolve_assistant_request_scope,
 )
 from boxer_company.assistant.scope_guard import build_scope_mismatch_result
-from boxer_company.recordings.context import (
-    RecordingsContextBarcodeMismatch,
-    RequestScopedRecordingsContext,
-)
 from boxer_company.knowledge.evidence_rules import (
     _build_company_retrieval_rules,
     _transform_company_retrieval_payload,
 )
-
+from boxer_company.recordings.analysis_scope import validate_barcode_read
+from boxer_company.recordings.context import (
+    RecordingsContextBarcodeMismatch,
+    RequestScopedRecordingsContext,
+)
 
 FreeformSystemPromptBuilder = Callable[
     [CompanyAssistantRequest, str],
@@ -87,10 +90,23 @@ class BarcodeEvidenceFreeformAssistantRoute:
         self._deps = deps
         self._logger = logger or logging.getLogger(__name__)
 
-    def handle(
-        self,
-        request: CompanyAssistantRequest,
-    ) -> CompanyAssistantResult | None:
+    def answer_selected(self, request: CompanyAssistantRequest, skill: str) -> CompanyAssistantResult | None:
+        """바코드 전체의 최근 녹화 근거만 제공한다. 날짜나 장비 조건을 버리고 넓혀 읽지 않는다."""
+        scope = validate_barcode_read(request, route=self.name, expected_barcode=self._deps.recordings.barcode)
+        if isinstance(scope, CompanyAssistantResult):
+            return scope
+        barcode, _ = scope
+        question = _clean_message(request.question)
+        if not is_safe_barcode_evidence_request(question, barcode):
+            return build_message_result(
+                route=self.name, outcome="denied", fallback_reason="read_only_boundary",
+                body="바코드의 녹화 기록에서 해석할 내용만 구체적으로 알려줘.",
+            )
+        # 다른 발화나 링크에 있는 지시와 대상을 답변 모델에 넘기지 않는다.
+        return self._answer(replace(request, question=question, context_entries=()), barcode)
+
+    def handle(self, request: CompanyAssistantRequest) -> CompanyAssistantResult | None:
+        """구버전 지식 단계에서만 다른 요청을 구분한다."""
         try:
             barcode = resolve_assistant_request_scope(request).barcode
             self._deps.recordings.validate_barcode(barcode)
@@ -103,6 +119,22 @@ class BarcodeEvidenceFreeformAssistantRoute:
         if not barcode or not request.question.strip():
             return None
 
+        context_text = _request_context_text(request)
+        if is_prompt_exfiltration_attempt(request.question, context_text):
+            return build_message_result(
+                route=self.name,
+                outcome="denied",
+                body=build_prompt_security_refusal(),
+                fallback_reason="security_refusal",
+            )
+        if not match_barcode_evidence_freeform_route(request):
+            return None
+        return self._answer(request, barcode, context_text)
+
+    def _answer(
+        self, request: CompanyAssistantRequest, barcode: str, context_text: str = "",
+    ) -> CompanyAssistantResult | None:
+        """허용한 요청의 녹화 캐시만 읽고 근거에 답변 정책을 적용한다."""
         try:
             should_handle = self._deps.should_handle(request)
         except Exception as exc:
@@ -116,15 +148,6 @@ class BarcodeEvidenceFreeformAssistantRoute:
             should_handle = False
         if not should_handle:
             return None
-
-        context_text = _request_context_text(request)
-        if is_prompt_exfiltration_attempt(request.question, context_text):
-            return build_message_result(
-                route=self.name,
-                outcome="denied",
-                body=build_prompt_security_refusal(),
-                fallback_reason="security_refusal",
-            )
 
         evidence: dict[str, Any] = {
             "route": "llm_barcode_fallback",
@@ -179,7 +202,6 @@ class BarcodeEvidenceFreeformAssistantRoute:
                 fallback_outcome=fallback_outcome,
                 fallback_on_timeout=True,
                 timeout_message=self._deps.timeout_message,
-                include_context=True,
                 system_prompt=self._deps.build_system_prompt(
                     request,
                     context_text,

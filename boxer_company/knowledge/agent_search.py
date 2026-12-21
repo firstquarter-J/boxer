@@ -5,11 +5,11 @@ from __future__ import annotations
 import re
 
 from boxer.core.redaction import mask_contact_text
+from boxer_company.assistant.agent.skills import PLAYBOOK_TOPICS
 from boxer_company.assistant.contracts import (
     CompanyAssistantResult,
     build_message_result,
 )
-from boxer_company.assistant.natural_language_read import PLAYBOOK_TOPICS
 from boxer_company.assistant.prompt_security import is_prompt_exfiltration_attempt
 from boxer_company.assistant.routing.knowledge import _NOTION_PLAYBOOK_ROUTE
 from boxer_company.config.deployment import get_deployment_profile
@@ -42,40 +42,12 @@ _SYNC_POLICY = (
     "이 값만으로 마지막 성공 시각, 그날까지의 반영 여부나 지연 원인을 확정할 수 없어.\n"
     "근거 — lib/BarcodeManager/index.js 735~839행, MDA barcode-sync.service.ts 30~65행, 103~136행"
 )
-_DEVICE_TOPICS = {
+DEVICE_POLICIES = {
     "barcode_validation": (_SCAN_POLICY,),
     "barcode_sync": (_SYNC_POLICY,),
     "barcode_investigation": (_SCAN_POLICY, _SYNC_POLICY),
 }
 _NO_EVIDENCE = "관련 운영 문서에서 근거를 찾지 못했어."
-
-
-def _device_policies(question: str) -> tuple[str, ...]:
-    # 일반 검색의 '핑크 바코드 → 바코드 동기화' 확장 전에 실제 질문에서만
-    # 정책을 고른다. '핑크 차단 기간' 등은 기존 확정 정책을 그대로 사용한다.
-    compact = re.sub(r"[\s_-]+", "", question.casefold())
-    barcode = bool(re.search(r"바코드|barcode|핑크|제한목록", compact))
-    sync = "barcodesync" in compact or (
-        barcode and bool(re.search(r"동기화|싱크|동기일|목록갱신", compact))
-    )
-    scan = (
-        "notregistered" in compact
-        or (
-            barcode
-            and re.search(r"미등록|등록안된|등록되지않은|차단이?안|안막|통과", compact)
-        )
-        or (
-            re.search(r"핑크|무료바코드|제한목록", compact)
-            and re.search(r"(?:녹화|촬영)(?:가|이)?(?:진행|됐|되었|된|허용)", compact)
-        )
-    )
-    if sync and scan:
-        return _DEVICE_TOPICS["barcode_investigation"]
-    if sync:
-        return _DEVICE_TOPICS["barcode_sync"]
-    if scan:
-        return _DEVICE_TOPICS["barcode_validation"]
-    return ()
 
 
 def _safe_excerpt(text: str) -> bool:
@@ -91,18 +63,14 @@ def _safe_excerpt(text: str) -> bool:
 
 
 def search_operating_knowledge(
-    question: str, *, topic: str | None = None
+    question: str, *, topic: str
 ) -> CompanyAssistantResult:
     """서버가 선택한 주제와 요청자의 질문만 사용하고 페이지나 검색 범위를 받지 않는다."""
     # 권한 거절이나 빈 검색을 성공한 관측값으로 요약하거나 후속 도구로 이어가지 않는다.
     if (
         is_prompt_exfiltration_attempt(question)
         or has_notion_playbook_exfiltration_pattern(question)
-        or (
-            topic is not None
-            and topic not in _DEVICE_TOPICS
-            and topic not in PLAYBOOK_TOPICS
-        )
+        or (topic not in DEVICE_POLICIES and topic not in PLAYBOOK_TOPICS)
     ):
         return build_message_result(
             route=_NOTION_PLAYBOOK_ROUTE,
@@ -118,14 +86,8 @@ def search_operating_knowledge(
             fallback_reason="missing_question",
         )
 
-    # 핑크바코드로 촬영한 영상의 재생 문제처럼 주제가 겹치면 서버가 고른
-    # 개별 도구의 주제를 우선하고, 일반 검색에서만 질문으로 주제를 추정한다.
-    policies = (
-        _device_policies(question)
-        if topic in (None, "playbook")
-        else _DEVICE_TOPICS.get(topic, ())
-    )
-    if policies:
+    # 같은 문구라도 정책 설명과 문서 검색은 다른 스킬이다. 선택한 자료만 읽는다.
+    if policies := DEVICE_POLICIES.get(topic):
         if get_deployment_profile().country != "kr":
             return build_message_result(
                 route=_NOTION_PLAYBOOK_ROUTE,
@@ -139,7 +101,7 @@ def search_operating_knowledge(
 
     # 회사용 토큰과 운영 root, 캐시, 로컬 정책 우선순위는 기존 검색과 공유한다.
     # 문서 자유 검색이나 모델이 만든 주소를 호출하는 경로는 열지 않는다.
-    hint = PLAYBOOK_TOPICS.get(topic or "playbook")
+    hint = PLAYBOOK_TOPICS[topic]
     query = f"{hint}\n{question}" if hint else question
     evidence = {"route": _NOTION_PLAYBOOK_ROUTE, "request": {"question": question}}
     try:

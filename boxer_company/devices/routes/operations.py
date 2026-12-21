@@ -1,26 +1,13 @@
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 import re
-import threading
-from collections import OrderedDict
-from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass, replace
 from datetime import date
-from typing import Any, Callable
+from typing import Any
 
 from boxer.core import settings as core_settings
-from boxer_company.config import settings as cs
-from boxer_company.assistant.routing.common import (
-    _extract_log_date_with_presence,
-)
-
-# 장비 실행은 provider-free 정본이 확정한 route와 target parser만 소비한다.
-from boxer_company.assistant.routing.devices import (
-    _OPERATIONS_ROUTE_GROUP,
-)
 from boxer_company.assistant.answer_composer import (
     CompanyEvidenceAnswerComposer,
     CompanyEvidenceAnswerPolicy,
@@ -33,45 +20,46 @@ from boxer_company.assistant.contracts import (
     CompanyAssistantResult,
     resolve_request_channel_id,
 )
+from boxer_company.assistant.routing.common import (
+    _extract_log_date_with_presence,
+)
+
+# 장비 실행은 provider-free 정본이 확정한 route와 target parser만 소비한다.
+from boxer_company.assistant.routing.devices import (
+    _OPERATIONS_ROUTE_GROUP,
+    DEVICE_CHANGE_COMMANDS,
+    device_command_target,
+)
 from boxer_company.assistant.routing.operations import (
-    _extract_device_name_for_audio_probe,
-    _extract_device_name_for_diagnostic_freeform,
-    _extract_device_name_for_diagnostic_start,
-    _extract_device_name_for_remote_access_probe,
-    _extract_device_name_for_status_probe,
-    _extract_device_name_for_update,
     match_device_operation_route,
 )
 from boxer_company.assistant.routing.read import _extract_device_name_scope
-from boxer_company.knowledge.evidence_rules import (
-    _build_company_retrieval_rules,
-    _transform_company_retrieval_payload,
+from boxer_company.assistant.transport_contracts import (
+    DEVICE_DIAGNOSTIC_FOLLOWUP_PROBE_ACTION,
+    DEVICE_OPERATION_DELIVERY_ACTION,
+    DEVICE_OPERATION_TARGET_PATTERN,
+    DEVICE_SCANNER_ABI_PATCH_ROUTE,
 )
-from boxer_company.devices.diagnostics.audio import (
-    _build_device_audio_probe_config_message,
-    _probe_device_audio_output,
-)
+from boxer_company.config import settings as cs
 from boxer_company.devices.diagnostics.analysis import (
     _build_device_diagnostic_config_message,
     _build_device_diagnostic_device_required_message,
-    _build_device_diagnostic_followup_evidence,
     _build_device_diagnostic_followup_fallback,
     _load_device_diagnostic_snapshot,
     _start_device_diagnostic_freeform_analysis,
     _start_device_diagnostic_snapshot,
 )
+from boxer_company.devices.diagnostics.audio import (
+    _build_device_audio_probe_config_message,
+    _probe_device_audio_output,
+)
+from boxer_company.devices.diagnostics.followup_route import (
+    DeviceDiagnosticFollowupAssistantRoute,
+    DeviceDiagnosticFollowupRouteDeps,
+)
 from boxer_company.devices.diagnostics.network import (
     NetworkDateWindowError,
     resolve_network_window,
-)
-from boxer_company.devices.scanner_patch import (
-    DeviceScannerAbiPatchError,
-    _apply_device_scanner_abi_patch,
-    _build_device_scanner_abi_patch_command_message,
-    _build_device_scanner_abi_patch_config_message,
-    _extract_device_name_for_scanner_abi_patch,
-    _is_device_scanner_abi_patch_request,
-    _is_device_scanner_abi_patch_runtime_configured,
 )
 from boxer_company.devices.diagnostics.status import (
     _build_device_memory_patch_config_message,
@@ -81,6 +69,14 @@ from boxer_company.devices.diagnostics.status import (
     _probe_device_remote_access,
     _probe_device_runtime_component,
     _probe_device_status_overview,
+)
+from boxer_company.devices.routes.delivery import DeliveryReceipts, delivery_actor_name
+from boxer_company.devices.scanner_patch import (
+    DeviceScannerAbiPatchError,
+    _apply_device_scanner_abi_patch,
+    _build_device_scanner_abi_patch_command_message,
+    _build_device_scanner_abi_patch_config_message,
+    _is_device_scanner_abi_patch_runtime_configured,
 )
 from boxer_company.devices.update import (
     _build_device_power_control_config_message,
@@ -100,37 +96,26 @@ from boxer_company.devices.voice import (
     _extract_device_voice_label,
 )
 from boxer_company.integrations.mda import (
-    _is_mda_graphql_configured,
-    is_mda_device_ssh_configured,
     _create_mda_activity_log,
+    _is_mda_graphql_configured,
     _send_mda_device_command,
+    is_mda_device_ssh_configured,
 )
-from boxer_company.assistant.transport_contracts import (
-    DEVICE_DIAGNOSTIC_FOLLOWUP_PROBE_ACTION,
-    DEVICE_OPERATION_DELIVERY_ACTION,
-    DEVICE_SCANNER_ABI_PATCH_ROUTE,
+from boxer_company.knowledge.evidence_rules import (
+    _build_company_retrieval_rules,
+    _transform_company_retrieval_payload,
 )
 
 OperationResult = tuple[str, dict[str, Any]]
 OperationFn = Callable[..., OperationResult]
 ActivityLogFn = Callable[[dict[str, Any]], dict[str, Any]]
 
-_DELIVERED_DEVICE_OPERATION_ROUTES = frozenset(
-    {
-        "device_box_update",
-        "device_agent_update",
-        "device_power_off",
-    }
-)
-_DEVICE_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,159}")
 _VERSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,79}")
 _DELIVERY_WAIT_STATUS = frozenset({"completed", "timed_out"})
-_MAX_DEVICE_OPERATION_DELIVERY_STATES = 1_024
 _SYNTHESIZED_DEVICE_OPERATION_ROUTES = frozenset(
     {
         "device_audio_probe",
         "device_diagnostic_analysis",
-        "device_diagnostic_followup",
     }
 )
 
@@ -142,10 +127,6 @@ class _DeviceOperationExecution:
     final_text: str
     evidence: dict[str, Any] | None = None
     operation_result: Mapping[str, Any] | None = None
-
-
-class _DiagnosticSnapshotMissing(RuntimeError):
-    """API process에 실제 진단 snapshot이 없음을 matcher 결과와 구분한다."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,10 +167,6 @@ class DeviceOperationsRouteDeps:
     load_diagnostic_snapshot: Callable[..., dict[str, Any] | None] = (
         _load_device_diagnostic_snapshot
     )
-    build_diagnostic_followup_evidence: Callable[
-        [str, dict[str, Any]],
-        dict[str, Any],
-    ] = _build_device_diagnostic_followup_evidence
     build_diagnostic_followup_fallback: Callable[
         [str, dict[str, Any]],
         str,
@@ -243,14 +220,22 @@ class DeviceOperationsAssistantRoute:
         self._answer_composer = answer_composer
         self._timeout_message = timeout_message
         self._logger = logger or logging.getLogger(__name__)
-        # 최초 명령 request와 같은 ID로 돌아오는 전달 receipt만 별도 추적한다.
-        # fingerprint까지 묶어 같은 ack는 재사용하고 바뀐 ack는 거부한다.
-        self._delivery_lock = threading.Lock()
-        self._completed_deliveries: OrderedDict[
-            str,
-            tuple[str, CompanyAssistantResult],
-        ] = OrderedDict()
-        self._delivery_in_flight: dict[str, str] = {}
+        # 구버전 스레드 후속 요청도 같은 저장 결과를 읽는다. 질문이나 이전 시작
+        # 명령만으로 SSH를 열거나 추가 점검을 실행하지 않는다.
+        self._followup = DeviceDiagnosticFollowupAssistantRoute(
+            DeviceDiagnosticFollowupRouteDeps(
+                answer_composer=answer_composer,
+                load_snapshot=lambda request: self._deps.load_diagnostic_snapshot(
+                    workspace_id=request.tenant_id,
+                    channel_id=resolve_request_channel_id(request),
+                    thread_ts=request.conversation_id,
+                ),
+                build_fallback=self._deps.build_diagnostic_followup_fallback,
+                timeout_message=timeout_message,
+            ),
+            logger=self._logger,
+        )
+        self._receipts = DeliveryReceipts(DEVICE_OPERATION_DELIVERY_ACTION, "device_operation_delivery_receipt")
 
     def handle(
         self,
@@ -282,11 +267,29 @@ class DeviceOperationsAssistantRoute:
             return None
         if route == DEVICE_OPERATION_DELIVERY_ACTION:
             return self._handle_operation_delivery_receipt(request)
+        if route == "device_diagnostic_followup":
+            # 저장 결과가 없으면 어댑터가 기존 지식 조회를 계속할 수 있게 알린다.
+            return self._followup.handle(request) or _result(
+                route=route, outcome="no_evidence", fallback_reason="diagnostic_snapshot_missing",
+                body="저장된 장비 진단 상태가 없어 다른 답변 경로를 확인할게",
+            )
 
-        device_name = _extract_device_name_for_route(
-            route,
-            request.question,
-        )
+        # 구버전과 API 직접 호출도 명령 검사에서 확인한 대상만 사용한다. 목록과
+        # 대상 입력 안내, 스캐너 전용 형식 오류는 실제 장비에 접속하지 않는다.
+        device_name = device_command_target(request.question, route)
+        if (
+            not device_name
+            and route not in {"device_voice_catalog", DEVICE_SCANNER_ABI_PATCH_ROUTE}
+            and not (
+                route in {"device_voice_change", "device_diagnostic_snapshot"}
+                and not _extract_device_name_scope(request.question)
+            )
+        ):
+            return _result(
+                route=route, outcome="needs_input", fallback_reason="explicit_device_command_required",
+                body="장비 작업은 실행하지 않았어. 실행하려면 장비 한 대의 이름과 명령 하나만 입력해줘.",
+            )
+
         config_result = self._configuration_result(
             route,
             request.question,
@@ -304,16 +307,6 @@ class DeviceOperationsAssistantRoute:
                 device_name=device_name,
                 progress_notices=progress_notices,
                 on_partial_result=on_partial_result,
-            )
-        except _DiagnosticSnapshotMissing:
-            # Slack local은 snapshot이 없는 thread를 진단 후속으로 소비하지
-            # 않고 Notion/freeform 등 뒤 route로 넘겼다. adapter가 이 typed
-            # no-match를 보고 같은 순서를 계속 탈 수 있게 원문 없이 알린다.
-            return _result(
-                route=route,
-                outcome="no_evidence",
-                body="저장된 장비 진단 상태가 없어 다른 답변 경로를 확인할게",
-                fallback_reason="diagnostic_snapshot_missing",
             )
         except DeviceScannerAbiPatchError as exc:
             return _result(
@@ -436,10 +429,6 @@ class DeviceOperationsAssistantRoute:
         elif (
             route == DEVICE_SCANNER_ABI_PATCH_ROUTE
             and device_name
-            and _is_device_scanner_abi_patch_request(
-                question,
-                device_name=device_name,
-            )
             and not _is_device_scanner_abi_patch_runtime_configured()
         ):
             body = _build_device_scanner_abi_patch_config_message()
@@ -471,8 +460,6 @@ class DeviceOperationsAssistantRoute:
             return _DeviceOperationExecution(
                 self._deps.build_voice_catalog()
             )
-        if route == "device_diagnostic_followup":
-            return self._execute_diagnostic_followup(request)
         if route == "device_voice_change":
             voice_label = _extract_device_voice_label(request.question)
             if voice_label is None:
@@ -496,10 +483,7 @@ class DeviceOperationsAssistantRoute:
                 _build_device_diagnostic_device_required_message()
             )
         if route == DEVICE_SCANNER_ABI_PATCH_ROUTE:
-            if not _is_device_scanner_abi_patch_request(
-                request.question,
-                device_name=device_name,
-            ):
+            if device_name is None:
                 raise DeviceScannerAbiPatchError(
                     _build_device_scanner_abi_patch_command_message(),
                     "device_scanner_abi_patch_command_required",
@@ -633,12 +617,13 @@ class DeviceOperationsAssistantRoute:
             return _DeviceOperationExecution(result_text)
         if route == "device_status_probe":
             # 지원하지 않는 기간도 실행 전에 검증하되 날짜 없는 기존 호출 계약은 유지한다.
-            network_window = resolve_network_window(request.question)
+            status_command = request.question.replace(device_name, "", 1).strip()
+            network_window = resolve_network_window(status_command)
             _, has_date = _extract_log_date_with_presence(
-                request.question,
+                status_command,
                 reference_date=date.fromisoformat(network_window["date"]),
             )
-            question_options = {"question": request.question} if has_date else {}
+            question_options = {"question": status_command} if has_date else {}
             result_text, _ = self._deps.probe_status(
                 device_name,
                 resend_ssh_open=False,
@@ -723,69 +708,12 @@ class DeviceOperationsAssistantRoute:
                 fallback_reason="device_operation_delivery_receipt_invalid",
             )
 
-        fingerprint = _device_operation_delivery_fingerprint(
-            request,
-            delivery,
-        )
-        request_id = str(request.request_id or "").strip()
-        with self._delivery_lock:
-            completed = self._completed_deliveries.get(request_id)
-            if completed is not None:
-                completed_fingerprint, completed_result = completed
-                if completed_fingerprint != fingerprint:
-                    return _delivery_ack_result(
-                        outcome="denied",
-                        fallback_reason=(
-                            "device_operation_delivery_receipt_conflict"
-                        ),
-                    )
-                self._completed_deliveries.move_to_end(request_id)
-                return completed_result
-            in_flight_fingerprint = self._delivery_in_flight.get(request_id)
-            if in_flight_fingerprint is not None:
-                if in_flight_fingerprint != fingerprint:
-                    return _delivery_ack_result(
-                        outcome="denied",
-                        fallback_reason=(
-                            "device_operation_delivery_receipt_conflict"
-                        ),
-                    )
-                return _delivery_ack_result(
-                    outcome="failed",
-                    fallback_reason=(
-                        "device_operation_delivery_receipt_in_progress"
-                    ),
-                )
-            self._delivery_in_flight[request_id] = fingerprint
+        def record() -> CompanyAssistantResult:
+            # 전달 확인은 원 장비 명령을 다시 보내지 않고 활동 내역만 남긴다.
+            self._log_update_activity(request, _delivery_result_payload(delivery))
+            return _delivery_ack_result(outcome="answered")
 
-        try:
-            # 원 장비 명령은 절대 다시 호출하지 않고, URL/host/command가 없는
-            # 전달 manifest로 기존 activity payload만 한 번 복원한다.
-            self._log_update_activity(
-                request,
-                _delivery_result_payload(delivery),
-            )
-            result = _delivery_ack_result(outcome="answered")
-        except Exception:
-            # 새 dependency가 추가돼 예외가 새더라도 reservation은 해제해
-            # 운영자가 같은 exact receipt를 다시 판단할 수 있게 한다.
-            with self._delivery_lock:
-                self._delivery_in_flight.pop(request_id, None)
-            raise
-
-        with self._delivery_lock:
-            self._completed_deliveries[request_id] = (
-                fingerprint,
-                result,
-            )
-            self._completed_deliveries.move_to_end(request_id)
-            self._delivery_in_flight.pop(request_id, None)
-            while (
-                len(self._completed_deliveries)
-                > _MAX_DEVICE_OPERATION_DELIVERY_STATES
-            ):
-                self._completed_deliveries.popitem(last=False)
-        return result
+        return self._receipts.record_once(request, asdict(delivery), record)
 
     def _log_update_activity(
         self,
@@ -806,7 +734,7 @@ class DeviceOperationsAssistantRoute:
             activity_input = self._deps.build_update_activity_input(
                 question=request.question,
                 user_id=str(request.actor_id or "").strip(),
-                user_name=_request_actor_name(request),
+                user_name=delivery_actor_name(request),
                 channel_id=resolve_request_channel_id(request),
                 thread_ts=request.conversation_id,
                 result_payload=result_payload,
@@ -858,34 +786,6 @@ class DeviceOperationsAssistantRoute:
             ),
         )
 
-    def _execute_diagnostic_followup(
-        self,
-        request: CompanyAssistantRequest,
-    ) -> _DeviceOperationExecution:
-        # 진단 시작과 같은 API process 메모리 key를 사용하고, 현재 질문이
-        # 요구한 read-only live evidence만 기존 helper로 한 번 수집한다.
-        snapshot = self._deps.load_diagnostic_snapshot(
-            workspace_id=request.tenant_id,
-            channel_id=resolve_request_channel_id(request),
-            thread_ts=request.conversation_id,
-        )
-        if snapshot is None:
-            raise _DiagnosticSnapshotMissing
-        # 기존 Slack thread 후속 질의는 저장된 snapshot 자체를 정본으로 썼고
-        # 현재 질문의 actor/장비명으로 별도 scope 검증을 하지 않았다.
-        evidence = self._deps.build_diagnostic_followup_evidence(
-            request.question,
-            snapshot,
-            resend_ssh_open=False,
-        )
-        return _DeviceOperationExecution(
-            self._deps.build_diagnostic_followup_fallback(
-                request.question,
-                evidence,
-            ),
-            evidence,
-        )
-
 
 def _build_pending_device_operation_result(
     *,
@@ -895,7 +795,7 @@ def _build_pending_device_operation_result(
 ) -> dict[str, Any] | None:
     """dispatch 성공 뒤 Slack 전달 전까지 보존할 최소 manifest를 만든다."""
 
-    if route not in _DELIVERED_DEVICE_OPERATION_ROUTES:
+    if route not in DEVICE_CHANGE_COMMANDS:
         return None
     request_payload = (
         result_payload.get("request")
@@ -997,10 +897,7 @@ def _device_operation_delivery_from_receipt(
     )
 
     natural_route = match_company_operation_route(natural_request)
-    natural_device_name = _extract_device_name_for_route(
-        delivery.route,
-        natural_request.question,
-    )
+    natural_device_name = device_command_target(natural_request.question, delivery.route)
     if (
         natural_route != delivery.route
         or natural_device_name != delivery.device_name
@@ -1021,11 +918,9 @@ def _normalize_device_operation_delivery(
 ) -> _DeviceOperationDelivery | None:
     """activity 입력에 허용할 고정 필드와 route별 값만 정규화한다."""
 
-    if route not in _DELIVERED_DEVICE_OPERATION_ROUTES:
+    if route not in DEVICE_CHANGE_COMMANDS:
         return None
-    if type(device_name) is not str or _DEVICE_NAME_PATTERN.fullmatch(
-        device_name
-    ) is None:
+    if type(device_name) is not str or not DEVICE_OPERATION_TARGET_PATTERN.fullmatch(device_name):
         return None
     if type(requested_version) is not str:
         return None
@@ -1073,40 +968,6 @@ def _is_safe_delivery_message(value: Any) -> bool:
     )
 
 
-def _device_operation_delivery_fingerprint(
-    request: CompanyAssistantRequest,
-    delivery: _DeviceOperationDelivery,
-) -> str:
-    """activity에 영향을 주는 request scope와 manifest를 canonicalize한다."""
-
-    canonical = {
-        "requestId": str(request.request_id or "").strip(),
-        "tenantId": request.tenant_id,
-        "actorId": str(request.actor_id or "").strip(),
-        "actorName": _request_actor_name(request),
-        "channelId": resolve_request_channel_id(request),
-        "conversationId": request.conversation_id,
-        "question": request.question,
-        "delivery": {
-            "route": delivery.route,
-            "deviceName": delivery.device_name,
-            "requestedVersion": delivery.requested_version,
-            "currentBoxVersion": delivery.current_box_version,
-            "dispatchMessage": delivery.dispatch_message,
-            "waitStatus": delivery.wait_status,
-            "waitOk": delivery.wait_ok,
-        },
-    }
-    encoded = json.dumps(
-        canonical,
-        ensure_ascii=False,
-        allow_nan=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
 def _delivery_result_payload(
     delivery: _DeviceOperationDelivery,
 ) -> dict[str, Any]:
@@ -1147,74 +1008,6 @@ def _delivery_ack_result(
         fallback_reason=fallback_reason,
         mention_actor=False,
     )
-
-
-def _extract_device_name_for_route(
-    route: str,
-    question: str,
-) -> str | None:
-    """Slack 로컬과 같은 route별 parser가 찾은 첫 장비명을 쓴다."""
-
-    structured_device_name = _extract_device_name_scope(question)
-    if route == "device_voice_change":
-        return structured_device_name
-    if route == "device_diagnostic_snapshot":
-        return (
-            _extract_device_name_for_diagnostic_start(question)
-            or structured_device_name
-        )
-    if route == "device_diagnostic_analysis":
-        return (
-            _extract_device_name_for_diagnostic_freeform(question)
-            or structured_device_name
-        )
-    if route in {
-        "device_update_status",
-        "device_box_update",
-        "device_agent_update",
-        "device_power_off",
-    }:
-        return _extract_device_name_for_update(question) or structured_device_name
-    if route == DEVICE_SCANNER_ABI_PATCH_ROUTE:
-        return (
-            _extract_device_name_for_scanner_abi_patch(question)
-            or structured_device_name
-        )
-    if route == "device_audio_probe":
-        return (
-            _extract_device_name_for_audio_probe(question)
-            or structured_device_name
-        )
-    if route == "device_remote_access_probe":
-        return (
-            _extract_device_name_for_remote_access_probe(question)
-            or structured_device_name
-        )
-    if route in {
-        "device_memory_patch",
-        "device_pm2_probe",
-        "device_captureboard_probe",
-        "device_led_probe",
-        "device_status_probe",
-    }:
-        return (
-            _extract_device_name_for_status_probe(question)
-            or structured_device_name
-        )
-    return None
-
-
-def _request_actor_name(request: CompanyAssistantRequest) -> str | None:
-    """adapter가 이미 알고 있는 표시 이름만 선택적으로 activity에 남긴다."""
-
-    for key in ("actor_name", "actorName", "user_name", "userName"):
-        value = request.metadata.get(key)
-        if not isinstance(value, str):
-            continue
-        normalized = " ".join(value.split()).strip()
-        if normalized:
-            return normalized[:200]
-    return None
 
 
 def _build_device_audio_answer_validator(

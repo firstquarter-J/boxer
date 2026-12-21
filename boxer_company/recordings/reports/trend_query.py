@@ -1,12 +1,12 @@
 """녹화 추이의 기간과 연속 감소 조건을 해석하는 provider-free 계약."""
 
 
-from boxer_company.config.deployment import report_local_datetime
 import calendar
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
+from boxer_company.config.deployment import report_local_datetime
 from boxer_company.recordings.reports.options import RecordingsReportOptionsError
 
 _RECENT = re.compile(r"(?:최근|지난)\s*([+-]?\d+)\s*(주(?:간)?|개월|달|일)")
@@ -71,7 +71,9 @@ def _date_token(value: str, *, today: date, end: bool) -> date:
     return date(year, month, day)
 
 
-def parse_recordings_trend_query(question: str, *, now: datetime) -> RecordingsTrendQuery:
+def parse_recordings_trend_query(
+    question: str, *, now: datetime, allow_default: bool = True,
+) -> RecordingsTrendQuery:
     """최근 N주, 월/날짜부터 현재, 날짜 범위를 배포 시간대의 주별 집계 기간으로 정규화한다."""
 
     text = question.replace("`", "")
@@ -131,7 +133,9 @@ def parse_recordings_trend_query(question: str, *, now: datetime) -> RecordingsT
             else:
                 start, end = monday - timedelta(days=7), monday - timedelta(days=1)
         else:
-            if re.search(r"부터|까지|최근|\d\s*(?:주|월|일)|\d{4}[-./]", period_text):
+            # 추이 스킬 이름만으로 기간을 추정하지 않는다. 기존 추이 요청과
+            # 연속 감소 조건에서만 생략한 기간을 직전 완료 주 기준으로 채운다.
+            if not allow_default or re.search(r"부터|까지|최근|\d\s*(?:주|월|일)|\d{4}[-./]", period_text):
                 raise RecordingsReportOptionsError("기간을 '최근 4주', '8월부터 지금까지', '2026-08-01 ~ 2026-09-20'처럼 알려줘")
             start = monday - timedelta(weeks=max(4, (decline or 0) + 1))
             end = monday - timedelta(days=1)

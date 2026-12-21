@@ -12,6 +12,7 @@ from boxer_adapter_slack.events.request_log import (
     _set_request_log_route,
     _set_request_log_status,
 )
+from boxer_company.memory.questions import is_stored_conversation_question
 from boxer_company_adapter_slack.api.client import (
     CompanyApiContractError,
     CompanyAssistantApiClient,
@@ -30,7 +31,6 @@ from boxer_company_adapter_slack.dispatch.security_review import (
 from boxer_company_adapter_slack.dispatch.team_chat import (
     is_human_fun_trigger,
 )
-from boxer_company_adapter_slack.memory.questions import is_stored_conversation_question
 
 
 def build_message_handler(

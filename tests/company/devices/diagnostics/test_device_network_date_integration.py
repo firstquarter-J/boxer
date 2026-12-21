@@ -33,6 +33,11 @@ def _checks(*, carrier=True, link_events=(), app_events=()):
     }
 
 
+def test_device_number_does_not_select_a_network_log_date():
+    window = network.resolve_network_window("MB2-1218 어제 네트워크 진단", now=_NOW)
+    assert window["date"] == "2026-10-21"
+
+
 def test_past_day_diagnosis_does_not_promote_current_link_failure_to_past_cause():
     # 오늘의 실제 단절은 어제 조회에서 어제 장애의 증거가 되면 안 된다.
     window = network.resolve_network_window("2026-10-21 " + _QUESTION, now=_NOW)

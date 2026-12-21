@@ -40,7 +40,7 @@ _COUNT_LABEL = (
 )
 _HOSPITAL_LABEL = r"(?:대상\s*병원|병원\s*제한|병원명|병원)"
 _NATURAL_HOSPITAL = re.compile(
-    r"(?<![^\s,，])([^\s,:，]+?(?:병원|의원)(?:\([^)]*\))?)(?:만)?(?=\s|$|[,，])"
+    r"(?<![^\s,，])([^\s,:，]+?(?:병원|의원)(?:\([^)]*\))?)(?:만|에서|의|은|는)?(?=\s|$|[,，])"
 )
 # 병원 필드 뒤에 붙인 분석 요청을 병원명 일부로 해석하지 않는다.
 _REPORT_WORDS = r"(?:녹화|신규\s*바코드|초음파|영상|요약|리포트|현황|보고|집계|통계|추이|추세|주간|주별|데이터|조회)"
@@ -130,8 +130,17 @@ def parse_recordings_report_options(question: str) -> RecordingsReportOptions:
         raise RecordingsReportOptionsError("'병원: 동탄제일병원'처럼 병원 이름을 지정해줘")
     else:
         # 띄어쓰기가 있는 공식 병원명·복수 병원은 명시적인 병원 필드를 사용한다.
-        only = _NATURAL_HOSPITAL.findall(text)
+        only = _NATURAL_HOSPITAL.findall(hospital_text)
         hospitals = tuple(dict.fromkeys(only))
+    # 명시한 필드와 인식한 병원명만 제거한다. 인식하지 못한 이름이 남으면
+    # 일부 병원만 조회하거나 전체 병원 기본값으로 넓히지 않는다.
+    remaining = (_HOSPITAL_FIELD if fields else _NATURAL_HOSPITAL).sub(" ", hospital_text)
+    remaining = re.sub(r"(?<!\w)(?:(?:전체|모든|각|전국)\s*병원|병원\s*별|병원\s*목록)", "", remaining)
+    # '2주 연속 감소한 병원'은 기간과 감소 조건을 제거하면 '병원'만 남는다.
+    if remaining.strip() != "병원" and re.search(
+        r"병원|의원|클리닉|센터|산부인과|hospitals?|clinics?", remaining, re.IGNORECASE,
+    ):
+        raise RecordingsReportOptionsError("대상이 특정 병원이면 '병원: A병원, B병원'처럼 알려줘")
     if hospitals in (("전체",), ("전체 병원",), ("모든 병원",), ("전체병원",)):
         hospitals = ()
     elif any(name in {"전체", "전체 병원", "모든 병원", "전체병원"} for name in hospitals):

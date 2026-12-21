@@ -3,19 +3,44 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from boxer_company.admin.bot_review import (
+    SECURITY_REVIEW_ROUTE,
+    SecurityReviewAssistantRoute,
+)
+from boxer_company.admin.routes import (
+    build_private_operations_routes,
+)
 from boxer_company.assistant.agent.investigation import BarcodeInvestigationRoute
+from boxer_company.assistant.answer_composer import (
+    CompanyEvidenceAnswerComposer,
+)
+from boxer_company.assistant.contracts import (
+    CompanyAssistantRequest,
+    CompanyAssistantResult,
+    build_message_result,
+)
 from boxer_company.assistant.routing.automation import DAILY_AUTO_UPDATE_ROUTE
+from boxer_company.assistant.routing.devices import DEVICE_COMMANDS
+from boxer_company.assistant.routing.files import parse_file_command
+from boxer_company.assistant.routing.operations import match_company_operation_route
+from boxer_company.assistant.service import (
+    CompanyAssistantRoute,
+    answer_routes,
+    index_routes,
+)
+from boxer_company.assistant.transport_contracts import company_operation_route_names
 from boxer_company.automation.update_route import (
     DailyAutoUpdateAssistantRoute,
     DailyAutoUpdateControl,
 )
-from boxer_company.assistant.contracts import (
-    build_message_result,
-    CompanyAssistantRequest,
-    CompanyAssistantResult,
-)
-from boxer_company.assistant.answer_composer import (
-    CompanyEvidenceAnswerComposer,
+from boxer_company.devices.routes.alert_action import (
+    DEVICE_HEALTH_ALERT_MARK_DONE_ROUTE,
+    DEVICE_HEALTH_ALERT_SMS_PREPARE_ROUTE,
+    DEVICE_HEALTH_ALERT_SMS_ROUTE,
+    DEVICE_HEALTH_ALERT_UI_RECEIPT_ROUTE,
+    DEVICE_HEALTH_ALERT_VOICE_ROUTE,
+    DeviceHealthAlertActionAssistantRoute,
+    DeviceHealthAlertActionRouteDeps,
 )
 from boxer_company.devices.routes.files import (
     DEVICE_FILE_DOWNLOAD_BARCODE_REQUIRED_ROUTE,
@@ -25,15 +50,6 @@ from boxer_company.devices.routes.files import (
     DEVICE_LOG_UPLOAD_ROUTE,
     DeviceFileOperationsAssistantRoute,
 )
-from boxer_company.devices.routes.alert_action import (
-    DEVICE_HEALTH_ALERT_MARK_DONE_ROUTE,
-    DEVICE_HEALTH_ALERT_SMS_ROUTE,
-    DEVICE_HEALTH_ALERT_SMS_PREPARE_ROUTE,
-    DEVICE_HEALTH_ALERT_UI_RECEIPT_ROUTE,
-    DEVICE_HEALTH_ALERT_VOICE_ROUTE,
-    DeviceHealthAlertActionAssistantRoute,
-    DeviceHealthAlertActionRouteDeps,
-)
 from boxer_company.devices.routes.operations import (
     DEVICE_OPERATION_DELIVERY_ACTION,
     DeviceOperationsAssistantRoute,
@@ -41,52 +57,10 @@ from boxer_company.devices.routes.operations import (
 from boxer_company.knowledge.write_route import (
     ThreadPlaybookLearningAssistantRoute,
 )
-from boxer_company.admin.routes import (
-    build_private_operations_routes,
-)
 from boxer_company.recordings.media.diagnosis_route import (
     RecordingMediaDiagnosisAssistantRoute,
 )
-from boxer_company.admin.bot_review import (
-    SECURITY_REVIEW_ROUTE,
-    SecurityReviewAssistantRoute,
-)
-# 실행 route 조립은 provider-free 정본이 확정한 우선순위만 소비한다.
-from boxer_company.assistant.routing.operations import (
-    _LEGACY_EARLY_DEVICE_OPERATION_ROUTES,
-    _LEGACY_PRE_DEVICE_PRIVATE_ROUTES,
-    match_company_operation_route,
-)
-from boxer_company.devices.files import (
-    _should_probe_device_files,
-)
-from boxer_company.recordings.media.scope import RECORDING_MEDIA_DIAGNOSIS_ROUTE
-from boxer_company.devices.scanner_patch import (
-    DEVICE_SCANNER_ABI_PATCH_ROUTE,
-)
-from boxer_company.assistant.transport_contracts import company_operation_route_names
 
-
-_MUTATING_OPERATION_ROUTES = frozenset(
-    {
-        DAILY_AUTO_UPDATE_ROUTE,
-        "thread_playbook_learning",
-        "recording_streaming_restore",
-        DEVICE_LOG_UPLOAD_ROUTE,
-        DEVICE_FILE_LOOKUP_ROUTE,
-        DEVICE_FILE_DOWNLOAD_ROUTE,
-        DEVICE_FILE_RECOVERY_ROUTE,
-        "device_voice_change",
-        "device_diagnostic_snapshot",
-        "device_diagnostic_analysis",
-        "device_box_update",
-        "device_agent_update",
-        "device_power_off",
-        DEVICE_SCANNER_ABI_PATCH_ROUTE,
-        DEVICE_OPERATION_DELIVERY_ACTION,
-        "device_memory_patch",
-    }
-)
 _DEVICE_FILE_OPERATION_ROUTES = frozenset(
     {
         DEVICE_FILE_DOWNLOAD_BARCODE_REQUIRED_ROUTE,
@@ -96,82 +70,30 @@ _DEVICE_FILE_OPERATION_ROUTES = frozenset(
         DEVICE_FILE_RECOVERY_ROUTE,
     }
 )
-_DEVICE_OPERATION_ROUTES = frozenset(
-    {
-        "device_voice_catalog",
-        "device_voice_change",
-        "device_diagnostic_snapshot",
-        "device_diagnostic_analysis",
-        "device_diagnostic_followup",
-        "device_update_status",
-        "device_box_update",
-        "device_agent_update",
-        "device_power_off",
-        DEVICE_SCANNER_ABI_PATCH_ROUTE,
-        DEVICE_OPERATION_DELIVERY_ACTION,
-        "device_audio_probe",
-        "device_remote_access_probe",
-        "device_memory_patch",
-        "device_pm2_probe",
-        "device_captureboard_probe",
-        "device_led_probe",
-        "device_status_probe",
-    }
-)
-_LEGACY_LATE_DEVICE_OPERATION_ROUTES = (
-    _DEVICE_OPERATION_ROUTES - _LEGACY_EARLY_DEVICE_OPERATION_ROUTES
-)
-_MUTATION_CAPABLE_OPERATION_ROUTES = _MUTATING_OPERATION_ROUTES | frozenset(
-    {
-        # typed action도 provider/API session state를 바꾸므로 자연어 mutation
-        # route와 같은 request-id 중복 억제 경계를 적용한다.
-        SECURITY_REVIEW_ROUTE,
-        DEVICE_HEALTH_ALERT_SMS_ROUTE,
-        DEVICE_HEALTH_ALERT_VOICE_ROUTE,
-        DEVICE_HEALTH_ALERT_MARK_DONE_ROUTE,
-        # Slack UI POST 결과도 같은 request-id guard 아래 한 번만 JSONL에 쓴다.
-        DEVICE_HEALTH_ALERT_UI_RECEIPT_ROUTE,
-        # 조회 응답 자체는 read-only여도 endpoint가 없으면 sshOrder(open)으로
-        # tunnel lifecycle을 바꿀 수 있어 같은 mutation guard가 필요하다.
-        "device_diagnostic_followup",
-        "device_update_status",
-        "device_audio_probe",
-        "device_remote_access_probe",
-        "device_pm2_probe",
-        "device_captureboard_probe",
-        "device_led_probe",
-        "device_status_probe",
-    }
-)
-# API EC2의 MDA/SSH·장비 파일 경계를 실제로 사용하는 route 정본이다.
-# app-user/admin/Notion/security-review/SMS처럼 장비 접속과 무관한 operation은
-# live-device feature가 꺼져 있어도 독립적으로 이전할 수 있게 제외한다.
-_LIVE_DEVICE_OPERATION_ROUTES = frozenset(
-    {
-        "recording_streaming_restore",
-        DEVICE_LOG_UPLOAD_ROUTE,
-        DEVICE_FILE_DOWNLOAD_ROUTE,
-        DEVICE_FILE_RECOVERY_ROUTE,
-        DEVICE_HEALTH_ALERT_VOICE_ROUTE,
-        "device_voice_change",
-        "device_diagnostic_snapshot",
-        "device_diagnostic_analysis",
-        "device_diagnostic_followup",
-        "device_update_status",
-        "device_box_update",
-        "device_agent_update",
-        "device_power_off",
-        DEVICE_SCANNER_ABI_PATCH_ROUTE,
-        DEVICE_OPERATION_DELIVERY_ACTION,
-        "device_audio_probe",
-        "device_remote_access_probe",
-        "device_memory_patch",
-        "device_pm2_probe",
-        "device_captureboard_probe",
-        "device_led_probe",
-        "device_status_probe",
-    }
-)
+# 장비 조회도 SSH 터널을 열 수 있다. 음성 목록만 장비에 접속하지 않는다.
+_LIVE_DEVICE_ACTIONS = DEVICE_COMMANDS | {
+    "device_diagnostic_followup",
+    DEVICE_OPERATION_DELIVERY_ACTION,
+}
+_DEVICE_OPERATION_ROUTES = _LIVE_DEVICE_ACTIONS | {"device_voice_catalog"}
+_LIVE_DEVICE_OPERATION_ROUTES = _LIVE_DEVICE_ACTIONS | {
+    "recording_streaming_restore",
+    DEVICE_LOG_UPLOAD_ROUTE,
+    DEVICE_FILE_DOWNLOAD_ROUTE,
+    DEVICE_FILE_RECOVERY_ROUTE,
+    DEVICE_HEALTH_ALERT_VOICE_ROUTE,
+}
+# 장비 접속 외에도 파일 조회, 설정 변경, 전송과 전달 확인은 같은 요청 ID로
+# 중복 실행하지 않는다. 파일 조회의 실제 접속 여부는 아래에서 인자로 구분한다.
+_MUTATION_CAPABLE_OPERATION_ROUTES = _LIVE_DEVICE_OPERATION_ROUTES | {
+    DEVICE_FILE_LOOKUP_ROUTE,
+    DAILY_AUTO_UPDATE_ROUTE,
+    "thread_playbook_learning",
+    SECURITY_REVIEW_ROUTE,
+    DEVICE_HEALTH_ALERT_SMS_ROUTE,
+    DEVICE_HEALTH_ALERT_MARK_DONE_ROUTE,
+    DEVICE_HEALTH_ALERT_UI_RECEIPT_ROUTE,
+}
 _UNCERTAIN_MUTATION_FALLBACK_REASONS = frozenset(
     {
         # 원자 교체 이후 fsync 실패일 수도 있어 같은 요청을 자동 재실행하지 않는다.
@@ -194,29 +116,16 @@ _UNCERTAIN_MUTATION_FALLBACK_REASONS_BY_ROUTE = {
 }
 
 
-class _ExactCompanyOperationRoute:
-    """공통 matcher가 확정한 route 묶음만 실제 handler에 진입시킨다."""
+class _CompanyOperationDispatcher:
+    """명시적 작업 단계에서만 공통 우선순위를 한 번 평가하고 실행기 하나를 호출한다."""
 
-    def __init__(
-        self,
-        *,
-        name: str,
-        route: Any,
-        accepted_routes: frozenset[str],
-    ) -> None:
-        self.name = name
-        self._route = route
-        self._accepted_routes = accepted_routes
+    name = "operations"
 
-    def handle(
-        self,
-        request: CompanyAssistantRequest,
-    ) -> CompanyAssistantResult | None:
-        matched = match_company_operation_route(request)
-        if matched not in self._accepted_routes:
-            return None
-        result = self._route.handle(request)
-        return self._validate_result(matched, result)
+    def __init__(self, handlers: dict[str, CompanyAssistantRoute]) -> None:
+        self._handlers = handlers
+
+    def handle(self, request: CompanyAssistantRequest) -> CompanyAssistantResult | None:
+        return self.handle_with_progress(request, None)
 
     def handle_with_progress(
         self,
@@ -224,18 +133,9 @@ class _ExactCompanyOperationRoute:
         on_partial_result: Any,
     ) -> CompanyAssistantResult | None:
         matched = match_company_operation_route(request)
-        if matched not in self._accepted_routes:
+        if matched is None or matched not in self._handlers:
             return None
-        progressive_handler = getattr(
-            self._route,
-            "handle_with_progress",
-            None,
-        )
-        result = (
-            progressive_handler(request, on_partial_result)
-            if callable(progressive_handler)
-            else self._route.handle(request)
-        )
+        result = answer_routes((self._handlers[matched],), request, on_partial_result)
         return self._validate_result(matched, result)
 
     @staticmethod
@@ -257,23 +157,28 @@ class _ExactCompanyOperationRoute:
 
 def match_mutation_capable_company_operation_route(
     request: CompanyAssistantRequest,
+    *,
+    resolved_route: str | None = None,
 ) -> str | None:
-    """공통 operation 우선순위를 보존해 guard 대상 route를 한 번만 확정한다."""
+    """서버가 판정한 작업에서 중복 실행 방지 대상을 고른다. 단독 호출은 직접 판정한다."""
 
-    matched = match_company_operation_route(request)
+    matched = resolved_route or match_company_operation_route(request)
     return matched if matched in _MUTATION_CAPABLE_OPERATION_ROUTES else None
 
 
 def match_live_device_company_operation_route(
     request: CompanyAssistantRequest,
+    *,
+    resolved_route: str | None = None,
 ) -> str | None:
-    """MDA/SSH·장비 파일 설정을 요구하는 operation만 식별한다."""
+    """서버가 판정한 작업에서 MDA, SSH, 장비 파일 설정이 필요한 경우만 고른다."""
 
-    matched = match_company_operation_route(request)
+    matched = resolved_route or match_company_operation_route(request)
     if matched == DEVICE_FILE_LOOKUP_ROUTE:
         # fileId 기반 DB/S3 확인은 live 장비 접속이 없고, 실제 장비 파일을
         # 보겠다는 질문만 MDA/SSH preflight를 수행한다.
-        return matched if _should_probe_device_files(request.question) else None
+        command = parse_file_command(request.question)
+        return matched if command and command.probe_remote else None
     return matched if matched in _LIVE_DEVICE_OPERATION_ROUTES else None
 
 
@@ -334,23 +239,13 @@ def build_company_operation_routes(
     ) = None,
     daily_auto_update_control: DailyAutoUpdateControl | None = None,
     investigation: BarcodeInvestigationRoute | None = None,
-) -> tuple[Any, ...]:
-    """공통 API 프로세스에서만 operation 구현을 고정 순서로 조립한다."""
+) -> tuple[CompanyAssistantRoute, ...]:
+    """API 시작 시 실행기를 이름으로 등록한다. 작업 간 우선순위는 공통 판정기가 소유한다."""
 
     private_routes = build_private_operations_routes(
         answer_composer=answer_composer,
         timeout_message=timeout_message,
         logger=logger,
-    )
-    pre_device_private_routes = tuple(
-        route
-        for route in private_routes
-        if route.name in _LEGACY_PRE_DEVICE_PRIVATE_ROUTES
-    )
-    post_device_private_routes = tuple(
-        route
-        for route in private_routes
-        if route.name not in _LEGACY_PRE_DEVICE_PRIVATE_ROUTES
     )
     security_route = SecurityReviewAssistantRoute()
     alert_route = DeviceHealthAlertActionAssistantRoute(
@@ -372,61 +267,33 @@ def build_company_operation_routes(
         logger=logger,
     )
 
-    def exact(
-        route: Any,
-        accepted: frozenset[str],
-        *,
-        name: str | None = None,
-    ) -> Any:
-        return _ExactCompanyOperationRoute(
-            name=name or route.name,
-            route=route,
-            accepted_routes=accepted,
-        )
-
-    return (
-        exact(security_route, frozenset({SECURITY_REVIEW_ROUTE})),
-        # 인증된 operations에서만 호출한다. 일반 읽기 도구에 제한 목록을 노출하지 않는다.
-        *((exact(investigation, frozenset({investigation.name})),) if investigation else ()),
-        # API-owned 설정 route도 공통 matcher와 request-ID guard를 공유한다.
-        exact(
+    handlers = index_routes(
+        (
+            security_route,
             DailyAutoUpdateAssistantRoute(daily_auto_update_control, logger=logger),
-            frozenset({DAILY_AUTO_UPDATE_ROUTE}),
-        ),
-        exact(
-            alert_route,
-            frozenset(
-                {
-                    DEVICE_HEALTH_ALERT_SMS_PREPARE_ROUTE,
-                    DEVICE_HEALTH_ALERT_SMS_ROUTE,
-                    DEVICE_HEALTH_ALERT_VOICE_ROUTE,
-                    DEVICE_HEALTH_ALERT_MARK_DONE_ROUTE,
-                    DEVICE_HEALTH_ALERT_UI_RECEIPT_ROUTE,
-                }
-            ),
-        ),
-        exact(learning_route, frozenset({"thread_playbook_learning"})),
-        # 중앙 DB와 업로드 파일만 읽으며 MDA/SSH나 mutation guard로 확장하지 않는다.
-        exact(
+            learning_route,
             RecordingMediaDiagnosisAssistantRoute(logger=logger),
-            frozenset({RECORDING_MEDIA_DIAGNOSIS_ROUTE}),
-        ),
-        *(
-            exact(route, frozenset({route.name}))
-            for route in pre_device_private_routes
-        ),
-        exact(
-            device_route,
-            _LEGACY_EARLY_DEVICE_OPERATION_ROUTES,
-            name="device_operations_early",
-        ),
-        exact(file_route, _DEVICE_FILE_OPERATION_ROUTES),
-        exact(device_route, _LEGACY_LATE_DEVICE_OPERATION_ROUTES),
-        *(
-            exact(route, frozenset({route.name}))
-            for route in post_device_private_routes
-        ),
+            *private_routes,
+            *((investigation,) if investigation else ()),
+        )
     )
+    # 여러 명령을 처리하는 실행기에도 단일 실행기와 같은 중복 등록 검사를 적용한다.
+    alert_actions = {
+        DEVICE_HEALTH_ALERT_SMS_PREPARE_ROUTE,
+        DEVICE_HEALTH_ALERT_SMS_ROUTE,
+        DEVICE_HEALTH_ALERT_VOICE_ROUTE,
+        DEVICE_HEALTH_ALERT_MARK_DONE_ROUTE,
+        DEVICE_HEALTH_ALERT_UI_RECEIPT_ROUTE,
+    }
+    for names, handler in (
+        (alert_actions, alert_route),
+        (_DEVICE_FILE_OPERATION_ROUTES, file_route),
+        (_DEVICE_OPERATION_ROUTES, device_route),
+    ):
+        if handlers.keys() & names:
+            raise ValueError("Company assistant route names must be unique")
+        handlers.update(dict.fromkeys(names, handler))
+    return (_CompanyOperationDispatcher(handlers),)
 
 
 __all__ = [

@@ -7,19 +7,24 @@ from collections.abc import Mapping
 from typing import Any
 
 from boxer_company.assistant.routing.common import (
-    CompanyOperationRequestContract as CompanyAssistantRequest,
-)
-from boxer_company.assistant.routing.common import (
+    _DEVICE_NAME_TOKEN_PATTERN,
+    _LEADING_DEVICE_NAME,
+    COMMAND_SUFFIX,
     _extract_device_name_scope,
     _extract_log_date_with_presence,
-    _normalize_spaces,
     _normalize_device_question,
+    _normalize_spaces,
+)
+from boxer_company.assistant.routing.common import (
+    CompanyOperationRequestContract as CompanyAssistantRequest,
 )
 from boxer_company.assistant.transport_contracts import (
     DEVICE_DIAGNOSTIC_FOLLOWUP_PROBE_ACTION,
     DEVICE_OPERATION_DELIVERY_ACTION,
+    DEVICE_OPERATION_TARGET_PATTERN,
     DEVICE_SCANNER_ABI_PATCH_ROUTE,
     _is_device_scanner_abi_patch_intent,
+    scanner_patch_target,
 )
 
 _DEVICE_AUDIO_HINTS = (
@@ -51,10 +56,7 @@ _DEVICE_AUDIO_PROBE_HINTS = (
 )
 
 
-_LEADING_DEVICE_AUDIO_SCOPE_PATTERN = re.compile(
-    r"^\s*([A-Za-z0-9]+-[A-Za-z0-9-]+)\s+(.+)$",
-    re.IGNORECASE,
-)
+_LEADING_DEVICE_COMMAND_PATTERN = re.compile(_LEADING_DEVICE_NAME + r"(.+)$", re.IGNORECASE)
 
 
 def _has_device_audio_hint(text: str) -> bool:
@@ -71,7 +73,7 @@ def _extract_device_name_for_audio_probe(question: str) -> str | None:
     if extracted and _has_device_audio_hint(normalized):
         return extracted
 
-    matched = _LEADING_DEVICE_AUDIO_SCOPE_PATTERN.search(normalized)
+    matched = _LEADING_DEVICE_COMMAND_PATTERN.search(normalized)
     if not matched:
         return None
 
@@ -88,12 +90,6 @@ def _is_device_audio_probe_request(question: str, device_name: str | None = None
     if not resolved_device_name:
         return False
     return _has_device_audio_hint(normalized)
-
-
-_LEADING_DEVICE_DIAGNOSTIC_SCOPE_PATTERN = re.compile(
-    r"^\s*([A-Za-z0-9]+-[A-Za-z0-9-]+)\s+(.+)$",
-    re.IGNORECASE,
-)
 
 
 _DEVICE_DIAGNOSTIC_START_HINTS = (
@@ -221,7 +217,7 @@ def _extract_device_name_for_diagnostic_start(question: str) -> str | None:
     if extracted and _has_device_diagnostic_start_hint(normalized):
         return extracted
 
-    matched = _LEADING_DEVICE_DIAGNOSTIC_SCOPE_PATTERN.search(normalized)
+    matched = _LEADING_DEVICE_COMMAND_PATTERN.search(normalized)
     if not matched:
         return None
 
@@ -312,6 +308,11 @@ _DEVICE_LED_LOG_INVESTIGATION_HINTS = (
 )
 
 
+def _extract_led_log_date(question: str) -> tuple[str, bool]:
+    """분류와 실제 로그 조회 모두 장비 번호(MB2-1218)를 날짜로 해석하지 않는다."""
+    return _extract_log_date_with_presence(_DEVICE_NAME_TOKEN_PATTERN.sub(" ", question))
+
+
 def _is_device_led_log_analysis_request(question: str, device_name: str | None = None) -> bool:
     normalized = _normalize_spaces(question).lower()
     if not normalized:
@@ -323,16 +324,10 @@ def _is_device_led_log_analysis_request(question: str, device_name: str | None =
     has_log_hint = any(hint in normalized for hint in _DEVICE_LOG_HINTS)
     has_investigation_hint = any(hint in normalized for hint in _DEVICE_LED_LOG_INVESTIGATION_HINTS)
     try:
-        _, has_requested_date = _extract_log_date_with_presence(question)
+        _, has_requested_date = _extract_led_log_date(question)
     except ValueError:
         has_requested_date = False
     return bool(has_led_hint and (has_log_hint or (has_requested_date and has_investigation_hint)))
-
-
-_LEADING_DEVICE_PROBE_SCOPE_PATTERN = re.compile(
-    r"^\s*([A-Za-z0-9]+-[A-Za-z0-9-]+)\s+(.+)$",
-    re.IGNORECASE,
-)
 
 
 _DEVICE_STATUS_HINTS = (
@@ -489,7 +484,7 @@ def _extract_device_name_for_status_probe(question: str) -> str | None:
     if extracted and _contains_hint(normalized, _DEVICE_STATUS_ALL_HINTS):
         return extracted
 
-    matched = _LEADING_DEVICE_PROBE_SCOPE_PATTERN.search(normalized)
+    matched = _LEADING_DEVICE_COMMAND_PATTERN.search(normalized)
     if not matched:
         return None
 
@@ -506,7 +501,7 @@ def _extract_device_name_for_remote_access_probe(question: str) -> str | None:
     if extracted and _contains_hint(normalized, _DEVICE_REMOTE_ACCESS_HINTS):
         return extracted
 
-    matched = _LEADING_DEVICE_PROBE_SCOPE_PATTERN.search(normalized)
+    matched = _LEADING_DEVICE_COMMAND_PATTERN.search(normalized)
     if not matched:
         return None
 
@@ -558,8 +553,13 @@ def _is_device_led_pattern_help_request(question: str) -> bool:
 def _is_device_remote_access_probe_request(question: str, device_name: str | None = None) -> bool:
     normalized = _normalize_device_question(question)
     resolved_device_name = str(device_name or _extract_device_name_for_remote_access_probe(normalized) or "").strip()
-    if not resolved_device_name or not _contains_hint(normalized, _DEVICE_REMOTE_ACCESS_HINTS):
+    if not resolved_device_name:
         return False
+    if not _contains_hint(normalized, _DEVICE_REMOTE_ACCESS_HINTS):
+        # '핑크바코드'와 ping 장애 설명은 제외하고 장비명 + ping 단축 명령만 받는다.
+        return _contains_hint(normalized, ("ping", "핑")) and is_explicit_device_command(
+            question, "device_remote_access_probe",
+        )
     return _contains_hint(normalized, _DEVICE_REMOTE_ACCESS_ACTION_HINTS) or _contains_hint(
         normalized,
         _DEVICE_REMOTE_ACCESS_FAILURE_HINTS,
@@ -578,12 +578,6 @@ def _is_device_status_probe_request(question: str, device_name: str | None = Non
     ):
         return False
     return _contains_hint(normalized, _DEVICE_STATUS_HINTS)
-
-
-_LEADING_DEVICE_UPDATE_SCOPE_PATTERN = re.compile(
-    r"^\s*([A-Za-z0-9]+-[A-Za-z0-9-]+)\s+(.+)$",
-    re.IGNORECASE,
-)
 
 
 _UPDATE_HINTS = (
@@ -650,13 +644,99 @@ _POWER_OFF_HINTS = (
 )
 
 
+def _split_device_command(question: str) -> tuple[str | None, str]:
+    """장비명은 원문 대소문자를 보존하고 명령만 소문자로 맞춘다. 복수 대상은 거부한다."""
+    text = _normalize_spaces(question)
+    target = _DEVICE_NAME_TOKEN_PATTERN.search(text)
+    if not target or _DEVICE_NAME_TOKEN_PATTERN.search(text, target.end()):
+        return None, ""
+    # 장비명이 문장 한가운데 있는 경우 앞뒤를 이어 붙여 새 명령을 만들지 않는다.
+    before = text[:target.start()].strip()
+    after = text[target.end():].strip()
+    if before in {"", "장비명", "장비명:", "장비명="}:
+        return target.group(1), after.lower()
+    if after:
+        return None, ""
+    return target.group(1), before.lower()
+
+
+# 전달 완료 영수증을 받는 세 작업만 이 목록을 공유한다.
+DEVICE_CHANGE_COMMANDS = {
+    "device_power_off": r"(?:장비\s*종료|(?:장비\s*)?전원(?:을)?\s*(?:종료|끄기|꺼(?:버려)?)|power\s*off|shutdown)",
+    "device_box_update": r"(?:장비|(?:마미)?박스|box|mommybox(?:-v2)?|device)\s*(?:업데이트|패치|update|upgrade)",
+    "device_agent_update": r"(?:에이전트|agent|mommybox(?:-v2)?-agent)\s*(?:업데이트|패치|update|upgrade)",
+}
+
+
+# SSH를 여는 조회도 명시적 작업이다. 후보를 넓게 찾는 힌트와 달리 명령 전체를 확인한다.
+# 네트워크 진단과 상태 점검만 날짜별 로그를 읽는다. 현재 상태만 수집하는 진단에
+# 과거 날짜가 붙으면 조회 조건을 버리고 SSH를 열지 않도록 명령에서 제외한다.
+_OPTIONAL_DAY = r"(?:(?:오늘|어제|그제|\d{4}-\d{2}-\d{2})\s+)?"
+_OPTIONAL_TODAY = r"(?:오늘\s+)?"
+_CHECK = r"(?:확인|점검|테스트|체크)"
+_COMPONENT_PROBE = rf"\s*(?:상태(?:\s*{_CHECK})?|{_CHECK})"
+_DEVICE_COMMAND_PATTERNS = {
+    **DEVICE_CHANGE_COMMANDS,
+    "device_voice_change": (
+        r"(?:장비\s*)?(?:(?:기존\s+)?(?:귀여운|진지한)\s+)?음성(?:으로|을)?\s*"
+        r"(?:바꿔|변경|설정|적용|전환)"
+    ),
+    "device_memory_patch": r"(?:pm2\s*)?(?:메모리\s*패치|memory patch)",
+    "device_diagnostic_analysis": (
+        rf"(?:{_OPTIONAL_DAY}네트워크|{_OPTIONAL_TODAY}(?:앱|시스템|메모리|디스크))\s*진단"
+    ),
+    "device_diagnostic_snapshot": _OPTIONAL_TODAY + r"진단\s*시작",
+    "device_status_probe": _OPTIONAL_DAY + r"(?:" + "|".join(_DEVICE_STATUS_HINTS) + r")(?:\s*확인)?",
+    "device_update_status": (
+        r"(?:(?:장비|박스|에이전트)\s*)?(?:업데이트|update)\s*"
+        r"(?:(?:상태|현황)(?:\s*확인)?|확인|체크)"
+    ),
+    "device_audio_probe": rf"(?:장비\s*)?(?:소리|오디오|사운드|스피커|음량|볼륨)(?:\s*출력)?\s*{_CHECK}",
+    "device_remote_access_probe": (
+        rf"(?:(?:원격\s*(?:접속|연결)|ssh(?:\s*연결)?)\s*)?(?:ping|핑)(?:\s*{_CHECK})?"
+        rf"|(?:원격 접속|ssh 연결)\s*{_CHECK}"
+    ),
+    "device_pm2_probe": r"pm2" + _COMPONENT_PROBE,
+    "device_captureboard_probe": r"(?:캡[처쳐]보드|capture\s*board)" + _COMPONENT_PROBE,
+    "device_led_probe": r"(?:led|엘이디)" + _COMPONENT_PROBE,
+}
+DEVICE_COMMANDS = frozenset(_DEVICE_COMMAND_PATTERNS) | {DEVICE_SCANNER_ABI_PATCH_ROUTE}
+_DEVICE_COMMAND = re.compile(
+    "(?:" + "|".join(f"(?P<{route}>{pattern})" for route, pattern in _DEVICE_COMMAND_PATTERNS.items())
+    + ")" + COMMAND_SUFFIX
+)
+
+
+def _parse_device_command(question: str) -> tuple[str, str] | None:
+    """분류, 실행과 전달 확인이 같은 문법으로 단일 작업과 대상을 확인한다."""
+    device, command = _split_device_command(question)
+    if not device or not DEVICE_OPERATION_TARGET_PATTERN.fullmatch(device):
+        return None
+    match = _DEVICE_COMMAND.fullmatch(command)
+    if not match or not match.lastgroup:
+        return None
+    return match.lastgroup, device
+
+
+def device_command_target(question: str, operation: str) -> str | None:
+    """단일 장비와 명령이 모두 일치해야 실행부와 영수증 검사에 정확한 대상을 넘긴다."""
+    if operation == DEVICE_SCANNER_ABI_PATCH_ROUTE:
+        return scanner_patch_target(question)
+    parsed = _parse_device_command(question)
+    return parsed[1] if parsed and parsed[0] == operation else None
+
+
+def is_explicit_device_command(question: str, operation: str) -> bool:
+    return device_command_target(question, operation) is not None
+
+
 def _extract_device_name_for_update(question: str) -> str | None:
     normalized = _normalize_device_question(question)
     extracted = _extract_device_name_scope(normalized)
     if extracted and _contains_hint(normalized, _UPDATE_HINTS + _UPDATE_STATUS_HINTS):
         return extracted
 
-    matched = _LEADING_DEVICE_UPDATE_SCOPE_PATTERN.search(normalized)
+    matched = _LEADING_DEVICE_COMMAND_PATTERN.search(normalized)
     if not matched:
         return None
 
@@ -698,7 +778,7 @@ def _is_device_box_update_request(question: str, device_name: str | None = None)
 
 def _is_device_power_off_request(question: str, device_name: str | None = None) -> bool:
     normalized = _normalize_device_question(question)
-    matched = _LEADING_DEVICE_UPDATE_SCOPE_PATTERN.search(normalized)
+    matched = _LEADING_DEVICE_COMMAND_PATTERN.search(normalized)
     leading_device_name = " ".join(str(matched.group(1) or "").split()).strip() if matched else ""
     resolved_device_name = str(
         device_name
@@ -725,32 +805,15 @@ def _is_device_power_off_request(question: str, device_name: str | None = None) 
     )
 
 
-_DEVICE_VOICE_CHANGE_HINTS = (
-    "바꿔",
-    "바꾸",
-    "변경해",
-    "변경하",
-    "설정해",
-    "설정하",
-    "적용해",
-    "적용하",
-    "전환해",
-    "전환하",
-)
+_DEVICE_VOICE_CHANGE_HINTS = ("바꿔", "바꾸", "변경", "설정", "적용", "전환")
 
 
-_DEVICE_VOICE_CATALOG_HINTS = (
-    "음성 세트 목록",
-    "음성세트 목록",
-    "음성 목록",
-    "음성목록",
-    "음성 세트 종류",
-    "음성세트 종류",
-    "음성 종류",
-    "지원 음성",
-    "음성 선택지",
-    "음성 스캔 명령",
-    "음성 명령어",
+# 음성 목록은 장비명 없이 조회하지만 MDA 설정값까지 노출하는 전용 작업이다.
+# 명령 전체를 확인해 목록이 언급된 설명 요청, 인용이나 취소는 일반 질문으로 남긴다.
+_DEVICE_VOICE_CATALOG_COMMAND = re.compile(
+    r"(?:장비\s*)?(?:지원\s*음성(?:\s*목록)?|음성\s*(?:(?:세트\s*)?(?:목록|종류)"
+    r"|선택지|스캔\s*명령어?|명령어))(?:을|를)?(?:\s*(?:조회|확인|알려|보여))?"
+    + COMMAND_SUFFIX
 )
 
 
@@ -760,8 +823,7 @@ def _is_device_voice_change_request(question: str) -> bool:
 
 
 def _is_device_voice_catalog_request(question: str) -> bool:
-    text = " ".join(str(question or "").split())
-    return any(hint in text for hint in _DEVICE_VOICE_CATALOG_HINTS)
+    return _DEVICE_VOICE_CATALOG_COMMAND.fullmatch(_normalize_spaces(question)) is not None
 
 
 def match_device_read_route(
@@ -819,27 +881,22 @@ def match_device_operation_candidate_route(
         # 전달 receipt가 변조됐더라도 자연어 update matcher로 다시 내려가
         # 장비 명령을 재실행하지 않는다. 상세 형식은 handler에서 fail-closed한다.
         return DEVICE_OPERATION_DELIVERY_ACTION
-    if (
-        isinstance(operation_action, dict)
-        and operation_action
-        == {"name": DEVICE_DIAGNOSTIC_FOLLOWUP_PROBE_ACTION}
-    ):
-        # Slack의 기존 knowledge 위치는 bounded thread 문구가 아니라 API
-        # 프로세스의 실제 `(tenant, channel, thread)` snapshot 존재 여부를
-        # 확인했다. 이 typed probe만 context start hint 없이 같은 조회를 연다.
-        return "device_diagnostic_followup"
+    if operation_action is not None:
+        # 다른 버튼이나 전달 확인의 본문에는 과거 장비 명령이 남아 있을 수 있다.
+        if operation_action == {"name": DEVICE_DIAGNOSTIC_FOLLOWUP_PROBE_ACTION}:
+            return "device_diagnostic_followup"
+        return None
 
     question = request.question
     if _is_device_scanner_abi_patch_intent(question):
         # 다른 장비 mutation과 섞인 문장도 일부 실행하지 않도록 가장 먼저
         # 전용 route에 격리하고 exact parser에서 전체 문장을 거부한다.
         return DEVICE_SCANNER_ABI_PATCH_ROUTE
-    is_voice_change = _is_device_voice_change_request(question)
-    if (
-        _is_device_voice_catalog_request(question)
-        and not is_voice_change
-    ):
-        # catalog는 장비에 명령을 보내지 않는 전역 목록이라 target이 없어도 된다.
+    # 완결된 명령에 포함된 '장비명'과 '패치' 같은 단어가 다른 작업의 힌트가
+    # 되거나 이전 진단 결과가 새 장비 지시를 덮어쓰지 않도록 먼저 확정한다.
+    if parsed := _parse_device_command(question):
+        return parsed[0]
+    if _is_device_voice_catalog_request(question):
         return "device_voice_catalog"
     structured_device_name = _extract_device_name_scope(question)
     diagnostic_device_name = (
@@ -862,7 +919,7 @@ def match_device_operation_candidate_route(
         or structured_device_name
     )
 
-    if is_voice_change:
+    if _is_device_voice_change_request(question):
         # 기존 Slack은 음성 변경을 LED read assistant보다 먼저 처리했다.
         # 혼합 문장도 local mutation으로 새지 않고 operations가 소유한다.
         return "device_voice_change"

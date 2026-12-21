@@ -8,6 +8,7 @@ from typing import Any
 
 from pymysql import MySQLError
 
+from boxer_company.assistant.agent.skills import SUMMARY_TOOLS
 from boxer_company.assistant.contracts import (
     CompanyAssistantResult,
     build_message_result,
@@ -17,7 +18,12 @@ from boxer_company.config.deployment import get_timezone_label
 from boxer_company.integrations import box_db
 from boxer_company.recordings.context import RequestScopedRecordingsContext
 
-SUMMARY_TOOLS = frozenset({"video_count", "recorded_on_date", "last_recorded_at"})
+
+def load_barcode_summary(barcode: str, start: date | None, end: date | None) -> dict[str, Any]:
+    """슬랙과 웹 모두 같은 현지 날짜 경계로 전체 기간 또는 날짜별 집계를 한 번 읽는다."""
+    if start is None:
+        return box_db._load_recordings_timeline_summary_by_barcode(barcode)
+    return box_db._dated_recordings_summary(barcode, start.isoformat(), end.isoformat() if end else None)
 
 
 @dataclass(slots=True)
@@ -41,13 +47,7 @@ class RecordingSummary:
             # 같은 턴에서 다음 도구가 같은 집계를 요청해도 실패한 DB 요청을 반복하지 않는다.
             self._cache[key] = None
             try:
-                self._cache[key] = (
-                    box_db._dated_recordings_summary(
-                        barcode, start.isoformat(), end.isoformat() if end else None
-                    )
-                    if start
-                    else box_db._load_recordings_timeline_summary_by_barcode(barcode)
-                )
+                self._cache[key] = load_barcode_summary(barcode, start, end)
             except (MySQLError, OSError, RuntimeError, ValueError):
                 pass
         data = self._cache[key]

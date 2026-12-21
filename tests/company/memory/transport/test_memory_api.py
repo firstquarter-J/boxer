@@ -170,6 +170,8 @@ def test_history_context_removal_does_not_bypass_original_retrieval_binding():
 
 
 def test_management_has_operation_capability_and_never_fakes_save():
+    # 삭제 여부를 물었을 때는 관리 작업에 진입하지 않는다.
+    assert service().manage(domain(question="기억 mem_example 삭제해줘?", routeGroup="operations")) is None
     http = client(service())
     response = http.post("/internal/v1/assistant/turns", headers=headers(),
                          json=payload(question="내 기억 보여줘", routeGroup="operations"))

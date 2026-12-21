@@ -3,7 +3,6 @@ from __future__ import annotations
 # 녹화 실패 read 분류와 follow-up scope 해석은 transport와 같은 정본을 쓴다.
 from boxer_company.assistant.routing.read import (
     AssistantRequestScopeMismatch,
-    _extract_device_name_scope,
     _is_failure_scope_followup,
     _has_recording_failure_analysis_hints,
     _is_recording_failure_analysis_request,
@@ -12,14 +11,11 @@ from boxer_company.assistant.routing.read import (
     _metadata_text,
     _recording_failure_context_text as _context_text,
     _resolve_recording_failure_barcode as _resolve_barcode,
-    _resolve_recording_failure_hospital_room as _resolve_hospital_room,
-    _resolve_recording_failure_log_date as _resolve_log_date,
     resolve_assistant_request_scope,
     window_assistant_context_entries,
 )
 
 from dataclasses import replace
-from datetime import date
 import logging
 import re
 from typing import Any, Callable, Mapping
@@ -40,7 +36,11 @@ from boxer_company.assistant.contracts import (
     CompanyAssistantRequest,
     CompanyAssistantResult,
 )
-from boxer_company.recordings.analysis_scope import InterpretedAnalysisScope
+from boxer_company.recordings.analysis_scope import (
+    InterpretedAnalysisScope,
+    legacy_analysis_day,
+    resolve_daily_log_targets,
+)
 from boxer_company.recordings.context import (
     RecordingsContextBarcodeMismatch,
     RequestScopedRecordingsContext,
@@ -56,10 +56,6 @@ from boxer_company.recordings.barcode_log import (
     _analyze_barcode_log_errors,
     _analyze_barcode_log_phase1_window,
     _build_phase2_scope_request_message,
-)
-from boxer_company.integrations.box_db import (
-    _lookup_device_contexts_by_barcode_on_date,
-    _lookup_device_contexts_by_hospital_room,
 )
 from boxer_company.recordings.failure_analysis import (
     _build_recording_failure_analysis_evidence,
@@ -97,12 +93,12 @@ class RecordingFailureAssistantRoute:
         self._get_s3_client = get_s3_client
         self._composer = composer
         self._s3_query_enabled = (
-            bool(s.S3_QUERY_ENABLED)
+            cs.is_s3_query_enabled()
             if s3_query_enabled is None
             else bool(s3_query_enabled)
         )
         self._db_configured = (
-            bool(s.DB_HOST and s.DB_USERNAME and s.DB_PASSWORD and s.DB_DATABASE)
+            cs.has_db_connection_settings()
             if db_configured is None
             else bool(db_configured)
         )
@@ -114,27 +110,15 @@ class RecordingFailureAssistantRoute:
     def handle(
         self,
         request: CompanyAssistantRequest,
-    ) -> CompanyAssistantResult | None:
-        return self._handle(request)
-
-    def answer_interpreted_analysis(
-        self,
-        request: CompanyAssistantRequest,
-        barcode: str,
-        target_date: date | None,
-    ) -> CompanyAssistantResult | None:
-        return self._handle(request, InterpretedAnalysisScope(barcode, target_date))
-
-    def _handle(
-        self,
-        request: CompanyAssistantRequest,
+        *,
         interpreted: InterpretedAnalysisScope | None = None,
     ) -> CompanyAssistantResult | None:
-        question = request.question
+        """스킬 실행 시 서버가 검증한 범위를 쓴다. 구버전 직접 요청만 원문에서 분류한다."""
         try:
             scope = resolve_assistant_request_scope(request)
         except AssistantRequestScopeMismatch as mismatch:
             return build_scope_mismatch_result(mismatch)
+        followup_context: str | None = None
         if interpreted is not None:
             prepared = interpreted.prepare_request(
                 request, scope, route=self.name,
@@ -143,26 +127,22 @@ class RecordingFailureAssistantRoute:
             if isinstance(prepared, CompanyAssistantResult):
                 return prepared
             request = prepared
-        context_text = _context_text(request)
-        barcode = _resolve_barcode(request)
-        hospital_name, room_name = _resolve_hospital_room(request)
-        direct_match = interpreted is not None or _is_recording_failure_analysis_request(
-            question,
-            barcode,
-        )
-        explicit_followup = _metadata_bool(
-            request,
-            "is_failure_phase2_scope_followup",
-            "isFailurePhase2ScopeFollowup",
-        ) or _metadata_followup_kind(request) == "recording_failure"
-        contextual_followup = bool(
-            barcode
-            and hospital_name
-            and room_name
-            and _has_recording_failure_analysis_hints(context_text)
-        )
-        if not (direct_match or explicit_followup or contextual_followup):
-            return None
+            barcode = interpreted.barcode
+        else:
+            # 구버전 요청은 녹화 실패 질문이나 해당 질문에 대한 2차 범위 입력만 받는다.
+            barcode = _resolve_barcode(request)
+            if not _is_recording_failure_analysis_request(request.question, barcode):
+                followup_context = _context_text(request)
+                explicit_followup = _metadata_bool(
+                    request,
+                    "is_failure_phase2_scope_followup",
+                    "isFailurePhase2ScopeFollowup",
+                ) or _metadata_followup_kind(request) == "recording_failure"
+                if not explicit_followup and not (
+                    barcode and scope.hospital_name and scope.room_name
+                    and _has_recording_failure_analysis_hints(followup_context)
+                ):
+                    return None
 
         try:
             self._recordings.validate_barcode(barcode)
@@ -186,7 +166,7 @@ class RecordingFailureAssistantRoute:
 
         try:
             log_date, has_requested_date = (
-                interpreted.log_date() if interpreted is not None else _resolve_log_date(request)
+                interpreted.log_date() if interpreted is not None else legacy_analysis_day(request, scope, allow_metadata=True)
             )
         except ValueError as exc:
             return _result(
@@ -204,15 +184,14 @@ class RecordingFailureAssistantRoute:
                 fallback_reason="explicit_date_required",
             )
 
-        is_followup = _is_failure_scope_followup(
+        if followup_context is not None and not _is_failure_scope_followup(
             request,
             barcode=barcode,
-            hospital_name=hospital_name,
-            room_name=room_name,
+            hospital_name=scope.hospital_name,
+            room_name=scope.room_name,
             has_requested_date=has_requested_date,
-            context_text=context_text,
-        )
-        if not (direct_match or is_followup):
+            context_text=followup_context,
+        ):
             return None
 
         try:
@@ -221,8 +200,9 @@ class RecordingFailureAssistantRoute:
                 barcode=barcode or "",
                 log_date=log_date,
                 has_requested_date=has_requested_date,
-                hospital_name=hospital_name,
-                room_name=room_name,
+                device_name=scope.device_name,
+                hospital_name=scope.hospital_name,
+                room_name=scope.room_name,
             )
         except ValueError as exc:
             return _result(
@@ -261,132 +241,54 @@ class RecordingFailureAssistantRoute:
         barcode: str,
         log_date: str,
         has_requested_date: bool,
+        device_name: str | None,
         hospital_name: str | None,
         room_name: str | None,
     ) -> CompanyAssistantResult:
-        recordings_context = self._recordings.get(
-            requested_barcode=barcode,
-        )
-        summary = recordings_context.get("summary") or {}
-        recording_count = int(summary.get("recordingCount") or 0)
-        has_device_mapping = self._recordings.has_device_mapping(
-            recordings_context
-        )
-        direct_device_name = _resolve_device_name(request)
         used_manual_scope = False
         used_recordings_scope = False
-        analysis_mode = "phase1_window"
-        result_text = ""
-        log_analysis_payload: dict[str, Any] | None = None
-
         if has_requested_date:
-            direct_device_contexts = (
-                [
-                    {
-                        "deviceName": direct_device_name,
-                        "hospitalName": hospital_name,
-                        "roomName": room_name,
-                    }
-                ]
-                if direct_device_name
-                else []
+            targets = resolve_daily_log_targets(
+                self._recordings,
+                barcode=barcode,
+                log_date=log_date,
+                device_name=device_name,
+                hospital_name=hospital_name,
+                room_name=room_name,
             )
-            if direct_device_contexts:
-                # 지정 장비가 있으면 recordings 매핑이 없는 첫 진료도 해당 장비 로그로 본다.
-                used_manual_scope = True
-                analysis_mode = "error_device_scope"
-                result_text, log_analysis_payload = _analyze_barcode_log_errors(
-                    self._get_s3_client(),
-                    barcode,
-                    log_date,
-                    recordings_context=recordings_context,
-                    device_contexts=direct_device_contexts,
-                    include_live_enrichment=(
-                        self._live_enrichment_enabled
-                    ),
+            if reason := targets.missing_reason:
+                return _scope_result(
+                    barcode, reason,
+                    fallback_reason="scope_not_found" if targets.is_explicit else "scope_required",
                 )
-            elif recording_count <= 0 or not has_device_mapping:
-                if not hospital_name or not room_name:
-                    auto_device_contexts = (
-                        _lookup_device_contexts_by_barcode_on_date(
-                            barcode,
-                            log_date,
-                        )
-                        if recording_count > 0
-                        else []
-                    )
-                    if auto_device_contexts:
-                        used_recordings_scope = True
-                        analysis_mode = "error_recordings_scope"
-                        result_text, log_analysis_payload = (
-                            _analyze_barcode_log_errors(
-                                self._get_s3_client(),
-                                barcode,
-                                log_date,
-                                recordings_context=recordings_context,
-                                device_contexts=auto_device_contexts,
-                                include_live_enrichment=(
-                                    self._live_enrichment_enabled
-                                ),
-                            )
-                        )
-                    else:
-                        return _scope_result(
-                            barcode,
-                            "recordings 장비 매핑이 없어 2차 입력이 필요해",
-                            fallback_reason="scope_required",
-                        )
-                else:
-                    manual_device_contexts = (
-                        _lookup_device_contexts_by_hospital_room(
-                            hospital_name,
-                            room_name,
-                        )
-                    )
-                    if not manual_device_contexts:
-                        return _scope_result(
-                            barcode,
-                            (
-                                "입력한 병원명/병실명으로 장비를 찾지 못했어. "
-                                "MDA 표시 이름과 정확히 일치하게 입력해줘"
-                            ),
-                            fallback_reason="scope_not_found",
-                        )
-
-                    used_manual_scope = True
-                    analysis_mode = "error_manual_scope"
-                    result_text, log_analysis_payload = _analyze_barcode_log_errors(
-                        self._get_s3_client(),
-                        barcode,
-                        log_date,
-                        recordings_context=recordings_context,
-                        device_contexts=manual_device_contexts,
-                        include_live_enrichment=(
-                            self._live_enrichment_enabled
-                        ),
-                    )
-            else:
-                analysis_mode = "error"
-                result_text, log_analysis_payload = _analyze_barcode_log_errors(
-                    self._get_s3_client(),
-                    barcode,
-                    log_date,
-                    recordings_context=recordings_context,
-                    include_live_enrichment=(
-                        self._live_enrichment_enabled
-                    ),
-                )
+            # 기존 분석 근거의 구분은 유지하고 로그와 DB의 실제 조회 범위는 공통 대상에서 결정한다.
+            used_manual_scope = targets.is_explicit
+            used_recordings_scope = targets.source == "recordings"
+            analysis_mode = {
+                "device": "error_device_scope",
+                "room": "error_manual_scope",
+                "recordings": "error_recordings_scope",
+                "barcode": "error",
+            }[targets.source]
+            recordings_context = targets.recordings
+            _, log_analysis_payload = _analyze_barcode_log_errors(
+                self._get_s3_client(),
+                barcode,
+                log_date,
+                recordings_context=recordings_context,
+                device_contexts=targets.devices,
+                allow_hospital_expansion=not targets.is_explicit,
+                include_live_enrichment=self._live_enrichment_enabled,
+            )
         else:
-            result_text, log_analysis_payload = (
-                _analyze_barcode_log_phase1_window(
-                    self._get_s3_client(),
-                    barcode,
-                    recordings_context=recordings_context,
-                    max_days=cs.LOG_PHASE1_MAX_DAYS,
-                    include_live_enrichment=(
-                        self._live_enrichment_enabled
-                    ),
-                )
+            analysis_mode = "phase1_window"
+            recordings_context = self._recordings.get(requested_barcode=barcode)
+            result_text, log_analysis_payload = _analyze_barcode_log_phase1_window(
+                self._get_s3_client(),
+                barcode,
+                recordings_context=recordings_context,
+                max_days=cs.LOG_PHASE1_MAX_DAYS,
+                include_live_enrichment=self._live_enrichment_enabled,
             )
             if "• 2차 조회를 위해 아래 3가지를 같이 입력해줘:" in result_text:
                 return _result(
@@ -427,10 +329,8 @@ class RecordingFailureAssistantRoute:
             request_payload["usedRecordingsScopeFallback"] = (
                 used_recordings_scope
             )
-        self._recordings.attach_to_evidence(
-            failure_evidence,
-            recordings_context,
-        )
+        if recordings_context is not None:
+            self._recordings.attach_to_evidence(failure_evidence, recordings_context)
         fallback_text = slack_mrkdwn_to_commonmark(
             _render_recording_failure_analysis_fallback(failure_evidence)
         )
@@ -463,16 +363,6 @@ class RecordingFailureAssistantRoute:
                 for message in composed.messages
             ),
         )
-
-
-def _resolve_device_name(
-    request: CompanyAssistantRequest,
-) -> str | None:
-    return _metadata_text(
-        request,
-        "device_name",
-        "deviceName",
-    ) or _extract_device_name_scope(request.question)
 
 
 def _selector_text(request: CompanyAssistantRequest) -> str:

@@ -81,6 +81,10 @@ def render_company_assistant_result(
         for source in result.sources
         if _is_safe_http_uri(str(source.uri or ""))
     )
+    # 요청자 메시지와 링크는 모두 한 번 확인한 동일한 DM으로만 전달한다.
+    dm_channel = None
+    if any(message.delivery_scope == "requester" for message in result.messages):
+        dm_channel = _open_requester_dm(client, actor_id, logger)
     for index, message in enumerate(result.messages):
         text = _commonmark_to_slack(
             message.body,
@@ -92,7 +96,7 @@ def render_company_assistant_result(
         if message.delivery_scope == "requester":
             if _send_requester_dm(
                 client=client,
-                actor_id=actor_id,
+                dm_channel=dm_channel,
                 text=text,
                 logger=logger,
             ):
@@ -103,7 +107,7 @@ def render_company_assistant_result(
                 link_text = _render_private_link(link)
                 if link_text and _send_requester_dm(
                     client=client,
-                    actor_id=actor_id,
+                    dm_channel=dm_channel,
                     text=link_text,
                     logger=logger,
                 ):
@@ -140,9 +144,8 @@ def _send_report_file_dm(
     try:
         file = result.files[0]
         validate_report_file(file)
-        response = client.conversations_open(users=[actor_id])
-        dm_channel = str(((response or {}).get("channel") or {}).get("id") or "")
-        if not re.fullmatch(r"D[A-Z0-9]+", dm_channel):
+        dm_channel = _open_requester_dm(client, actor_id, logger)
+        if not dm_channel:
             return False
         # API가 만든 bytes만 전달하며 서버 파일 경로·외부 URL은 열지 않는다.
         uploaded = client.files_upload_v2(
@@ -195,12 +198,13 @@ def render_device_file_download_delivery(
     ):
         raise ValueError("device download delivery manifest is invalid")
 
+    dm_channel = _open_requester_dm(client, actor_id, logger)
     dm_sent = True
     for message in private_messages:
         summary = _commonmark_to_slack(message.body)
         if not _send_requester_dm(
             client=client,
-            actor_id=actor_id,
+            dm_channel=dm_channel,
             text=summary,
             logger=logger,
         ):
@@ -212,7 +216,7 @@ def render_device_file_download_delivery(
             link_text = _render_device_file_download_link(link, context)
             if link_text is None or not _send_requester_dm(
                 client=client,
-                actor_id=actor_id,
+                dm_channel=dm_channel,
                 text=link_text,
                 logger=logger,
             ):
@@ -319,34 +323,47 @@ def _append_source_section(
     return f"{normalized}\n\n{section}"
 
 
+def _open_requester_dm(
+    client: Any | None, actor_id: str | None, logger: logging.Logger,
+) -> str | None:
+    """요청자 한 명과 연 DM만 허용한다. 응답이 불완전하면 다른 채널로 우회하지 않는다."""
+    if client is None or not actor_id:
+        return None
+    try:
+        response = client.conversations_open(users=[actor_id])
+        channel = response.get("channel") or {}
+        channel_id = channel.get("id")
+        if (
+            response.get("ok") is True
+            and isinstance(channel_id, str)
+            and re.fullmatch(r"D[A-Z0-9]+", channel_id)
+        ):
+            return channel_id
+    except Exception as exc:  # noqa: BLE001 - DM 열기에 실패하면 공개 채널로 전환하지 않는다.
+        logger.warning("Failed to open requester DM error_type=%s", type(exc).__name__)
+    return None
+
+
 def _send_requester_dm(
     *,
     client: Any | None,
-    actor_id: str | None,
+    dm_channel: str | None,
     text: str,
     logger: logging.Logger,
 ) -> bool:
-    if client is None or not actor_id or not text:
-        logger.warning("Skipped requester-only assistant message without Slack DM target")
+    """Slack이 성공을 확인한 메시지만 발송 건수와 다운로드 기록에 반영한다."""
+    if client is None or not dm_channel or not text:
         return False
     try:
-        response = client.conversations_open(users=[actor_id])
-        dm_channel = str(((response or {}).get("channel") or {}).get("id") or "").strip()
-        if not dm_channel:
-            return False
-        client.chat_postMessage(
+        sent = client.chat_postMessage(
             channel=dm_channel,
             text=text,
             unfurl_links=False,
             unfurl_media=False,
         )
-        return True
-    except Exception as exc:
-        logger.warning(
-            "Failed to send requester-only assistant message user=%s error_type=%s",
-            actor_id,
-            type(exc).__name__,
-        )
+        return bool(sent and sent.get("ok") is True)
+    except Exception as exc:  # noqa: BLE001 - 링크를 포함할 수 있는 예외는 숨기고 전송 실패만 반환한다.
+        logger.warning("Failed to send requester DM error_type=%s", type(exc).__name__)
         return False
 
 

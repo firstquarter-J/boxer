@@ -1,74 +1,29 @@
 from __future__ import annotations
 
-# 파일 실행은 provider-free 정본과 실행에 필요한 scope parser만 소비한다.
-from boxer_company.assistant.routing.files import (
-    _BARCODE_PATTERN,
-    _explicit_device_names,
-    _extract_multiline_file_location,
-    _first_metadata_text,
-    _has_explicit_file_room_label,
-    _request_file_hospital_room,
-    _request_log_hospital_room,
-    _should_recover_device_files,
-    _should_download_device_files,
-    _single_request_barcode,
-    is_device_file_download_delivery_receipt,
-)
-from boxer_company.assistant.routing.operations import (
-    match_device_file_operation_route,
-)
-from boxer_company.assistant.routing.read import (
-    _extract_log_date_with_presence,
-)
-
-from collections import OrderedDict
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
-from datetime import datetime
 import json
 import logging
 import re
-import threading
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass
+from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
 
-from boxer.core import settings as s
 from boxer.retrieval.connectors.s3 import _build_s3_client
-from boxer_company.config import settings as cs
 from boxer_company.assistant.commonmark import slack_mrkdwn_to_commonmark
 from boxer_company.assistant.contracts import (
-    build_message_result,
     AssistantLink,
     AssistantMessage,
     CompanyAssistantRequest,
     CompanyAssistantResult,
-    resolve_request_channel_id,
     SourceReference,
+    build_message_result,
+    resolve_request_channel_id,
 )
-from boxer_company.integrations.box_db import (
-    _load_recordings_context_by_barcode,
-    _lookup_device_contexts_by_barcode,
-    _lookup_device_contexts_by_barcode_on_date,
-    _lookup_device_contexts_by_hospital_room,
-)
-from boxer_company.devices.files import (
-    _build_device_file_download_config_message,
-    _build_device_file_probe_config_message,
-    _build_device_file_recovery_config_message,
-    _build_device_file_scope_request_message,
-    _locate_barcode_file_candidates,
-    _should_probe_device_files,
-    _should_render_compact_device_file_list,
-    _should_render_compact_file_id_result,
-)
-from boxer_company.devices.log_upload import (
-    _check_and_request_device_log_upload,
-)
-from boxer_company.integrations.mda import (
-    _is_mda_graphql_configured,
-    is_mda_device_ssh_configured,
-    _create_mda_activity_log,
-    _send_mda_device_command,
+from boxer_company.assistant.routing.files import (
+    DeviceFileCommand,
+    resolve_file_command,
+    resolve_file_operation,
 )
 from boxer_company.assistant.transport_contracts import (
     DEVICE_FILE_DOWNLOAD_BARCODE_REQUIRED_ROUTE,
@@ -79,14 +34,35 @@ from boxer_company.assistant.transport_contracts import (
     DEVICE_LOG_UPLOAD_ROUTE,
     TRUSTED_MDA_RECOVERY_SCOPE_METADATA_KEY,
     build_trusted_mda_recovery_scope_metadata,
-    needs_device_file_operation_context,
-    resolve_device_file_operation_scope,
 )
-
+from boxer_company.config import settings as cs
+from boxer_company.devices.files import (
+    _build_device_file_download_config_message,
+    _build_device_file_probe_config_message,
+    _build_device_file_recovery_config_message,
+    _build_device_file_scope_request_message,
+    _locate_barcode_file_candidates,
+    _should_render_compact_device_file_list,
+)
+from boxer_company.devices.log_upload import (
+    _check_and_request_device_log_upload,
+)
+from boxer_company.devices.routes.delivery import DeliveryReceipts, delivery_actor_name
+from boxer_company.integrations.box_db import (
+    _load_recordings_context_by_barcode,
+    _lookup_device_contexts_by_barcode,
+    _lookup_device_contexts_by_barcode_on_date,
+    _lookup_device_contexts_by_hospital_room,
+)
+from boxer_company.integrations.mda import (
+    _create_mda_activity_log,
+    _is_mda_graphql_configured,
+    _send_mda_device_command,
+    is_mda_device_ssh_configured,
+)
 
 _SLACK_LINK_PATTERN = re.compile(r"<(https?://[^|>\s]+)\|([^>\n]+)>")
 _MAX_PRIVATE_LINK_URI_CHARS = 16_384
-_MAX_DOWNLOAD_DELIVERY_STATES = 1_024
 
 
 FileLookup = Callable[..., tuple[str, dict[str, Any]]]
@@ -100,19 +76,6 @@ HospitalRoomDeviceLoader = Callable[
     [str, str],
     list[dict[str, Any]],
 ]
-
-
-def _s3_query_enabled() -> bool:
-    return bool(s.S3_QUERY_ENABLED)
-
-
-def _db_configured() -> bool:
-    return bool(
-        s.DB_HOST
-        and s.DB_USERNAME
-        and s.DB_PASSWORD
-        and s.DB_DATABASE
-    )
 
 
 def _download_configured() -> bool:
@@ -163,8 +126,8 @@ class DeviceFileOperationsRouteDeps:
         _send_mda_device_command
     )
     create_activity_log: ActivityLog = _create_mda_activity_log
-    s3_query_enabled: Callable[[], bool] = _s3_query_enabled
-    db_configured: Callable[[], bool] = _db_configured
+    s3_query_enabled: Callable[[], bool] = cs.is_s3_query_enabled
+    db_configured: Callable[[], bool] = cs.has_db_connection_settings
     mda_configured: Callable[[], bool] = _is_mda_graphql_configured
     device_runtime_configured: Callable[[], bool] = (
         is_mda_device_ssh_configured
@@ -197,26 +160,24 @@ class DeviceFileOperationsAssistantRoute:
     ) -> None:
         self._deps = deps or DeviceFileOperationsRouteDeps()
         self._logger = logger or logging.getLogger(__name__)
-        # presigned URL은 초기 응답에만 담고 receipt는 URL 없는 manifest를
-        # 돌려준다. 같은 request ID의 중복 ack가 activity를 다시 쓰지
-        # 않도록 완료 결과만 작은 process-local cache로 유지한다.
-        self._delivery_lock = threading.Lock()
-        self._completed_deliveries: OrderedDict[
-            str,
-            CompanyAssistantResult,
-        ] = OrderedDict()
-        self._delivery_in_flight: set[str] = set()
+        self._receipts = DeliveryReceipts(DEVICE_FILE_DOWNLOAD_ROUTE, "download_delivery_receipt")
 
     def handle(
         self,
         request: CompanyAssistantRequest,
     ) -> CompanyAssistantResult | None:
-        route = match_device_file_operation_route(request)
-        if route is None:
+        command = resolve_file_operation(request)
+        if command is None:
             return None
+        route = command.route
         try:
-            if is_device_file_download_delivery_receipt(request):
+            if command.is_receipt:
                 return self._handle_download_delivery_receipt(request)
+            if not command.matches_scope(request):
+                return build_message_result(
+                    route=route, outcome="needs_input", fallback_reason="device_scope_required",
+                    body="요청 대상이 전달된 정보와 달라. 바코드와 장비 또는 병실을 다시 확인해줘.",
+                )
             if route == DEVICE_FILE_DOWNLOAD_BARCODE_REQUIRED_ROUTE:
                 return build_message_result(
                     route=route,
@@ -229,8 +190,8 @@ class DeviceFileOperationsAssistantRoute:
                     fallback_reason="barcode_scope_required",
                 )
             if route == DEVICE_LOG_UPLOAD_ROUTE:
-                return self._handle_log_upload(request)
-            return self._handle_file_operation(request, route=route)
+                return self._handle_log_upload(request, command)
+            return self._handle_file_operation(request, command=command)
         except ValueError as exc:
             self._log_failure(request, route, exc)
             return build_message_result(
@@ -257,9 +218,10 @@ class DeviceFileOperationsAssistantRoute:
             )
 
     def _handle_log_upload(
-        self,
-        request: CompanyAssistantRequest,
+        self, request: CompanyAssistantRequest, command: DeviceFileCommand,
     ) -> CompanyAssistantResult:
+        # 장비명에 든 날짜를 잘못 해석하지 않고, 날짜 오류는 외부 조회 전에 거부한다.
+        log_date, has_requested_date = command.resolve_day(request)
         if not self._deps.s3_query_enabled():
             return build_message_result(
                 route=DEVICE_LOG_UPLOAD_ROUTE,
@@ -267,9 +229,9 @@ class DeviceFileOperationsAssistantRoute:
                 body="장비 로그 업로드 확인을 위해 S3_QUERY_ENABLED=true가 필요해",
                 fallback_reason="s3_not_configured",
             )
-        device_name = _single_explicit_device_name(request.question)
+        device_name = command.device_name
         if device_name is None:
-            hospital_name, room_name = _request_log_hospital_room(request)
+            hospital_name, room_name = command.hospital_name, command.room_name
             if hospital_name and room_name:
                 contexts = _dedupe_device_contexts(
                     self._deps.hospital_room_device_loader(
@@ -295,7 +257,6 @@ class DeviceFileOperationsAssistantRoute:
                 body="로그를 확인할 장비명을 하나만 입력해줘",
                 fallback_reason="device_scope_required",
             )
-        log_date, has_requested_date = _extract_log_upload_date(request)
 
         def dispatch(device: str, command: str) -> dict[str, Any]:
             # Slack 로컬과 같은 MDA helper로 장비 업로드 명령을 보낸다.
@@ -320,32 +281,18 @@ class DeviceFileOperationsAssistantRoute:
         self,
         request: CompanyAssistantRequest,
         *,
-        route: str,
+        command: DeviceFileCommand,
     ) -> CompanyAssistantResult:
-        config_result = self._file_config_result(route, request.question)
+        route = command.route
+        probe_remote = command.probe_remote
+        config_result = self._file_config_result(route, probe_remote)
         if config_result is not None:
             return config_result
 
-        question = request.question
-        multiline_location = _extract_multiline_file_location(question)
-        if multiline_location is not None:
-            hospital_name, room_name, date_question = multiline_location
-            explicit_device = None
-        else:
-            hospital_name, room_name = _request_file_hospital_room(request)
-            date_question = question
-            device_question = question
-            # 병실 이름에 포함된 A-2 같은 식별자를 장비로 해석하지 않는다.
-            for location_name in (hospital_name, room_name):
-                if location_name:
-                    device_question = re.sub(
-                        rf"(?<![\w-]){re.escape(location_name)}(?![\w-])",
-                        " ",
-                        device_question,
-                    )
-            explicit_device = _single_explicit_device_name(device_question)
-
-        log_date, has_requested_date = _extract_log_date_with_presence(date_question)
+        # 실행 대상과 날짜는 명령 전체를 검증할 때 분리한 값만 사용한다.
+        hospital_name, room_name = command.hospital_name, command.room_name
+        explicit_device = command.device_name
+        log_date, has_requested_date = command.resolve_day(request)
         if not has_requested_date:
             return build_message_result(
                 route=route,
@@ -356,7 +303,7 @@ class DeviceFileOperationsAssistantRoute:
                 ),
                 fallback_reason="date_required",
             )
-        barcode = _single_request_barcode(request)
+        barcode = command.barcode
         if barcode is None:
             return build_message_result(
                 route=route,
@@ -369,9 +316,8 @@ class DeviceFileOperationsAssistantRoute:
         has_exact_scope = bool(hospital_name and room_name) or explicit_device is not None
         device_contexts: list[dict[str, Any]] | None
         if hospital_name and room_name:
-            device_contexts = self._deps.hospital_room_device_loader(
-                hospital_name,
-                room_name,
+            device_contexts = _dedupe_device_contexts(
+                self._deps.hospital_room_device_loader(hospital_name, room_name)
             )
             if explicit_device is not None:
                 # 위치와 장비를 함께 명시하면 지정 병실에 연결된 장비만 사용한다.
@@ -381,6 +327,14 @@ class DeviceFileOperationsAssistantRoute:
                     for context in device_contexts
                     if str(context.get("deviceName") or "").casefold() == requested_device
                 ]
+            # 바코드만 지정한 병원 확장 검색과 달리 병실 지정은 대상 장비가 한 대여야 한다.
+            if len(device_contexts) > 1:
+                return build_message_result(
+                    route=route,
+                    outcome="needs_input",
+                    body="병원과 병실에 연결된 장비가 여러 대라 장비명이 필요해",
+                    fallback_reason="device_scope_ambiguous",
+                )
             if not device_contexts:
                 return build_message_result(
                     route=route,
@@ -397,22 +351,6 @@ class DeviceFileOperationsAssistantRoute:
                     ),
                     fallback_reason="device_scope_required",
                 )
-        elif (
-            multiline_location is not None
-            or room_name
-            or _has_explicit_file_room_label(question)
-        ):
-            return build_message_result(
-                route=route,
-                outcome="needs_input",
-                body=slack_mrkdwn_to_commonmark(
-                    _build_device_file_scope_request_message(
-                        barcode,
-                        "검색할 병원명과 병실명을 함께 입력해줘",
-                    )
-                ),
-                fallback_reason="device_scope_required",
-            )
         elif explicit_device is not None:
             device_contexts = [
                 {
@@ -475,19 +413,16 @@ class DeviceFileOperationsAssistantRoute:
             recordings_context=recordings_context,
             device_contexts=device_contexts,
             allow_hospital_expansion=not has_exact_scope,
-            probe_remote_files=_should_probe_device_files(question),
+            probe_remote_files=probe_remote,
             download_remote_files=download,
             recover_remote_files=recovery,
-            compact_file_list=_should_render_compact_device_file_list(
-                question
+            compact_file_list=(
+                route == DEVICE_FILE_LOOKUP_ROUTE and probe_remote
+                and _should_render_compact_device_file_list(request.question)
             ),
-            compact_file_id=_should_render_compact_file_id_result(question),
-            compact_download=_should_download_device_files(
-                question
-            ),
-            compact_recovery=_should_recover_device_files(
-                question
-            ),
+            compact_file_id=not probe_remote,
+            compact_download=download,
+            compact_recovery=recovery,
             # API는 실패한 SSH probe를 이유로 tunnel을 다시 열지 않고,
             # 최초 open 뒤 poll도 조회만 수행한다.
             retry_remote_probe=False,
@@ -550,65 +485,29 @@ class DeviceFileOperationsAssistantRoute:
         self,
         request: CompanyAssistantRequest,
     ) -> CompanyAssistantResult:
-        request_id = str(request.request_id or "").strip()
-        with self._delivery_lock:
-            completed = self._completed_deliveries.get(request_id)
-            if completed is not None:
-                # Slack/API transport가 수동으로 같은 ack를 다시 보내도 MDA
-                # activity는 다시 만들지 않고 이미 확정한 결과만 돌려준다.
-                self._completed_deliveries.move_to_end(request_id)
-                return completed
-            if request_id in self._delivery_in_flight:
-                return build_message_result(
-                    route=DEVICE_FILE_DOWNLOAD_ROUTE,
-                    outcome="failed",
-                    body="다운로드 전달 내역을 확정하고 있어",
-                    fallback_reason="download_delivery_receipt_in_progress",
-                )
-            self._delivery_in_flight.add(request_id)
-
         delivery = _download_delivery_from_receipt(request)
         if delivery is None:
-            with self._delivery_lock:
-                self._delivery_in_flight.discard(request_id)
             return build_message_result(
                 route=DEVICE_FILE_DOWNLOAD_ROUTE,
                 outcome="denied",
-                body="다운로드 전달 내역 형식이 올바르지 않아",
+                body="다운로드 요청과 전달 내역을 확인해줘",
                 fallback_reason="download_delivery_receipt_invalid",
             )
-        try:
+
+        def record() -> CompanyAssistantResult:
+            records = list(delivery.records)
             activity_count = self._log_download_activities(
-                request,
-                barcode=delivery.barcode,
-                log_date=delivery.log_date,
-                records=list(delivery.records),
+                request, barcode=delivery.barcode, log_date=delivery.log_date, records=records,
             )
-            result = _download_delivered_result(
+            return _download_delivered_result(
                 barcode=delivery.barcode,
                 log_date=delivery.log_date,
-                records=list(delivery.records),
+                records=records,
                 activity_logged=activity_count > 0,
                 used_expanded_scope=delivery.used_expanded_scope,
             )
-        except Exception:
-            with self._delivery_lock:
-                self._delivery_in_flight.discard(request_id)
-            raise
 
-        with self._delivery_lock:
-            # completed 저장과 in-flight 해제를 한 critical section으로
-            # 묶어 동시 ack가 사이에 들어와 activity를 중복 생성하지
-            # 않게 한다.
-            self._completed_deliveries[request_id] = result
-            self._completed_deliveries.move_to_end(request_id)
-            self._delivery_in_flight.discard(request_id)
-            while (
-                len(self._completed_deliveries)
-                > _MAX_DOWNLOAD_DELIVERY_STATES
-            ):
-                self._completed_deliveries.popitem(last=False)
-        return result
+        return self._receipts.record_once(request, asdict(delivery), record)
 
     def _log_download_activities(
         self,
@@ -630,7 +529,7 @@ class DeviceFileOperationsAssistantRoute:
                         log_date=log_date,
                         question=request.question,
                         user_id=str(request.actor_id or "").strip(),
-                        user_name=_request_actor_name(request),
+                        user_name=delivery_actor_name(request),
                         channel_id=resolve_request_channel_id(request),
                         thread_ts=request.conversation_id,
                     )
@@ -649,7 +548,7 @@ class DeviceFileOperationsAssistantRoute:
     def _file_config_result(
         self,
         route: str,
-        question: str,
+        probe_remote: bool,
     ) -> CompanyAssistantResult | None:
         if not self._deps.s3_query_enabled():
             return build_message_result(
@@ -671,10 +570,7 @@ class DeviceFileOperationsAssistantRoute:
                 ),
                 fallback_reason="db_not_configured",
             )
-        if (
-            _should_probe_device_files(question)
-            and not self._deps.device_runtime_configured()
-        ):
+        if probe_remote and not self._deps.device_runtime_configured():
             return build_message_result(
                 route=route,
                 outcome="failed",
@@ -1151,18 +1047,41 @@ def _download_delivery_from_receipt(
     used_expanded_scope = raw_delivery.get("used_expanded_scope")
     raw_records = raw_delivery.get("records")
     if (
-        _BARCODE_PATTERN.fullmatch(barcode) is None
+        cs.BARCODE_PATTERN.fullmatch(barcode) is None
         or not _is_valid_delivery_date(log_date)
         or type(used_expanded_scope) is not bool
         or not isinstance(raw_records, (list, tuple))
         or not raw_records
     ):
         return None
+    # API 재시작으로 최초 응답이 사라져도 원래 다운로드 명령과 대상을 대조한다.
+    # 장비나 파일을 재조회하지 않고 같은 요청자의 범위 안에서만 확인한다.
+    command = resolve_file_command(request)
+    if (
+        command is None or command.route != DEVICE_FILE_DOWNLOAD_ROUTE
+        or not command.matches_scope(request) or command.barcode != barcode
+    ):
+        return None
+    try:
+        if command.resolve_day(request) != (log_date, True):
+            return None
+    except ValueError:
+        return None
+
+    if (command.device_name or command.hospital_name) and used_expanded_scope:
+        return None
     records: list[dict[str, Any]] = []
     for raw_record in raw_records:
         normalized = _normalize_delivery_record(raw_record)
         if normalized is None:
             return None
+        for expected, field in (
+            (command.device_name, "deviceName"),
+            (command.hospital_name, "hospitalName"),
+            (command.room_name, "roomName"),
+        ):
+            if expected and normalized[field].casefold() != expected.casefold():
+                return None
         records.append(normalized)
     return _DeviceFileDownloadDelivery(
         barcode=barcode,
@@ -1346,7 +1265,7 @@ def _normalize_trusted_mda_recovery_scope(
     room_name = " ".join(
         str(raw_scope.get("roomName") or "").split()
     ).strip()
-    if not _BARCODE_PATTERN.fullmatch(barcode):
+    if not cs.BARCODE_PATTERN.fullmatch(barcode):
         return None
     try:
         datetime.strptime(log_date, "%Y-%m-%d")
@@ -1369,34 +1288,6 @@ def _normalize_trusted_mda_recovery_scope(
         "hospitalName": hospital_name,
         "roomName": room_name,
     }
-
-
-def _request_actor_name(request: CompanyAssistantRequest) -> str | None:
-    return _first_metadata_text(
-        request,
-        "actor_name",
-        "actorName",
-        "user_name",
-        "userName",
-    )
-
-
-def _extract_log_upload_date(
-    request: CompanyAssistantRequest,
-) -> tuple[str, bool]:
-    # `2층1-1진료실` 같은 room 식별자가 단축 날짜로 오인되지 않도록
-    # 이미 확정한 병원/병실 scope만 제거한 뒤 기존 날짜 parser를 쓴다.
-    date_question = request.question
-    hospital_name, room_name = _request_log_hospital_room(request)
-    for scope_value in (hospital_name, room_name):
-        if scope_value:
-            date_question = date_question.replace(scope_value, " ")
-    return _extract_log_date_with_presence(date_question)
-
-
-def _single_explicit_device_name(question: str) -> str | None:
-    values = _explicit_device_names(question)
-    return next(iter(values.values()), None)
 
 
 def _dedupe_device_contexts(
@@ -1427,6 +1318,4 @@ __all__ = [
     "DeviceFileOperationsAssistantRoute",
     "DeviceFileOperationsRouteDeps",
     "build_trusted_mda_recovery_scope_metadata",
-    "needs_device_file_operation_context",
-    "resolve_device_file_operation_scope",
 ]

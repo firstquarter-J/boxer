@@ -68,6 +68,16 @@ def validate_traceparent(
     return normalized
 
 
+def can_probe_device(principal: CallerPrincipal) -> bool:
+    """명령 없이 장비 상태를 읽을 수 있는 호출자인지 서버 등록 권한으로 판단한다."""
+    return _matches_scope(_DEVICE_PROBE_CAPABILITY, principal.capabilities)
+
+
+def can_execute_operation(principal: CallerPrincipal) -> bool:
+    """일반 질문에서 이전 작업의 진단 결과를 읽을 때도 같은 작업 권한을 요구한다."""
+    return _matches_scope(_OPERATION_EXECUTE_CAPABILITY, principal.capabilities)
+
+
 def authorize_turn(
     principal: CallerPrincipal,
     turn: AssistantTurnInput,
@@ -85,20 +95,14 @@ def authorize_turn(
         principal.capabilities,
     ):
         _raise_not_allowed(request_id)
-    if route_group == "device_detail" and any(
-        not _matches_scope(capability, principal.capabilities)
-        for capability in (
-            _DEVICE_PROBE_CAPABILITY,
-            _DEVICE_SSH_OPEN_CAPABILITY,
-        )
+    if route_group == "device_detail" and (
+        not can_probe_device(principal)
+        or not _matches_scope(_DEVICE_SSH_OPEN_CAPABILITY, principal.capabilities)
     ):
         # 이 assistant turn 하나가 MDA/SSH probe와 필요 시 tunnel open까지
         # 수행하므로 두 장비 권한을 모두 가진 caller만 진입시킨다.
         _raise_not_allowed(request_id)
-    if route_group == "operations" and not _matches_scope(
-        _OPERATION_EXECUTE_CAPABILITY,
-        principal.capabilities,
-    ):
+    if route_group == "operations" and not can_execute_operation(principal):
         # 작업 stage는 조회 capability로 우회할 수 없고,
         # mutation 실행을 명시적으로 허용한 caller만 받는다.
         _raise_not_allowed(request_id)
@@ -197,6 +201,7 @@ def _raise_not_allowed(request_id: str | None) -> None:
 __all__ = [
     "authorize_automation_transport",
     "authorize_turn",
+    "can_probe_device",
     "validate_request_id",
     "validate_traceparent",
 ]

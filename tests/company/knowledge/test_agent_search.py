@@ -9,7 +9,7 @@ from boxer_company.knowledge.agent_search import search_operating_knowledge
 
 
 class AgentKnowledgeSearchTests(TestCase):
-    def _answer(self, question: str, *, topic: str | None = None) -> str:
+    def _answer(self, question: str, *, topic: str = "playbook") -> str:
         result = search_operating_knowledge(question, topic=topic)
         self.assertEqual(result.route, "notion_playbook_qa")
         self.assertEqual(result.outcome, "answered")
@@ -37,7 +37,7 @@ class AgentKnowledgeSearchTests(TestCase):
     def test_korean_scan_policy_has_version_source_and_sql_error_alternative(
         self,
     ) -> None:
-        text = self._answer("핑크 바코드인데 왜 녹화가 진행된 건가요?")
+        text = self._answer("핑크 바코드인데 왜 녹화가 진행된 건가요?", topic="barcode_validation")
         self.assertIn("v2.11.317", text)
         self.assertIn("NOT_REGISTERED", text)
         self.assertIn("조회 오류", text)
@@ -48,7 +48,7 @@ class AgentKnowledgeSearchTests(TestCase):
         self.page.assert_not_called()
 
     def test_sync_cursor_does_not_establish_a_completed_period(self) -> None:
-        text = self._answer("cfg1_barcode_sync_date가 뜻하는 건?")
+        text = self._answer("cfg1_barcode_sync_date가 뜻하는 건?", topic="barcode_sync")
         self.assertIn("증분 조회의 시작일", text)
         self.assertIn("0시", text)
         self.assertIn("확정할 수 없어", text)
@@ -115,7 +115,7 @@ class AgentKnowledgeSearchTests(TestCase):
                 "온도계 token=sample-for-test",
             ],
         }
-        text = self._answer("온도계가 작동하지 않아")
+        text = self._answer("NOT_REGISTERED와 무관한 온도계 문서를 찾아줘")
         self.assertEqual(text, "온도계\n조치: 온도계 전원 확인")
 
     def test_unknown_topic_or_dump_request_cannot_trigger_search(self) -> None:

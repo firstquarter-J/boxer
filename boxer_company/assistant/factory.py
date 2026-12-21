@@ -3,7 +3,8 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from boxer import AnswerEngine
 from boxer.core import settings as core_settings
@@ -20,69 +21,62 @@ from boxer_company.assistant.answer_composer import (
     CompanyEvidenceAnswerComposerDeps,
 )
 from boxer_company.assistant.contracts import (
-    build_message_result,
     CompanyAssistantRequest,
     CompanyAssistantResult,
-)
-from boxer_company.devices.routes.detail import (
-    DeviceDetailAssistantRoute,
-    DeviceDbDetailAssistantRoute,
-)
-from boxer_company.automation.update_route import DailyAutoUpdateControl
-from boxer_company.devices.routes.alert_action import (
-    DeviceHealthAlertActionRouteDeps,
-)
-from boxer_company.assistant.freeform_prompt import (
-    build_company_freeform_system_prompt,
+    build_message_result,
 )
 from boxer_company.assistant.freeform_runtime import (
     build_company_freeform_route,
     build_company_team_fun_route,
 )
+from boxer_company.assistant.help_route import (
+    UsageHelpAssistantRoute,
+)
 from boxer_company.assistant.knowledge_routes import (
     CompanyReadOnlyKnowledgeRouteDeps,
     build_company_read_only_knowledge_routes,
 )
-from boxer_company.assistant.natural_language_read import NATURAL_LANGUAGE_READ_TIMEOUT_SEC
-from boxer_company.knowledge.workspace_route import (
-    CompanyNotionAssistantRouteDeps,
-)
-from boxer_company.recordings.reports.weekly_route import (
-    WeeklyRecordingsSummaryAssistantRoute,
+from boxer_company.assistant.natural_language_read import (
+    NATURAL_LANGUAGE_READ_TIMEOUT_SEC,
 )
 from boxer_company.assistant.operations import (
     build_company_operation_routes,
 )
-from boxer_company.assistant.runtime import (
-    CompanyAssistantRuntime,
-    CompanyAssistantRuntimeDeps,
-)
-from boxer_company.team.fun_route import (
-    CompanyDailyFortuneAssistantRoute,
-    CompanyLlmHealthAssistantRoute,
-)
-from boxer_company.assistant.help_route import (
-    UsageHelpAssistantRoute,
-)
-from boxer_company.config import settings as company_settings
-from boxer_company.knowledge.playbooks import _select_notion_references
 from boxer_company.assistant.routing.operations import (
     _extract_device_name_for_diagnostic_freeform,
     _has_device_diagnostic_start_hint,
     _is_device_diagnostic_freeform_request,
-    _select_device_diagnostic_followup_command_keys,
 )
 from boxer_company.assistant.routing.read import (
-    match_barcode_evidence_freeform_route,
     match_barcode_log_route,
     match_barcode_query_route,
     match_device_read_route,
     match_recording_failure_route,
 )
+from boxer_company.assistant.runtime import (
+    CompanyAssistantRuntime,
+    CompanyAssistantRuntimeDeps,
+)
+from boxer_company.automation.update_route import DailyAutoUpdateControl
+from boxer_company.config import settings as company_settings
+from boxer_company.devices.routes.alert_action import (
+    DeviceHealthAlertActionRouteDeps,
+)
+from boxer_company.devices.routes.detail import (
+    DeviceDbDetailAssistantRoute,
+    DeviceDetailAssistantRoute,
+)
 from boxer_company.integrations.box_db import (
     _load_recordings_context_by_barcode,
 )
-
+from boxer_company.knowledge.playbooks import _select_notion_references
+from boxer_company.recordings.reports.weekly_route import (
+    WeeklyRecordingsSummaryAssistantRoute,
+)
+from boxer_company.team.fun_route import (
+    CompanyDailyFortuneAssistantRoute,
+    CompanyLlmHealthAssistantRoute,
+)
 
 DiagnosticSnapshotLoader = Callable[
     [CompanyAssistantRequest],
@@ -92,28 +86,38 @@ DiagnosticSnapshotLoader = Callable[
 _RESOURCE_UNSET = object()
 
 
-def _unavailable_diagnostic_snapshot(
+def _question_diagnostic_snapshot(
     request: CompanyAssistantRequest,
 ) -> dict[str, Any] | None:
-    del request
-    # 프로세스 메모리 snapshot은 adapter 프로세스 경계를 넘지 않는다.
-    return None
+    # API가 승인한 질문만 같은 조직, 채널과 스레드에서 보관한 결과를 읽는다.
+    # 기존 knowledge 경로는 명시적으로 loader를 제공한 경우에만 읽을 수 있다.
+    if request.metadata.get("route_group") != "question" or not request.metadata.get("channel_id"):
+        return None
+    from boxer_company.devices.diagnostics import analysis
+
+    return analysis._load_device_diagnostic_snapshot(
+        workspace_id=request.tenant_id, channel_id=request.metadata["channel_id"],
+        thread_ts=request.conversation_id,
+    )
 
 
 def _guard_read_only_request(
     request: CompanyAssistantRequest,
 ) -> CompanyAssistantResult | None:
-    barcode_route = match_barcode_query_route(request)
     route_group = str(
         request.metadata.get("route_group") or ""
     ).strip()
+    if route_group == "question":
+        # API가 명시 작업을 제외했다. 이 경로는 전용 읽기 목록만 실행하며
+        # 진단 단어가 있다는 이유로 일반 질문을 다시 분류하지 않는다.
+        return None
     if route_group == "operations":
         # operations transport는 별도 execute capability를 통과한 뒤
         # 이 runtime에 진입하므로 read-only guard의 차단 대상이 아니다.
         return None
     if (
         route_group in {"", "barcode"}
-        and barcode_route in {
+        and match_barcode_query_route(request) in {
             "barcode_pink_classification_reason",
             "barcode_validation_status",
         }
@@ -333,77 +337,20 @@ def create_company_assistant_runtime(
         logger=app_logger,
     )
 
-    # 별도 API 프로세스는 Slack 프로세스의 메모리 snapshot을 공유하지
-    # 못하므로 명시적인 repository가 주입되기 전에는 unavailable이다.
-    load_snapshot = (
-        diagnostic_snapshot_loader
-        if diagnostic_snapshot_loader is not None
-        else _unavailable_diagnostic_snapshot
+    load_snapshot = diagnostic_snapshot_loader or _question_diagnostic_snapshot
+
+    # 문서 조회 정책은 모든 요청에서 같다. 녹화 캐시를 사용하는 실행기만 매번 조립한다.
+    knowledge_deps = CompanyReadOnlyKnowledgeRouteDeps(
+        load_diagnostic_snapshot=load_snapshot,
+        db_configured=company_settings.has_db_connection_settings,
+        barcode_should_handle=lambda _: provider_ready(),
+        timeout_message=timeout_message,
+        include_barcode_evidence=core_settings.LLM_SYNTHESIS_ENABLED and provider in {"claude", "ollama"},
     )
 
-    def should_handle_barcode_evidence(
-        request: CompanyAssistantRequest,
-    ) -> bool:
-        # Slack rollout의 pure matcher를 API에서도 다시 적용한다. 신뢰된
-        # service caller가 routeGroup=knowledge를 직접 보내더라도 일반 대화,
-        # PII, mutation, 기존 전용 route를 마지막 LLM route가 흡수하지 않는다.
-        if (
-            match_barcode_evidence_freeform_route(request)
-            != "barcode_evidence_freeform"
-        ):
-            return False
-        # live 진단은 SSH open을 유발할 수 있어 read-only HTTP turn이
-        # 자유질문으로 흡수하지 않고 후속 action 경계로 넘긴다.
-        if _select_device_diagnostic_followup_command_keys(
-            request.question
-        ):
-            return False
-        device_name = _extract_device_name_for_diagnostic_freeform(
-            request.question
-        )
-        if _is_device_diagnostic_freeform_request(
-            request.question,
-            device_name=device_name,
-        ):
-            return False
-        if (
-            not core_settings.LLM_SYNTHESIS_ENABLED
-            or provider not in {"claude", "ollama"}
-        ):
-            return False
-        return provider_ready()
-
-    def build_knowledge_routes(
-        recordings: Any,
-        composer: Any,
-    ) -> tuple[Any, ...]:
+    def build_knowledge_routes(recordings: Any, composer: Any) -> tuple[Any, ...]:
         return build_company_read_only_knowledge_routes(
-            recordings,
-            composer,
-            CompanyReadOnlyKnowledgeRouteDeps(
-                load_diagnostic_snapshot=load_snapshot,
-                db_configured=lambda: bool(
-                    core_settings.DB_HOST
-                    and core_settings.DB_USERNAME
-                    and core_settings.DB_PASSWORD
-                    and core_settings.DB_DATABASE
-                ),
-                barcode_should_handle=(
-                    should_handle_barcode_evidence
-                ),
-                build_barcode_system_prompt=(
-                    lambda request, context_text: (
-                        build_company_freeform_system_prompt(
-                            request.question,
-                            context_text,
-                        )
-                    )
-                ),
-                timeout_message=timeout_message,
-                include_barcode_evidence=provider
-                in {"claude", "ollama"},
-            ),
-            logger=app_logger,
+            recordings, composer, knowledge_deps, logger=app_logger,
         )
 
     return CompanyAssistantRuntime(
@@ -416,21 +363,7 @@ def create_company_assistant_runtime(
             get_s3_client=get_s3_client,
             recordings_loader=_load_recordings_context_by_barcode,
             notion_reference_loader=_select_notion_references,
-            s3_query_enabled=lambda: core_settings.S3_QUERY_ENABLED,
-            db_configured=lambda: bool(
-                core_settings.DB_HOST
-                and core_settings.DB_USERNAME
-                and core_settings.DB_PASSWORD
-                and core_settings.DB_DATABASE
-            ),
             timeout_message=timeout_message,
-            notion_route_deps=CompanyNotionAssistantRouteDeps(
-                answer_engine=answer_engine,
-                synthesis_enabled=(
-                    core_settings.LLM_SYNTHESIS_ENABLED
-                ),
-                provider_ready=provider_ready,
-            ),
             request_guard=_guard_read_only_request,
             # 명시적인 device_detail stage에서는 full 보강 route가 먼저
             # 처리하고, stage가 없는 기존 API 요청은 뒤의 DB-only route로
@@ -448,23 +381,21 @@ def create_company_assistant_runtime(
             ),
             # 기존 운영 도메인 함수를 채널 중립 route로 조립하고,
             # API가 operations stage를 명시했을 때만 실행한다.
-            operation_routes=(
-                *build_company_operation_routes(
-                    investigation=(
-                        BarcodeInvestigationRoute(read_agent, get_s3_client) if read_agent else None
-                    ),
-                    context_max_chars=(
-                        company_settings.THREAD_PLAYBOOK_LEARNING_MAX_THREAD_CHARS
-                    ),
-                    claude_client=claude_client,
-                    answer_composer=operation_answer_composer,
-                    timeout_message=timeout_message,
-                    logger=app_logger,
-                    device_health_alert_action_deps=(
-                        device_health_alert_action_deps
-                    ),
-                    daily_auto_update_control=daily_auto_update_control,
+            operation_routes=build_company_operation_routes(
+                investigation=(
+                    BarcodeInvestigationRoute(read_agent, get_s3_client) if read_agent else None
                 ),
+                context_max_chars=(
+                    company_settings.THREAD_PLAYBOOK_LEARNING_MAX_THREAD_CHARS
+                ),
+                claude_client=claude_client,
+                answer_composer=operation_answer_composer,
+                timeout_message=timeout_message,
+                logger=app_logger,
+                device_health_alert_action_deps=(
+                    device_health_alert_action_deps
+                ),
+                daily_auto_update_control=daily_auto_update_control,
             ),
             freeform_routes=(
                 # 사용법은 LLM·외부 provider보다 먼저 고정 응답해

@@ -1,4 +1,4 @@
-"""영상 알림 후속 질문의 의도와 DB 대조용 범위를 provider 없이 해석한다."""
+"""영상 품질 진단 명령과 DB 대조용 범위를 provider 없이 검증한다."""
 
 from __future__ import annotations
 
@@ -6,7 +6,9 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
+
+from boxer_company.assistant.routing.common import COMMAND_SUFFIX
 
 RECORDING_MEDIA_DIAGNOSIS_ROUTE = "recording_media_diagnosis"
 _BARCODE = re.compile(r"(?<!\d)(\d{11})(?!\d)")
@@ -36,44 +38,33 @@ _ALERT = re.compile(
     r"녹화\s*(?:파일\s*)?영상\s*이상|영상\s*디코딩\s*실패|recording_media_quality_issue",
     re.IGNORECASE,
 )
-_MEDIA = re.compile(
-    r"영상|녹화|동영상|비디오|디코딩|\b(?:video|decode|decoding)\b", re.IGNORECASE
-)
-_QUESTION = re.compile(
-    r"왜|원인|이상|문제|오류|실패|정상|분석|검사|확인|점검|어떤|무슨|뭐가|어디|\b(?:inspect|analy[sz]e|error|fail|corrupt)\b",
+# 식별자와 날짜만 제외하고 전체 명령 형식을 확인한다. 알림 밖에서는 일반
+# 영상 조회를 재검사로 바꾸지 않도록 품질 항목과 대상을 모두 요구한다.
+_TARGET_FIELD = re.compile(
+    rf"{_NOTIFICATION.pattern}|{_FILE.pattern}[`'\"]?"
+    rf"|(?:바코드\s*[:=]?\s*)?{_BARCODE.pattern}"
+    rf"|(?:장비(?:명)?\s*[:=]?\s*)?{_DEVICE.pattern}",
     re.IGNORECASE,
 )
-_FOLLOWUP = re.compile(
+# 슬랙에서 식별자만 코드로 표시한 경우와 명령 전체를 인용한 경우를 구분한다.
+_INLINE_FIELD = re.compile(rf"`({_TARGET_FIELD.pattern}|{_DATE.pattern})`", re.IGNORECASE)
+_VIDEO = r"(?:(?:녹화\s*)?(?:동?영상|비디오|video)|녹화)(?:에|의|이|을)?"
+_INSPECTION = r"(?:확인|재?검사|분석|점검|진단)"
+_DIAGNOSIS_COMMAND = re.compile(
+    rf"(?:이\s*)?(?:{_VIDEO}\s*"
+    r"(?:(?:왜|어떤|무슨)\s*)?(?:품질|디코딩|프레임|손상|깨짐|끊김|정지|멈춤|단색|이상|문제|오류)"
+    r"|디코딩)\s*(?:(?:오류|실패|문제|이상)\s*)?"
+    rf"(?:(?:원인\s*)?(?:{_INSPECTION}|알려){COMMAND_SUFFIX}"
+    r"|(?:(?:이|가)?\s*있어|야|이야)?[?？])",
+    re.IGNORECASE,
+)
+_ALERT_FOLLOWUP = re.compile(
     r"(?:(?:이거|이것|이\s*알림|그럼|그래서)\s*)?"
-    r"(?:왜(?:\s*(?:그래|이래|그런\s*거야))?|"
+    rf"(?:(?:이\s*)?{_VIDEO}\s*{_INSPECTION}{COMMAND_SUFFIX}|"
+    r"왜(?:\s*(?:그래|이래|그런\s*거야))?|"
     r"(?:어떤|무슨|뭐가)\s*(?:문제|이상)(?:인지|야|이야|가\s*있어)?(?:\s*(?:확인|분석)(?:해줘|해))?|"
     r"원인(?:이\s*뭐야|\s*확인해줘|\s*분석해줘)?)"
     r"[?？!！.\s]*$"
-)
-_OTHER_OPERATION = re.compile(
-    r"다운로드|복구|복원|삭제|업데이트|재부팅|전원|장비\s*상태|캡처보드|음성.*(?:변경|바꿔)|문자.*(?:보내|발송)|로그(?!인)|\b(?:download|delete|restore|update|reboot|log|led|pm2)\b",
-    re.IGNORECASE,
-)
-_LIST_REQUEST = re.compile(
-    r"개수|목록|리스트|몇\s*(?:개|건)|길이|녹화\s*날짜|촬영\s*날짜|언제"
-)
-_ISSUE_INTENT = re.compile(
-    r"디코딩|이상|문제|오류|실패|손상|깨짐|끊김|정지|멈춤|단색|누락"
-)
-_QUALITY_INTENT = re.compile(
-    r"디코딩|프레임|손상|깨짐|끊김|정지|멈춤|단색|이상|문제|오류"
-)
-_UPLOAD_INTENT = re.compile(r"업로드|업로더|녹화.*(?:없|안\s*(?:됐|돼|되)|실패)")
-_DECODE_INTENT = re.compile(r"디코딩|프레임|손상|깨짐|끊김|정지|멈춤|단색")
-_DOCUMENT_INTENT = re.compile(
-    r"문서|매뉴얼|플레이북|사용법|구현|소스\s*코드|\b(?:playbook|manual)\b",
-    re.IGNORECASE,
-)
-_AGGREGATE_INTENT = re.compile(
-    r"추이|추세|집계|통계|평균|증감|증가율|감소율|건수|횟수|몇\s*(?:건|개)|개수|목록|리스트"
-)
-_NUMERIC_COMPARISON = re.compile(
-    r"\d[\d,]*(?:\.\d+)?\s*(?:%|건|개|회|초|분|시간|일|주|개월|달|년)?\s*(?:이상|이하|초과|미만)"
 )
 
 
@@ -108,25 +99,23 @@ class RecordingMediaDiagnosisScope:
         }
 
 
+def _diagnosis_command_scope(question: str) -> Literal["explicit", "alert"] | None:
+    """현재 요청 전체를 검증한다. 인용, 취소와 방법 설명에는 재검사를 시작하지 않는다."""
+    text = " ".join(str(question or "").split())
+    if _ALERT_FOLLOWUP.fullmatch(text):
+        return "alert"
+
+    # 여기서는 식별자의 유무만 확인한다. 서로 다른 대상이나 날짜를 함께 보낸
+    # 경우에도 전용 범위 검증이 원문을 다시 읽고 실행 전에 되물을 수 있어야 한다.
+    body, targets = _TARGET_FIELD.subn(" ", _INLINE_FIELD.sub(r"\1", text))
+    if not _DIAGNOSIS_COMMAND.fullmatch(" ".join(_DATE.sub(" ", body).split())):
+        return None
+    return "explicit" if targets else "alert"
+
+
 def needs_recording_media_diagnosis_context(question: str) -> bool:
-    """현재 질문이 검사 의도를 가질 때만 bounded 알림 스레드를 요청한다."""
-    text = str(question or "")
-    # 수치 비교의 '이상'은 품질 이상이 아니다. 집계와 추이는 기존 조회가 소유한다.
-    quality_text = _NUMERIC_COMPARISON.sub(" ", text)
-    if _AGGREGATE_INTENT.search(text):
-        return False
-    if _NUMERIC_COMPARISON.search(text) and not _QUALITY_INTENT.search(quality_text):
-        return False
-    if _DOCUMENT_INTENT.search(text):
-        return False
-    if _UPLOAD_INTENT.search(text) and not _DECODE_INTENT.search(text):
-        return False
-    if _LIST_REQUEST.search(text) and not _ISSUE_INTENT.search(quality_text):
-        return False
-    return not _OTHER_OPERATION.search(text) and bool(
-        (_MEDIA.search(text) and _QUESTION.search(quality_text))
-        or _FOLLOWUP.fullmatch(text.strip())
-    )
+    """명령에 대상이 빠진 경우에만 알림 스레드에서 조회 범위를 찾는다."""
+    return _diagnosis_command_scope(question) == "alert"
 
 
 def _alert_texts(request: _Request) -> tuple[str, ...]:
@@ -147,15 +136,8 @@ def is_recording_media_alert_text(text: str) -> bool:
 def match_recording_media_diagnosis_route(request: _Request) -> str | None:
     if request.metadata.get("route_group") != "operations":
         return None
-    question = str(request.question or "")
-    if not needs_recording_media_diagnosis_context(question):
-        return None
-    # 일반 영상 조회나 업로드 실패는 기존 barcode/failure route에 남긴다.
-    explicit_quality = bool(
-        _MEDIA.search(question)
-        and _QUALITY_INTENT.search(_NUMERIC_COMPARISON.sub(" ", question))
-    )
-    if not explicit_quality and not _alert_texts(request):
+    source = _diagnosis_command_scope(request.question)
+    if source is None or (source == "alert" and not _alert_texts(request)):
         return None
     return RECORDING_MEDIA_DIAGNOSIS_ROUTE
 

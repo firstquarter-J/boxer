@@ -1,35 +1,53 @@
 from __future__ import annotations
 
-# 구조화 실행은 provider-free 정본이 확정한 파싱 결과만 소비한다.
-from boxer_company.assistant.routing.read import (
-    AssistantRequestScopeMismatch,
-    _StructuredQueryMatch,
-    _build_structured_query_match,
-    _is_weekly_recordings_report_request,
-)
-
 import logging
-from typing import Callable
+from collections.abc import Callable
+from dataclasses import replace
 
 import pymysql
-from boxer_company.config.settings import BARCODE_PATTERN
+
+from boxer_company.assistant.commonmark import slack_mrkdwn_to_commonmark
 from boxer_company.assistant.contracts import (
-    build_message_result,
     CompanyAssistantRequest,
     CompanyAssistantResult,
+    build_message_result,
 )
-from boxer_company.assistant.commonmark import slack_mrkdwn_to_commonmark
+from boxer_company.assistant.natural_language_read import (
+    _ALL_RECORDINGS,
+    _RECORDING_CUE,
+    _REFERENCE_CUE,
+    _clean_message,
+)
+from boxer_company.assistant.routing.common import same_actor_messages
+from boxer_company.assistant.routing.read import (
+    _DEVICE_TERM,
+    AssistantRequestScopeMismatch,
+    _build_structured_query_match,
+    _extract_leading_hospital_scope,
+    _is_weekly_recordings_report_request,
+    _StructuredQueryMatch,
+    has_recording_status_filter,
+    has_structured_location_filter,
+)
 from boxer_company.assistant.scope_guard import (
     build_scope_mismatch_result,
 )
+from boxer_company.assistant.structured_read import (
+    _MEDIA_FILTER,
+    STRUCTURED_SCOPE_PROMPTS,
+    build_selected_query_match,
+)
+from boxer_company.config.settings import BARCODE_PATTERN
 from boxer_company.integrations.box_db import (
     _query_devices_by_filters,
-    _query_hospitals_by_filters,
     _query_hospital_rooms_by_filters,
+    _query_hospitals_by_filters,
     _query_recordings_by_filters,
     _query_recordings_count_by_barcode,
     _query_ultrasound_captures_by_filters,
 )
+
+
 class StructuredAssistantRoute:
     name = "structured"
 
@@ -63,9 +81,37 @@ class StructuredAssistantRoute:
             return build_scope_mismatch_result(mismatch)
         if matched is None:
             return None
-        return self.answer_matched(request, matched)
+        # 구버전의 날짜, 병원별 조회도 처리하지 못하는 장비나 성공 여부를 버리지 않는다.
+        if matched.route in {"recordings_filter", "ultrasound_captures_filter"} and (
+            matched.device_name or matched.device_seq is not None
+            or _DEVICE_TERM.search(request.question) or has_recording_status_filter(request.question)
+        ):
+            return build_message_result(
+                route=matched.route, outcome="needs_input", fallback_reason="unsupported_structured_scope",
+                body="장비 조건과 녹화, 업로드의 성공 여부를 빼고 다시 물어봐줘.",
+            )
+        return self._answer_matched(request, matched)
 
-    def answer_matched(
+    def answer_selected(
+        self, request: CompanyAssistantRequest, skill: str,
+    ) -> CompanyAssistantResult | None:
+        """모델이 고른 조회 종류와 원문의 조건을 검증하고 해당 DB 조회 한 개만 실행한다."""
+        # 링크나 슬랙 식별자는 모델에 전달되지 않으므로 그 안의 값도 조회 조건으로 쓰지 않는다.
+        request = replace(request, question=_clean_message(request.question))
+        try:
+            matched = build_selected_query_match(request, skill)
+        except AssistantRequestScopeMismatch as mismatch:
+            return build_scope_mismatch_result(mismatch)
+        if matched is None or _missing_media_target(request, matched):
+            return build_message_result(
+                route="natural_language_read",
+                outcome="needs_input",
+                body=STRUCTURED_SCOPE_PROMPTS.get(skill.partition("_")[0], "조회 조건을 다시 확인해줘."),
+                fallback_reason="unsupported_structured_scope",
+            )
+        return self._answer_matched(request, matched)
+
+    def _answer_matched(
         self,
         request: CompanyAssistantRequest,
         matched: _StructuredQueryMatch,
@@ -228,6 +274,35 @@ class StructuredAssistantRoute:
                 body=retry_error,
                 fallback_reason="query_error",
             )
+
+
+def _missing_media_target(request: CompanyAssistantRequest, matched: _StructuredQueryMatch) -> bool:
+    """대상이나 날짜만 바꾼 후속 질문에서 이전 조회 조건을 조용히 버리지 않는다."""
+    if matched.route not in {"recordings_filter", "ultrasound_captures_filter"}:
+        return False
+    has_target = bool(
+        matched.barcode or matched.hospital_name or matched.room_name
+        or matched.hospital_seq is not None or matched.hospital_room_seq is not None
+    )
+    reference = _REFERENCE_CUE.search(request.question)
+    # 대상을 지정한 독립 질문에는 앞선 조건을 적용하지 않는다.
+    if has_target and not reference and _MEDIA_FILTER.search(request.question):
+        return False
+    if not has_target and reference and not _ALL_RECORDINGS.search(request.question):
+        return True
+    previous = next(same_actor_messages(request), None)
+    if not previous:
+        return False
+    # 이전 발화는 대상 누락을 확인할 때만 쓴다. 과거의 이름이나 번호로 자동 조회하지 않는다.
+    text = _clean_message(previous["text"])
+    # 로그인 실패처럼 무관한 상태는 건너뛰되 식별자나 위치는 기존대로 보호한다.
+    media_context = bool(_RECORDING_CUE.search(text) or _MEDIA_FILTER.search(text))
+    if media_context and has_recording_status_filter(text) and not _ALL_RECORDINGS.search(request.question):
+        return True
+    return not has_target and bool(
+        BARCODE_PATTERN.search(text) or has_structured_location_filter(text, include_device_terms=media_context)
+        or _extract_leading_hospital_scope(text)
+    )
 
 
 def _query_recordings(question: str, matched: _StructuredQueryMatch) -> str:

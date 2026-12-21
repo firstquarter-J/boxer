@@ -116,6 +116,7 @@ def _build_usage_help_response() -> str:
             "• `s3 로그 MB-200 2026-03-06`",
             "• `db 조회 select seq, fullBarcode from recordings limit 3`",
             "• `요청 로그 최근 20`",
+            '• `요청 로그 Hyun`, `요청 로그 "홍길동"` (한글이나 공백이 있는 이름은 큰따옴표 사용)',
             "• `요청 로그 사용자 오늘`",
             "• `요청 로그 라우트 어제`",
             "• `요청 통계 오늘`",

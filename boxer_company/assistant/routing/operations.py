@@ -23,8 +23,6 @@ from boxer_company.assistant.routing.common import (
     _is_recording_failure_analysis_request,
 )
 from boxer_company.assistant.routing.devices import (
-    DEVICE_DIAGNOSTIC_FOLLOWUP_PROBE_ACTION,
-    DEVICE_OPERATION_DELIVERY_ACTION,
     _extract_device_name_for_audio_probe,
     _extract_device_name_for_diagnostic_freeform,
     _extract_device_name_for_diagnostic_start,
@@ -57,11 +55,7 @@ from boxer_company.assistant.routing.files import (
     DEVICE_FILE_DOWNLOAD_BARCODE_REQUIRED_ROUTE,
     _extract_hospital_room_scope_for_log_upload,
     _extract_recording_streaming_restore_month,
-    _is_barcode_device_file_probe_request,
-    _is_device_log_upload_check_request,
     _is_recording_streaming_restore_request,
-    _should_download_device_files,
-    _should_recover_device_files,
     match_device_file_operation_route,
 )
 from boxer_company.assistant.routing.knowledge import (
@@ -198,42 +192,24 @@ def match_company_operation_route(
     """Slack/API가 공유하는 operation 전체 우선순위를 순수하게 판정한다."""
 
     scoped = as_operations_request(request)
-    # 기억 관리도 API operations 권한을 통과하며 현재 질문만으로 분류한다.
-    if scoped.metadata.get("operation_action") is None and parse_memory_command(scoped.question) is not None:
+    # 버튼, 전달 확인과 저장 진단 조회에는 원래 질문이 함께 온다. 해당 작업만
+    # 판정하고, 알 수 없거나 형식이 틀린 경우에도 원문을 새 명령으로 실행하지 않는다.
+    if scoped.metadata.get("operation_action") is not None:
+        return (
+            match_security_review_route(scoped)
+            or match_device_health_alert_action_route(scoped)
+            or match_device_file_operation_route(scoped)
+            or match_device_operation_route(scoped)
+        )
+
+    if parse_memory_command(scoped.question) is not None:
         return MEMORY_MANAGE_ROUTE
-    if (
-        scoped.metadata.get("operation_action") is None
-        and match_request_failure_question(scoped.question)
-    ):
+    if match_request_failure_question(scoped.question):
         return REQUEST_FAILURE_DIAGNOSIS_ROUTE
-    # Slack 보안검토 transport가 만든 typed action은 자연어 mutation
-    # matcher보다 먼저 확정해 probe 본문을 명령으로 오인하지 않게 한다.
-    security_review = match_security_review_route(scoped)
-    if security_review is not None:
-        return security_review
-    # Slack action은 이미 typed target과 명시적 action name을 담으므로
-    # 자연어 mutation guard보다 먼저 질문 비의존 matcher로 확정한다.
-    alert_action = match_device_health_alert_action_route(scoped)
-    if alert_action is not None:
-        return alert_action
     device_action_route = match_device_operation_route(scoped)
-    if device_action_route == DEVICE_OPERATION_DELIVERY_ACTION:
-        # Slack 최종 메시지 성공 뒤 온 typed receipt는 질문 속 학습/admin/file
-        # 표현보다 먼저 잡아 원 장비 명령을 다시 실행하지 않는다.
-        return device_action_route
     if device_action_route == DEVICE_SCANNER_ABI_PATCH_ROUTE:
-        # 스캐너 패치와 학습/admin/file 등 다른 명령을 섞어도 일부만 먼저
-        # 실행하지 않는다. 전용 exact parser가 전체 문장을 fail-closed한다.
+        # 혼합 명령도 스캐너 전용 검사에서 거부해 다른 작업 일부가 실행되지 않게 한다.
         return device_action_route
-    raw_operation_action = scoped.metadata.get("operation_action")
-    if (
-        isinstance(raw_operation_action, dict)
-        and raw_operation_action
-        == {"name": DEVICE_DIAGNOSTIC_FOLLOWUP_PROBE_ACTION}
-    ):
-        # knowledge 위치에서 adapter가 보낸 typed snapshot probe는 질문에
-        # 섞인 다른 자연어 matcher보다 정확한 route를 먼저 확정한다.
-        return "device_diagnostic_followup"
     # 자동화 설정은 장비 mutation·문서 검색보다 먼저 잡되, 실제 변경은
     # 전용 parser가 전체 명령을 검증한 경우에만 API에서 실행한다.
     if parse_daily_auto_update_command(scoped.question) is not None:
@@ -395,7 +371,6 @@ __all__ = [
     "_extract_request_log_query",
     "_extract_s3_request",
     "_has_device_diagnostic_start_hint",
-    "_is_barcode_device_file_probe_request",
     "_is_barcode_pink_classification_reason_request",
     "_is_barcode_validation_status_request",
     "_is_device_agent_update_request",
@@ -407,7 +382,6 @@ __all__ = [
     "_is_device_led_log_analysis_request",
     "_is_device_led_pattern_help_request",
     "_is_device_led_probe_request",
-    "_is_device_log_upload_check_request",
     "_is_device_memory_patch_request",
     "_is_device_pm2_probe_request",
     "_is_device_power_off_request",
@@ -420,9 +394,7 @@ __all__ = [
     "_is_thread_playbook_learning_request",
     "_select_device_diagnostic_followup_command_keys",
     "_should_analyze_app_user_baby_selection",
-    "_should_download_device_files",
     "_should_lookup_barcode",
-    "_should_recover_device_files",
     "as_operations_request",
     "company_operation_legacy_stage",
     "match_company_operation_route",

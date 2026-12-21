@@ -3,7 +3,6 @@ from __future__ import annotations
 from datetime import datetime
 import hashlib
 from importlib import resources
-import re
 import secrets
 import shlex
 import threading
@@ -28,7 +27,7 @@ from boxer_company.integrations.mda import (
 from boxer_company.integrations.ssh import _close_ssh_streams
 from boxer_company.assistant.transport_contracts import (
     DEVICE_SCANNER_ABI_PATCH_ROUTE,
-    _is_device_scanner_abi_patch_intent,
+    scanner_patch_target,
 )
 
 
@@ -36,11 +35,6 @@ _PATCH_ASSET_PACKAGE = "boxer_company.assets"
 _PATCH_ASSET_NAME = "repair-node-hid-abi.sh"
 _PATCH_ASSET_SHA256 = (
     "8c3e4e1faba16cc87b34a97f8b6453d1c64852f0a5844b08a8957f434cf1164c"
-)
-_DEVICE_NAME_PATTERN = re.compile(r"MB2-[A-Z0-9]+", re.IGNORECASE)
-_CANONICAL_PATCH_PATTERN = re.compile(
-    r"^(MB2-[A-Z0-9]+)\s+스캐너\s+패치[.!]?$",
-    re.IGNORECASE,
 )
 _REMOTE_OUTPUT_LIMIT_BYTES = 65_536
 _STATE_POLL_INTERVAL_SEC = 5.0
@@ -80,55 +74,6 @@ class _RemoteOutputTail:
         with self._lock:
             payload = bytes(self._buffer)
         return payload.decode("utf-8", errors="replace")
-
-
-def _normalize_scanner_patch_intent_question(question: str) -> str:
-    """실행 parser도 경량 intent와 같은 mention 제거 규칙을 쓴다."""
-
-    text = re.sub(r"<@[^>]+>", " ", str(question or ""))
-    return " ".join(text.split()).strip()
-
-
-def _normalize_scanner_patch_exact_question(question: str) -> str:
-    """실행 승인용으로 단 하나의 선행 bot mention만 허용한다.
-
-    백틱·따옴표를 지우지 않아 예시나 인용문이 실제 장비
-    mutation 명령으로 바뀌는 것을 막는다.
-    """
-
-    text = re.sub(
-        r"^\s*<@[A-Z0-9]+>\s*",
-        "",
-        str(question or ""),
-        count=1,
-        flags=re.IGNORECASE,
-    )
-    return " ".join(text.split()).strip()
-
-
-def _extract_device_name_for_scanner_abi_patch(
-    question: str,
-) -> str | None:
-    if not _is_device_scanner_abi_patch_intent(question):
-        return None
-    matched = _DEVICE_NAME_PATTERN.search(
-        _normalize_scanner_patch_intent_question(question)
-    )
-    return matched.group(0).upper() if matched else None
-
-
-def _is_device_scanner_abi_patch_request(
-    question: str,
-    device_name: str | None = None,
-) -> bool:
-    matched = _CANONICAL_PATCH_PATTERN.fullmatch(
-        _normalize_scanner_patch_exact_question(question)
-    )
-    if matched is None:
-        return False
-    target = matched.group(1).upper()
-    normalized_device = str(device_name or target).strip().upper()
-    return target == normalized_device
 
 
 def _is_device_scanner_abi_patch_runtime_configured() -> bool:
@@ -681,15 +626,12 @@ def _apply_device_scanner_abi_patch(
 ) -> tuple[str, dict[str, Any]]:
     """정확한 한 장비에서만 불변 스크립트를 한 번 실행한다."""
 
-    matched = _CANONICAL_PATCH_PATTERN.fullmatch(
-        _normalize_scanner_patch_exact_question(question)
-    )
-    if matched is None:
+    target_device = scanner_patch_target(question)
+    if target_device is None:
         raise DeviceScannerAbiPatchError(
             _build_device_scanner_abi_patch_command_message(),
             "device_scanner_abi_patch_command_required",
         )
-    target_device = matched.group(1).upper()
     if str(device_name or target_device).strip().upper() != target_device:
         raise DeviceScannerAbiPatchError(
             _build_device_scanner_abi_patch_command_message(),
@@ -808,9 +750,6 @@ __all__ = [
     "_assess_device_idle",
     "_build_device_scanner_abi_patch_command_message",
     "_build_device_scanner_abi_patch_config_message",
-    "_extract_device_name_for_scanner_abi_patch",
-    "_is_device_scanner_abi_patch_intent",
-    "_is_device_scanner_abi_patch_request",
     "_is_device_scanner_abi_patch_runtime_configured",
     "_load_patch_asset",
 ]

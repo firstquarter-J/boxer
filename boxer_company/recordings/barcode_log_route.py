@@ -3,19 +3,14 @@ from __future__ import annotations
 # 로그 실행은 Slack/API가 공유하는 provider-free 분류·scope 정본을 소비한다.
 from boxer_company.assistant.routing.read import (
     AssistantRequestScopeMismatch,
-    _context_has_log_request,
-    _extract_device_name_scope,
-    _extract_log_date_with_presence,
-    _is_barcode_log_analysis_request,
-    _looks_like_scope_followup,
-    _metadata_followup_kind,
     _resolve_barcode_log_barcode,
+    match_barcode_log_route,
     resolve_assistant_request_scope,
 )
 
-from datetime import date
+from functools import partial
 import logging
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 import pymysql
 from botocore.exceptions import BotoCoreError, ClientError
@@ -37,7 +32,11 @@ from boxer_company.assistant.contracts import (
     CompanyAssistantRequest,
     CompanyAssistantResult,
 )
-from boxer_company.recordings.analysis_scope import InterpretedAnalysisScope
+from boxer_company.recordings.analysis_scope import (
+    InterpretedAnalysisScope,
+    legacy_analysis_day,
+    resolve_daily_log_targets,
+)
 from boxer_company.recordings.context import (
     RecordingsContextBarcodeMismatch,
     RequestScopedRecordingsContext,
@@ -54,13 +53,7 @@ from boxer_company.recordings.barcode_log import (
     _analyze_barcode_log_phase1_window,
     _analyze_barcode_log_scan_events,
     _build_phase2_scope_request_message,
-    _is_error_focused_request,
-    _is_scan_focused_request,
     _is_normal_video_status,
-)
-from boxer_company.integrations.box_db import (
-    _lookup_device_contexts_by_barcode_on_date,
-    _lookup_device_contexts_by_hospital_room,
 )
 from boxer_company.recordings.failure_analysis import (
     _build_cause_line,
@@ -90,16 +83,22 @@ _SUMMARY_BAD_PATTERNS = (
 )
 
 
+# 기존 직접 호출의 오류 분석은 스캔 타임라인까지 보여 주는 응답 계약을 유지한다.
+LogMode = Literal["scan", "errors", "legacy_errors"]
+
+
+def _legacy_log_mode(question: str) -> LogMode:
+    """모델이 선택하기 전의 구버전 요청에서만 날짜별 분석 방식을 구분한다."""
+    lowered = question.lower()
+    if any(key in lowered for key in cs.LOG_ERROR_KEYWORDS) and not any(
+        hint in lowered for hint in cs.SCAN_FOCUSED_HINTS
+    ):
+        return "legacy_errors"
+    return "scan"
+
+
 class PartialResultDeliveryError(RuntimeError):
     """부분 결과 전달 실패를 조회·분석 실패와 구분한다."""
-
-
-def _default_s3_query_enabled() -> bool:
-    return bool(s.S3_QUERY_ENABLED)
-
-
-def _default_db_configured() -> bool:
-    return bool(s.DB_HOST and s.DB_USERNAME and s.DB_PASSWORD and s.DB_DATABASE)
 
 
 class BarcodeLogAssistantRoute:
@@ -113,8 +112,8 @@ class BarcodeLogAssistantRoute:
         get_s3_client: GetS3Client,
         composer: CompanyEvidenceAnswerComposer,
         *,
-        s3_query_enabled: ConfigCheck = _default_s3_query_enabled,
-        db_configured: ConfigCheck = _default_db_configured,
+        s3_query_enabled: ConfigCheck = cs.is_s3_query_enabled,
+        db_configured: ConfigCheck = cs.has_db_connection_settings,
         live_enrichment_enabled: bool = False,
         explicit_date_required: bool = False,
         logger: logging.Logger | None = None,
@@ -128,31 +127,17 @@ class BarcodeLogAssistantRoute:
         self._explicit_date_required = explicit_date_required
         self._logger = logger or logging.getLogger(__name__)
 
-    def handle(
-        self,
-        request: CompanyAssistantRequest,
-    ) -> CompanyAssistantResult | None:
-        return self._handle(request)
-
-    def answer_interpreted_analysis(
-        self,
-        request: CompanyAssistantRequest,
-        barcode: str,
-        target_date: date | None,
-    ) -> CompanyAssistantResult | None:
-        return self._handle(request, interpreted=InterpretedAnalysisScope(barcode, target_date))
-
     def handle_with_progress(
         self,
         request: CompanyAssistantRequest,
         on_partial_result: Callable[[CompanyAssistantResult], None],
     ) -> CompanyAssistantResult | None:
-        return self._handle(
+        return self.handle(
             request,
             on_partial_result=on_partial_result,
         )
 
-    def _handle(
+    def handle(
         self,
         request: CompanyAssistantRequest,
         *,
@@ -163,7 +148,7 @@ class BarcodeLogAssistantRoute:
         ]
         | None = None,
     ) -> CompanyAssistantResult | None:
-        question = request.question
+        """스킬 실행 시 서버가 검증한 범위를 쓴다. 구버전 직접 요청만 원문에서 분류한다."""
         try:
             scope = resolve_assistant_request_scope(request)
         except AssistantRequestScopeMismatch as mismatch:
@@ -176,38 +161,14 @@ class BarcodeLogAssistantRoute:
             if isinstance(prepared, CompanyAssistantResult):
                 return prepared
             request = prepared
-        barcode = scope.barcode or _resolve_barcode_log_barcode(request)
-        hospital_name = scope.hospital_name
-        room_name = scope.room_name
-        has_context_log_request = bool(
-            _context_has_log_request(request)
-            or _metadata_followup_kind(request) == "barcode_log"
-        )
-
-        # 병원/병실/날짜만 다시 입력한 2차 요청은 이전 정규화 문맥에
-        # 로그 요청이 있을 때만 이어서 처리한다.
-        try:
-            _, has_scope_date = _extract_log_date_with_presence(question)
-        except ValueError:
-            has_scope_date = _looks_like_scope_followup(
-                barcode=barcode,
-                hospital_name=hospital_name,
-                room_name=room_name,
-                has_context_log_request=has_context_log_request,
-            )
-        is_scope_followup = bool(
-            barcode
-            and hospital_name
-            and room_name
-            and has_scope_date
-            and has_context_log_request
-        )
-        if not (
-            interpreted is not None
-            or _is_barcode_log_analysis_request(question, barcode)
-            or is_scope_followup
-        ):
-            return None
+            barcode = interpreted.barcode
+            mode: LogMode = "errors" if interpreted.skill == "barcode_log_errors" else "scan"
+        else:
+            # 구버전에서만 직접 요청과 이전 로그 요청의 2차 범위 입력을 구분한다.
+            if match_barcode_log_route(request) is None:
+                return None
+            barcode = scope.barcode or _resolve_barcode_log_barcode(request)
+            mode = _legacy_log_mode(request.question)
 
         try:
             self._recordings.validate_barcode(barcode)
@@ -239,7 +200,7 @@ class BarcodeLogAssistantRoute:
             log_date, has_requested_date = (
                 interpreted.log_date()
                 if interpreted is not None
-                else _extract_log_date_with_presence(question)
+                else legacy_analysis_day(request, scope)
             )
             if self._explicit_date_required and not has_requested_date:
                 return _result(
@@ -250,17 +211,14 @@ class BarcodeLogAssistantRoute:
                     ),
                     fallback_reason="explicit_date_required",
                 )
-            recordings_context = self._recordings.get(
-                requested_barcode=barcode,
-            )
-            result_text, analysis_payload, evidence_request = self._analyze(
-                question=question,
+            result_text, analysis_payload = self._analyze(
+                mode=mode,
                 barcode=barcode or "",
                 log_date=log_date,
                 has_requested_date=has_requested_date,
-                hospital_name=hospital_name,
-                room_name=room_name,
-                recordings_context=recordings_context,
+                device_name=scope.device_name,
+                hospital_name=scope.hospital_name,
+                room_name=scope.room_name,
             )
             scope_reason = _scope_guidance_reason(result_text)
             if scope_reason is not None:
@@ -269,19 +227,6 @@ class BarcodeLogAssistantRoute:
                     body=_to_commonmark(result_text),
                     fallback_reason=scope_reason,
                 )
-
-            evidence_payload: dict[str, Any] = {
-                "route": self.name,
-                "source": "box_db+s3",
-                "request": evidence_request,
-                "analysisResult": result_text,
-            }
-            if analysis_payload is not None:
-                evidence_payload["errorSummaryEvidence"] = analysis_payload
-            self._recordings.attach_to_evidence(
-                evidence_payload,
-                recordings_context,
-            )
 
             main_result = build_message_result(
                 route=self.name,
@@ -373,168 +318,47 @@ class BarcodeLogAssistantRoute:
     def _analyze(
         self,
         *,
-        question: str,
+        mode: LogMode,
         barcode: str,
         log_date: str,
         has_requested_date: bool,
+        device_name: str | None,
         hospital_name: str | None,
         room_name: str | None,
-        recordings_context: dict[str, Any],
-    ) -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
-        summary = recordings_context.get("summary") or {}
-        recording_count = int(summary.get("recordingCount") or 0)
-        has_device_mapping = self._recordings.has_device_mapping(
-            recordings_context
-        )
-        analysis_mode = "phase1_window"
-        used_manual_scope = False
-        used_recordings_scope = False
-
+    ) -> tuple[str, dict[str, Any] | None]:
+        """날짜가 없으면 기존 탐색 기간을 사용하고, 지정된 하루는 검증한 장비만 분석한다."""
         if not has_requested_date:
-            result_text, payload = _analyze_barcode_log_phase1_window(
+            return _analyze_barcode_log_phase1_window(
                 self._get_s3_client(),
                 barcode,
-                recordings_context=recordings_context,
+                recordings_context=self._recordings.get(requested_barcode=barcode),
                 max_days=cs.LOG_PHASE1_MAX_DAYS,
-                include_live_enrichment=(
-                    self._live_enrichment_enabled
-                ),
+                errors_only=mode == "errors",
+                include_live_enrichment=self._live_enrichment_enabled,
             )
-        else:
-            base_mode = (
-                "error"
-                if _is_error_focused_request(question)
-                and not _is_scan_focused_request(question)
-                else "scan"
-            )
-            direct_device_name = _extract_device_name_scope(question)
-            direct_device_contexts = (
-                [
-                    {
-                        "deviceName": direct_device_name,
-                        "hospitalName": hospital_name,
-                        "roomName": room_name,
-                    }
-                ]
-                if direct_device_name
-                else []
-            )
-            auto_device_contexts = None
-            if (
-                not direct_device_contexts
-                and recording_count > 0
-                and not has_device_mapping
-            ):
-                auto_device_contexts = (
-                    _lookup_device_contexts_by_barcode_on_date(
-                        barcode,
-                        log_date,
-                    )
-                )
-
-            if direct_device_contexts:
-                used_manual_scope = True
-                analysis_mode = f"{base_mode}_device_scope"
-                result_text, payload = self._analyze_for_mode(
-                    mode=base_mode,
-                    barcode=barcode,
-                    log_date=log_date,
-                    recordings_context=recordings_context,
-                    device_contexts=direct_device_contexts,
-                )
-            elif recording_count <= 0 or not has_device_mapping:
-                if not hospital_name or not room_name:
-                    if auto_device_contexts:
-                        used_recordings_scope = True
-                        analysis_mode = f"{base_mode}_recordings_scope"
-                        result_text, payload = self._analyze_for_mode(
-                            mode=base_mode,
-                            barcode=barcode,
-                            log_date=log_date,
-                            recordings_context=recordings_context,
-                            device_contexts=auto_device_contexts,
-                        )
-                    else:
-                        analysis_mode = "scope_required"
-                        result_text = _build_phase2_scope_request_message(
-                            barcode,
-                            "recordings 장비 매핑이 없어 2차 입력이 필요해",
-                            "*로그 분석 결과 (2차 수동 범위)*",
-                        )
-                        payload = None
-                else:
-                    manual_device_contexts = (
-                        _lookup_device_contexts_by_hospital_room(
-                            hospital_name,
-                            room_name,
-                        )
-                    )
-                    if not manual_device_contexts:
-                        analysis_mode = "scope_not_found"
-                        result_text = _build_phase2_scope_request_message(
-                            barcode,
-                            (
-                                "입력한 병원명/병실명으로 장비를 찾지 못했어. "
-                                "MDA 표시 이름과 정확히 일치하게 입력해줘"
-                            ),
-                            "*로그 분석 결과 (2차 수동 범위)*",
-                        )
-                        payload = None
-                    else:
-                        used_manual_scope = True
-                        analysis_mode = f"{base_mode}_manual_scope"
-                        result_text, payload = self._analyze_for_mode(
-                            mode=base_mode,
-                            barcode=barcode,
-                            log_date=log_date,
-                            recordings_context=recordings_context,
-                            device_contexts=manual_device_contexts,
-                        )
-            else:
-                analysis_mode = base_mode
-                result_text, payload = self._analyze_for_mode(
-                    mode=base_mode,
-                    barcode=barcode,
-                    log_date=log_date,
-                    recordings_context=recordings_context,
-                    device_contexts=None,
-                )
-
-        evidence_request = {
-            "barcode": barcode,
-            "date": log_date,
-            "hasRequestedDate": has_requested_date,
-            "mode": analysis_mode,
-            "phase1MaxDays": int(cs.LOG_PHASE1_MAX_DAYS),
-            "recordingsCount": recording_count,
-            "recordingsHasDeviceMapping": has_device_mapping,
-            "hospitalName": hospital_name,
-            "roomName": room_name,
-            "usedManualScope": used_manual_scope,
-            "usedRecordingsScopeFallback": used_recordings_scope,
-        }
-        return result_text, payload, evidence_request
-
-    def _analyze_for_mode(
-        self,
-        *,
-        mode: str,
-        barcode: str,
-        log_date: str,
-        recordings_context: dict[str, Any],
-        device_contexts: list[dict[str, Any]] | None,
-    ) -> tuple[str, dict[str, Any]]:
-        analyzer = (
-            _analyze_barcode_log_errors
-            if mode == "error"
-            else _analyze_barcode_log_scan_events
+        targets = resolve_daily_log_targets(
+            self._recordings,
+            barcode=barcode,
+            log_date=log_date,
+            device_name=device_name,
+            hospital_name=hospital_name,
+            room_name=room_name,
         )
+        if reason := targets.missing_reason:
+            return _build_phase2_scope_request_message(
+                barcode, reason, "*로그 분석 결과 (2차 수동 범위)*",
+            ), None
+
+        analyzer = _analyze_barcode_log_scan_events
+        if mode != "scan":
+            analyzer = partial(_analyze_barcode_log_errors, errors_only=mode == "errors")
         return analyzer(
             self._get_s3_client(),
             barcode,
             log_date,
-            recordings_context=recordings_context,
-            device_contexts=device_contexts,
+            recordings_context=targets.recordings,
+            device_contexts=targets.devices,
+            allow_hospital_expansion=not targets.is_explicit,
             include_live_enrichment=self._live_enrichment_enabled,
         )
 
@@ -649,13 +473,6 @@ class BarcodeLogAssistantRoute:
             ),
             used_llm=used_llm,
         )
-
-
-    @staticmethod
-    def _resolve_barcode(request: CompanyAssistantRequest) -> str | None:
-        """기존 호출점은 유지하되 판정은 순수 정본에 위임한다."""
-
-        return _resolve_barcode_log_barcode(request)
 
 
 def _scope_guidance_reason(result_text: str) -> str | None:

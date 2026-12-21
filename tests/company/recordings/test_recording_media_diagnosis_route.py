@@ -68,9 +68,25 @@ def test_existing_flicker_window_does_not_claim_current_decode_retested_flicker(
     assert "이번 재검사 범위는 영상 디코딩" in body
 
 
-def test_ambiguous_alerts_never_call_service() -> None:
+def test_media_diagnosis_requires_a_complete_command_and_target() -> None:
+    diagnose = Mock(return_value=_evidence())
+    route = RecordingMediaDiagnosisAssistantRoute(diagnose)
+    assert route.handle(_request("영상 디코딩 오류일 때 어떻게 조치해?")) is None
+    assert route.handle(_request("영상 디코딩 오류 확인")) is None
+    assert route.handle(_request("영상 오류 확인하지 마", _ALERT)) is None
+    assert route.handle(_request("`알림 번호 42 영상 디코딩 오류 확인`")) is None
+    command = _request("바코드 `69421066701` `MB2-B00164` 2026-11-02 영상 디코딩 오류 확인")
+    assert route.handle(command).outcome == "answered"
+    diagnose.assert_called_once()
+    assert diagnose.call_args.kwargs["barcode"] == "69421066701"
+    assert diagnose.call_args.kwargs["device_name"] == "MB2-B00164"
+
+
+def test_ambiguous_targets_never_call_service() -> None:
     diagnose = Mock()
-    result = RecordingMediaDiagnosisAssistantRoute(diagnose).handle(
+    route = RecordingMediaDiagnosisAssistantRoute(diagnose)
+    assert route.handle(_request("알림 번호 42 알림 번호 43 영상 오류 확인")).outcome == "needs_input"
+    result = route.handle(
         _request("영상 오류 확인", _ALERT, _ALERT.replace("69421066701", "69421066702"))
     )
     assert result.outcome == "needs_input"

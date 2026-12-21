@@ -5,6 +5,7 @@ from unittest.mock import patch
 from boxer_company.devices.diagnostics.status import (
     _collect_runtime_checks,
     _patch_device_pm2_memory,
+    _render_device_remote_access_probe_result,
     _run_remote_ssh_command,
 )
 from tests.company.fixtures.ssh import FakeSshClient, NeverReadySshClient
@@ -40,6 +41,20 @@ def _pm2_memory_jlist(
 
 
 class DeviceRemoteAccessAndMemoryPatchExecutionTests(unittest.TestCase):
+    def test_closed_endpoint_does_not_prove_firewall_failure(self) -> None:
+        text = _render_device_remote_access_probe_result(
+            device_name="MB2-X00001",
+            device_info={
+                "deviceIsConnected": None,
+                "isConnected": True,
+                "agentSsh": {"host": "example.invalid", "port": 12345, "status": "close"},
+            },
+            ping_result={"status": True},
+        )
+        self.assertIn("미준비", text)
+        self.assertIn("터널 생성 상태", text)
+        self.assertNotIn("방화벽", text)
+
     def test_api_runtime_probe_opens_missing_endpoint_once_without_resend(
         self,
     ) -> None:

@@ -3,6 +3,8 @@ from unittest.mock import Mock
 
 from boxer_company.admin.routes import (
     AdminReadonlySqlAssistantRoute,
+    AdminRequestLogAssistantRoute,
+    AdminS3UltrasoundAssistantRoute,
     AppUserProfileAssistantRoute,
     PrivateOperationsRouteDeps,
     RecordingStreamingRestoreAssistantRoute,
@@ -59,6 +61,31 @@ def _assert_private_result(
 
 
 class PrivateOperationsReadRouteTests(unittest.TestCase):
+    def test_request_log_keeps_filters_and_rejects_ambiguous_scope(self) -> None:
+        query = Mock(return_value="모의 요청 로그")
+        route = AdminRequestLogAssistantRoute(query=query, enabled=lambda: True)
+
+        route.handle(_request("요청 로그 사용자 오늘 알려줘"))
+        self.assertEqual(query.call_args.args[0].mode, "users")
+        route.handle(_request("요청 로그 최근 2026-12-18 20건 보여줘"))
+        recent = query.call_args.args[0]
+        self.assertEqual((recent.target_date, recent.limit), ("2026-12-18", 20))
+
+        # 이름의 all과 숫자가 전체 기간 및 건수 조건으로 해석되면 안 된다.
+        route.handle(_request("요청 로그 Allison42"))
+        named = query.call_args.args[0]
+        self.assertEqual((named.user_query, named.limit), ("Allison42", 100))
+        self.assertIsNotNone(named.target_date)
+        route.handle(_request('요청 로그 "홍 길동"'))
+        self.assertEqual(query.call_args.args[0].user_query, "홍 길동")
+        route.handle(_request("요청 로그 오늘 요약"))
+        self.assertEqual(query.call_args.args[0].mode, "overview")
+
+        query.reset_mock()
+        for command in ("사용자 어제 오늘", "최근 2026-02-30", "오늘 하지마", "최근 요약"):
+            self.assertIsNone(route.handle(_request(f"요청 로그 {command}")))
+        query.assert_not_called()
+
     def test_app_user_routes_keep_legacy_conversation_delivery(self) -> None:
         profile_query = Mock(
             return_value=(
@@ -77,6 +104,9 @@ class PrivateOperationsReadRouteTests(unittest.TestCase):
             answer_composer=composer,
         )
         service = CompanyAssistantService(routes)
+        # 바코드가 뒤에 있을 때도 문장 일부만으로 개인 정보를 조회하지 않는다.
+        service.answer(_request(f"유저 조회하지마 {BARCODE}"))
+        profile_query.assert_not_called()
         profile_result = service.answer(_request(f"{BARCODE} 유저 조회"))
         _assert_private_result(
             self,
@@ -100,6 +130,13 @@ class PrivateOperationsReadRouteTests(unittest.TestCase):
         )
         baby_query.assert_called_once_with(BARCODE)
         composer.compose.assert_not_called()
+
+    def test_s3_query_rejects_multiple_barcodes_before_storage_access(self) -> None:
+        client = Mock()
+        route = AdminS3UltrasoundAssistantRoute(s3_client_factory=client, enabled=lambda: True)
+        result = route.handle(_request(f"s3 영상 {BARCODE} 82000000000"))
+        self.assertEqual(result.outcome, "needs_input")
+        client.assert_not_called()
 
     def test_readonly_sql_rejects_invalid_sql_without_raw_error(self) -> None:
         query = Mock()

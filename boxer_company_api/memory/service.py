@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any
 from uuid import uuid4
 
 from boxer_company.assistant.contracts import (
@@ -47,7 +47,10 @@ from boxer_company.memory.live_query import (
     wants_stored_history_sources,
 )
 from boxer_company.memory.policy import is_safe_memory_text
-from boxer_company.team.aliases import matches_team_member_alias
+from boxer_company.memory.questions import (
+    is_stored_conversation_question,
+    mentioned_user_ids,
+)
 from boxer_company_api.memory.schemas import MemoryCaptureOutput
 
 _LOG = logging.getLogger("boxer_company_api.memory_service")
@@ -96,15 +99,18 @@ class MemoryService:
         return frozenset(str(profile.get("user_id") or "") for profile in TEAM_MEMBER_PROFILES
                          if profile.get("user_id"))
 
-    def _count_query(self, request: CompanyAssistantRequest) -> dict[str, Any] | None:
+    @staticmethod
+    def _count_query(
+        request: CompanyAssistantRequest, author_ids: Sequence[str],
+    ) -> dict[str, Any] | None:
         memory = request.memory_context or {}
-        return parse_conversation_count_query(request.question, str(memory.get("currentMessageTs") or ""),
-            sorted(self._mentioned_user_ids(request.question)))
+        return parse_conversation_count_query(
+            request.question, str(memory.get("currentMessageTs") or ""), author_ids,
+        )
 
-    def conversation_count(self, request: CompanyAssistantRequest) -> CompanyAssistantResult | None:
-        query = self._count_query(request)
-        if query is None:
-            return None
+    def _conversation_count(
+        self, request: CompanyAssistantRequest, query: dict[str, Any],
+    ) -> CompanyAssistantResult:
         # 기존 DB의 발췌만 즉시 읽는다. 원문 재수집과 별도 작업 상태를 만들지 않는다.
         memory = request.memory_context or {}
         notice, outcome = None, "needs_input"
@@ -143,23 +149,31 @@ class MemoryService:
         return CompanyAssistantResult(route="company_conversation_count", outcome=outcome,
             messages=(AssistantMessage(body=notice or formatter(result)),), used_llm=False)
 
-    def stored_history_response(self, request: CompanyAssistantRequest, *, route: str = "company_freeform") -> CompanyAssistantResult | None:
+    def stored_history_response(
+        self, request: CompanyAssistantRequest, *, route: str = "company_freeform",
+    ) -> CompanyAssistantResult | None:
+        """집계와 지원 기간 안내는 두 API 경로 모두 모델 호출 전에 서버에서 확정한다."""
+        author_ids = mentioned_user_ids(request.question)
+        query = self._count_query(request, author_ids)
+        if query is not None:
+            return self._conversation_count(request, query)
         if not self._eligible(request) or parse_memory_command(request.question) is not None:
             return None
         memory = request.memory_context or {}
         stamp = str(memory.get("currentMessageTs") or "")
         period = resolve_live_query_period(request.question, stamp)
         unbounded_past = live_query_period_error(request.question, stamp) == "unbounded_past"
-        if (not unbounded_past and (period is None or is_supported_stored_period(period))) or not wants_stored_history_sources(
-                request.question, tuple(self._mentioned_user_ids(request.question))):
+        if not unbounded_past and (period is None or is_supported_stored_period(period)):
+            return None
+        if not wants_stored_history_sources(request.question, author_ids):
             return None
         # 지원 이전 기간과 걸친 범위는 조회나 모델 호출 전에 같은 안내로 끝낸다.
         return CompanyAssistantResult(route=route, outcome="needs_input", used_llm=False,
             messages=(AssistantMessage(body="대화 기록 조회는 2026년 1월 1일부터 지원해. 그 이전 기간은 지원하지 않아. 조회할 기간을 다시 알려줘."),))
 
     def is_stored_history_request(self, request: CompanyAssistantRequest) -> bool:
-        return bool(self._count_query(request) is not None or wants_stored_history_sources(
-            request.question, tuple(self._mentioned_user_ids(request.question))))
+        stamp = str((request.memory_context or {}).get("currentMessageTs") or "")
+        return is_stored_conversation_question(request.question, stamp)
 
     def stored_history_request(self, request: CompanyAssistantRequest) -> CompanyAssistantRequest:
         if parse_memory_command(request.question) is not None or not self.is_stored_history_request(request):
@@ -183,7 +197,7 @@ class MemoryService:
     def _stored_result(request: CompanyAssistantRequest, entries: Sequence[Mapping[str, Any]]) -> CompanyAssistantRequest:
         ordinary = [item for item in entries if item.get("kind") != "personal_style"]
         if not ordinary and not wants_private_live_sources(request.question,
-                tuple(MemoryService._mentioned_user_ids(request.question))):
+                mentioned_user_ids(request.question)):
             # 인사와 일반 지식 답변에는 불필요한 대화 기록 조회 안내를 붙이지 않는다.
             return replace(request, memory_entries=tuple(entries))
         notice = {"kind": "retrieval_status", "sourceMode": "stored", "supportedFrom": "2026-01-01",
@@ -239,32 +253,15 @@ class MemoryService:
             "question": request.question, "context": [dict(entry) for entry in request.context_entries],
         })
 
-    @staticmethod
-    def _mentioned_user_ids(question: str) -> set[str]:
-        from boxer_company.team.context import TEAM_MEMBER_PROFILES
-
-        # Slack의 표시명 첨부 멘션도 ID를 정본으로 읽고 표시명 자체는 신뢰하지 않는다.
-        mentioned = set(re.findall(r"<@([A-Z0-9]+)(?:\|[^<>]+)?>", question))
-        alias_question = re.sub(r"<@[^<>]*>", " ", question)
-        for profile in TEAM_MEMBER_PROFILES:
-            aliases = (str(profile.get("name") or ""), *profile.get("aliases", ()))
-            if matches_team_member_alias(alias_question, aliases):
-                mentioned.add(str(profile.get("user_id") or ""))
-        return mentioned - {""}
-
-    def prepare(self, request: CompanyAssistantRequest) -> dict[str, Any]:
-        management = parse_memory_command(request.question) is not None
-        if (not self.read_enabled and not management) or not self._eligible(request, management=management) or not is_safe_memory_text(request.question):
-            return {"retrievalId": None, "sources": []}
+    def _candidates(
+        self, request: CompanyAssistantRequest, *, management: bool,
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+        """슬랙 원문 검증과 API 내부 조회가 같은 기간, 출처와 후보 상한을 공유한다."""
         memory = request.memory_context or {}
-        count_query = None if management else self._count_query(request)
-        if count_query is not None:
-            return {"retrievalId": None, "sources": [], "storedOnly": True}
         stamp = str(memory.get("currentMessageTs") or "")
         period_error = None if management else live_query_period_error(request.question, stamp)
         period = None if management else self._stored_period(request)
-        mentioned: set[str] = set()
-        if parse_memory_command(request.question) is not None:
+        if management:
             candidates = self.store.list_own_memories(
                 tenant_id=request.tenant_id, channel_id=memory["channelId"], actor_id=request.actor_id,
             )
@@ -273,11 +270,10 @@ class MemoryService:
             candidates = []
         else:
             # 프로필과 같은 조사 경계로 작성자 ID를 정해 저장된 근거의 검색에만 사용한다.
-            mentioned = self._mentioned_user_ids(request.question)
             candidates = self.store.retrieval_candidates(
                 tenant_id=request.tenant_id, channel_id=memory["channelId"],
                 actor_id=request.actor_id, thread_ts=request.conversation_id,
-                question=request.question, limit=8, mentioned_user_ids=tuple(mentioned - {""}),
+                question=request.question, limit=8, mentioned_user_ids=mentioned_user_ids(request.question),
                 period=period,
             )
         # 한 번 확인할 수 있는 원본 스레드만 골라 조회를 무한 확장하지 않는다.
@@ -307,6 +303,61 @@ class MemoryService:
                     refs[source["sourceId"]]["styleOnly"] = True
             if len(selected) >= 8:
                 break
+        return selected, refs
+
+    def bind_stored(
+        self, request: CompanyAssistantRequest, *, stored_only: bool,
+    ) -> CompanyAssistantRequest | CompanyAssistantResult:
+        """대화 선택 후에만 DB를 읽는다. 같은 서버 안에서는 원문 조회나 임시 토큰이 필요 없다."""
+        if stored_only:
+            result = self.stored_history_response(request)
+            if result is not None:
+                return result
+        if (not self.read_enabled or not self._eligible(request)
+                or parse_memory_command(request.question) is not None):
+            if stored_only:
+                # 대화 이력에 관한 답변을 DB 근거 없이 일반 모델에 맡기지 않는다.
+                return CompanyAssistantResult(
+                    route="company_freeform", outcome="failed", used_llm=False,
+                    messages=(AssistantMessage(body="지금은 저장된 대화 기록을 조회할 수 없어."),),
+                )
+            return request
+        try:
+            if not is_safe_memory_text(request.question):
+                return self._stored_result(request, ())
+            candidates, _ = self._candidates(request, management=False)
+            return self._load_stored(request, candidates)
+        except Exception as exc:  # noqa: BLE001 - 부가 기억 조회의 실패만 격리한다.
+            # 기억 저장소가 비정상이어도 일반 대화는 계속하고 발췌 부재를 0건으로 해석하지 않는다.
+            _LOG.warning("memory_read_failed error_type=%s", type(exc).__name__)
+            return self._stored_result(request, ())
+
+    def _load_stored(
+        self, request: CompanyAssistantRequest, candidates: list[dict[str, Any]],
+    ) -> CompanyAssistantRequest:
+        """출처 revision과 삭제, 접근 권한을 재검증하고 지정 기간의 근거만 답변에 결합한다."""
+        if not candidates:
+            return self._stored_result(request, ())
+        memory = request.memory_context or {}
+        verified = self.store.load_stored_items(
+            tenant_id=request.tenant_id, channel_id=memory["channelId"],
+            candidates=candidates, limit=8, actor_id=request.actor_id,
+        )
+        period = self._stored_period(request)
+        if period is not None:
+            verified = [item for item in verified if item.get("kind") == "personal_style" or (
+                item.get("sources") and all(isinstance(source, Mapping)
+                    and is_within_live_query_period(source.get("messageTs"), period) for source in item["sources"]))]
+        return self._stored_result(request, verified)
+
+    def prepare(self, request: CompanyAssistantRequest) -> dict[str, Any]:
+        management = parse_memory_command(request.question) is not None
+        if (not self.read_enabled and not management) or not self._eligible(request, management=management) or not is_safe_memory_text(request.question):
+            return {"retrievalId": None, "sources": []}
+        memory = request.memory_context or {}
+        if not management and self._count_query(request, mentioned_user_ids(request.question)) is not None:
+            return {"retrievalId": None, "sources": [], "storedOnly": True}
+        selected, refs = self._candidates(request, management=management)
         retrieval_id = uuid4().hex
         now = self._clock()
         # 일반 질문은 저장된 후보만 발행하고 Slack 원문 조회 계획을 만들지 않는다.
@@ -442,34 +493,26 @@ class MemoryService:
             return self._stored_result(replace(request, memory_entries=()), ())
         try:
             if not management:
-                verified = self.store.load_stored_items(tenant_id=request.tenant_id,
-                    channel_id=memory["channelId"], candidates=prepared.candidates, limit=8, actor_id=request.actor_id)
-            else:
-                source_refs = {source["sourceId"]: source for item in prepared.candidates for source in item["sources"]}
-                for check in memory.get("verifications") or []:
-                    source = source_refs.get(check.get("sourceId"))
-                    if source and check.get("status") in {"changed", "deleted", "unavailable"}:
-                        self.store.source_event(
-                            tenant_id=request.tenant_id, channel_id=source["channelId"],
-                            message_ts=source["messageTs"], event_type=check["status"],
-                            event_id="verify:" + canonical_digest([request.request_id, source["sourceId"], check["status"]]),
-                            revision_hash=check.get("revisionHash"),
-                        )
-                        self.invalidate_live_source(tenant_id=request.tenant_id, channel_id=source["channelId"],
-                            message_ts=source["messageTs"], event_type=check["status"],
-                            revision_hash=check.get("revisionHash"))
-                verified = self.store.load_verified_items(
-                    tenant_id=request.tenant_id, channel_id=memory["channelId"],
-                    candidates=prepared.candidates, verified_sources=list(memory.get("verifications") or []), limit=8,
-                    actor_id=request.actor_id,
-                )
-            period = None if management else self._stored_period(request)
-            if period is not None:
-                # 날짜 질문에 과거 요약을 그날의 발언처럼 섞지 않는다. 본인 표준 선호는 보존한다.
-                verified = [item for item in verified if item.get("kind") == "personal_style" or (
-                    item.get("sources") and all(isinstance(source, Mapping)
-                        and is_within_live_query_period(source.get("messageTs"), period) for source in item["sources"]))]
-            return self._stored_result(request, verified) if not management else replace(request, memory_entries=tuple(verified))
+                return self._load_stored(request, prepared.candidates)
+            source_refs = {source["sourceId"]: source for item in prepared.candidates for source in item["sources"]}
+            for check in memory.get("verifications") or []:
+                source = source_refs.get(check.get("sourceId"))
+                if source and check.get("status") in {"changed", "deleted", "unavailable"}:
+                    self.store.source_event(
+                        tenant_id=request.tenant_id, channel_id=source["channelId"],
+                        message_ts=source["messageTs"], event_type=check["status"],
+                        event_id="verify:" + canonical_digest([request.request_id, source["sourceId"], check["status"]]),
+                        revision_hash=check.get("revisionHash"),
+                    )
+                    self.invalidate_live_source(tenant_id=request.tenant_id, channel_id=source["channelId"],
+                        message_ts=source["messageTs"], event_type=check["status"],
+                        revision_hash=check.get("revisionHash"))
+            verified = self.store.load_verified_items(
+                tenant_id=request.tenant_id, channel_id=memory["channelId"],
+                candidates=prepared.candidates, verified_sources=list(memory.get("verifications") or []), limit=8,
+                actor_id=request.actor_id,
+            )
+            return replace(request, memory_entries=tuple(verified))
         except Exception as exc:
             _LOG.warning("memory_read_failed error_type=%s", type(exc).__name__)
             return self._stored_result(request, ()) if not management else request
