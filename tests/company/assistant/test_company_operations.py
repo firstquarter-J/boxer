@@ -75,15 +75,20 @@ def test_device_delivery_receipt_precedes_natural_language_routes() -> None:
     assert DEVICE_OPERATION_DELIVERY_ACTION in company_operation_route_names()
 
 
-def test_live_device_reads_that_can_open_ssh_enter_mutation_guard() -> None:
+def test_explicit_device_operations_enter_mutation_guard() -> None:
     expected = {
         "MB2-C00419 업데이트 상태": "device_update_status",
         "MB2-C00419 장비 소리 출력 점검": "device_audio_probe",
         "MB2-C00419 원격 접속 ping 확인": "device_remote_access_probe",
         "MB2-C00419 pm2 상태": "device_pm2_probe",
         "MB2-C00419 캡처보드 상태": "device_captureboard_probe",
-        "MB2-C00419 LED 상태": "device_led_probe",
+        # 장비 번호와 제품명, 장비명 라벨을 별도 날짜나 다른 지시로 오인하지 않는다.
+        "MB2-1218 LED 상태 확인": "device_led_probe",
+        "MB2-C00419 mommybox-v2 update": "device_box_update",
+        "장비명: MB2-C00419 메모리 패치": "device_memory_patch",
         "MB2-C00419 장비 상태": "device_status_probe",
+        # 노션 키워드가 포함된 완결된 진단 명령도 장비 작업 권한을 거친다.
+        "MB2-C00419 메모리 진단": "device_diagnostic_analysis",
     }
 
     for question, route in expected.items():

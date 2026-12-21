@@ -18,12 +18,20 @@ from boxer_adapter_slack.events.handlers import (
     _set_request_log_route,
     _set_request_log_skip_persist,
 )
+from boxer_company.assistant.routing.common import COMMAND_SUFFIX
 
-
-_TARGET_TOKEN_RE = re.compile(r"(?<![0-9A-Za-z])(hpa|cr)(?![0-9A-Za-z])", re.IGNORECASE)
-_ACTION_TOKEN_RE = re.compile(r"(?<![0-9A-Za-z])pr(?![0-9A-Za-z])", re.IGNORECASE)
-_TARGET_KOREAN_TOKENS = ("내재화",)
-_ACTION_KOREAN_TOKENS = ("검토", "반영", "구현")
+# 같은 스레드의 요청 검토는 구현과 PR 생성까지 이어질 수 있다. HPA나 PR을
+# 언급한 질문과 구분하고 선택한 댓글의 실제 권한과 주소는 접수 단계에서 검증한다.
+_SLACK_LINK = r"https://[a-z0-9-]+\.slack\.com/[^\s<>|]+"
+_HPA_CHANGE_COMMAND_RE = re.compile(
+    r"(?:(?:HPA(?:\s*CR)?|CR)(?:\s*Web)?(?:에|로|용)?|내재화)\s*"
+    r"(?:(?:코드\s*)?변경(?:\s*요청)?|요구\s*사항|내재화)?\s*"
+    r"(?:(?:검토|반영|구현)(?:\s*(?:요청|진행))?|"
+    r"(?:검토\s*(?:하고|해서|후)\s*)?PR\s*(?:만들어|올려|생성|요청))"
+    + COMMAND_SUFFIX
+    + rf"(?:\s+(?:이\s*댓글만\s+)?(?:<{_SLACK_LINK}(?:\|[^<>\n]+)?>|{_SLACK_LINK}))?",
+    re.IGNORECASE,
+)
 # 허용된 HPA 채널에서 새 글에 요구사항을 직접 적을 때 쓰는 명시적 명령이다.
 # 일반 대화의 "요구사항 검토 결과"까지 가로채지 않도록 메시지 시작과 구분자를 고정한다.
 _DIRECT_REQUIREMENTS_REVIEW_RE = re.compile(
@@ -39,7 +47,13 @@ _CLARIFICATION_CONTINUE_RE = re.compile(
     re.IGNORECASE,
 )
 _CLARIFICATION_ANSWER_RE = re.compile(
-    r"(?:^|\r?\n)\s*(?:질문\s*\d+\s*)?답변\s*[:：-]",
+    r"(?:질문\s*\d+\s*)?답변\s*[:：-]\s*(?=\S)",
+    re.IGNORECASE,
+)
+_HPA_STOP_RE = re.compile(
+    r"(?:(?:HPA|CR)\s*)?(?:(?:이\s*)?(?:작업|(?:변경\s*)?요청)(?:을|은)?\s*)?"
+    r"(?:(?:진행|구현|검토|재개)(?:을|를|은|는)?\s*)?"
+    r"(?:취소|중단|중지|보류|멈춰|하지\s*(?:마(?:세요)?|말아))" + COMMAND_SUFFIX,
     re.IGNORECASE,
 )
 _URL_TOKEN_RE = re.compile(r"https?://[^\s<>|]+", re.IGNORECASE)
@@ -189,28 +203,33 @@ class _SlackMessagePermalinkTarget:
     permalink: str
 
 
-def _looks_like_hpa_change_request(question: str) -> bool:
-    text = str(question or "").strip()
-    if not text:
+def _matches_hpa_form(text: str, header: re.Pattern[str]) -> bool:
+    """본문 전체가 중단 지시일 때만 접수를 막는다. 부정 답변이나 기능 요구사항은 보존한다."""
+    match = header.match(text)
+    if not match:
         return False
-    if _DIRECT_REQUIREMENTS_REVIEW_RE.search(text):
-        return True
-    has_target = bool(_TARGET_TOKEN_RE.search(text)) or any(
-        token in text for token in _TARGET_KOREAN_TOKENS
+    # '답변: 진행하지 마!!'의 강조나 목록 기호 때문에 중단 지시가 재개로 바뀌지 않게 한다.
+    # 중단 여부를 확인할 때만 문장 부호를 정리하고 접수할 원문은 그대로 둔다.
+    body = text[match.end():].strip(" \t\r\n-•*~.!?。！？…")
+    if not body:
+        # 스레드 원글이나 첨부를 검토하는 명령과 달리 후속 답변에는 내용이 필요하다.
+        return header is _DIRECT_REQUIREMENTS_REVIEW_RE and not text[match.end():].strip()
+    return not _HPA_STOP_RE.fullmatch(body)
+
+
+def _looks_like_hpa_change_request(question: str) -> bool:
+    """전용 요구사항 양식만 자유 본문을 허용하고 스레드 명령은 전체를 확인한다."""
+    text = str(question or "").strip()
+    return _matches_hpa_form(text, _DIRECT_REQUIREMENTS_REVIEW_RE) or bool(
+        _HPA_CHANGE_COMMAND_RE.fullmatch(text)
     )
-    has_action = bool(_ACTION_TOKEN_RE.search(text)) or any(
-        token in text for token in _ACTION_KOREAN_TOKENS
-    )
-    return has_target and has_action
 
 
 def _looks_like_hpa_clarification_followup(question: str) -> bool:
+    """인용 본문에 있는 답변 양식으로 대기 중인 작업이 재개되지 않게 한다."""
     text = str(question or "").strip()
-    if not text:
-        return False
-    return bool(
+    return _matches_hpa_form(text, _CLARIFICATION_ANSWER_RE) or bool(
         _CLARIFICATION_CONTINUE_RE.fullmatch(text)
-        or _CLARIFICATION_ANSWER_RE.search(text)
     )
 
 

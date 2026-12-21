@@ -367,21 +367,27 @@ class CompanyApiContractTests(unittest.TestCase):
                 outcome="answered",
                 messages=(AssistantMessage(body="DM으로 보냈어"),),
             )
+            delivery = initial.json()["operationResult"]["delivery"]
+            action = {
+                "name": "device_file_download_delivery",
+                "phase": "delivered",
+                "delivery": delivery,
+            }
+            # 처음 전달한 목록과 다르면 첫 번째 확인이라도 실행부에 도달하지 않는다.
+            changed = client.post(
+                "/internal/v1/assistant/turns",
+                headers=_headers(request_id=request_id),
+                json={**initial_payload, "operationAction": {
+                    **action, "delivery": {**delivery, "logDate": "2026-03-07"},
+                }},
+            )
             receipt = client.post(
                 "/internal/v1/assistant/turns",
                 headers=_headers(request_id=request_id),
-                json={
-                    **initial_payload,
-                    "operationAction": {
-                        "name": "device_file_download_delivery",
-                        "phase": "delivered",
-                        "delivery": initial.json()["operationResult"][
-                            "delivery"
-                        ],
-                    },
-                },
+                json={**initial_payload, "operationAction": action},
             )
 
+        self.assertEqual(changed.status_code, 409)
         self.assertEqual(initial.status_code, 200)
         self.assertEqual(receipt.status_code, 200)
         self.assertEqual(len(runtime.requests), 2)
@@ -1104,7 +1110,7 @@ class CompanyApiContractTests(unittest.TestCase):
     def test_request_log_receipt_rejects_missing_or_changed_identity(self) -> None:
         runtime = _FakeRuntime(
             CompanyAssistantResult(
-                route="app_user_lookup",
+                route="device_box_update",
                 outcome="answered",
                 messages=(AssistantMessage(body="조회 완료"),),
             )
@@ -1145,28 +1151,42 @@ class CompanyApiContractTests(unittest.TestCase):
                         operation_action=action,
                     ),
                 )
+                original = {**_operations_audit_payload(), "question": "MB2-C00419 박스 업데이트"}
+                headers = _headers(request_id="slack:TENANT-1:C01:1784800000.000002")
                 initial = client.post(
                     "/internal/v1/assistant/turns",
-                    headers=_headers(),
-                    json=_operations_audit_payload(),
+                    headers=headers,
+                    json=original,
                 )
-                changed_identity_payload = _operations_audit_payload(
-                    operation_action=action,
-                )
-                changed_identity_payload["auditContext"] = {
-                    **changed_identity_payload["auditContext"],
-                    "userName": "다른 사용자",
-                }
-                changed_identity = client.post(
+                # 같은 멘션에 다른 메시지의 ID를 붙여도 새 작업으로 예약되면 안 된다.
+                duplicate = client.post(
                     "/internal/v1/assistant/turns",
-                    headers=_headers(),
-                    json=changed_identity_payload,
+                    headers=_headers(request_id="slack:TENANT-1:C01:1784800000.000003"),
+                    json=original,
                 )
+                self.assertEqual(duplicate.status_code, 409)
+                # 같은 메시지의 원래 작업을 다른 읽기로 덮거나 다른 질문으로 마감할 수 없다.
+                receipt = {**original, "operationAction": action}
+                for conflicting in (
+                    {**original, "question": "81000000000 유저 조회"},
+                    {**receipt, "question": "MB2-C00420 전원 꺼"},
+                    {**receipt, "auditContext": {**original["auditContext"], "userName": "다른 사용자"}},
+                ):
+                    response = client.post(
+                        "/internal/v1/assistant/turns", headers=headers, json=conflicting,
+                    )
+                    self.assertEqual(response.status_code, 409)
                 rows = _read_request_log_rows(db_path)
+                confirmed = client.post(
+                    "/internal/v1/assistant/turns",
+                    headers=headers,
+                    json=receipt,
+                )
 
         self.assertEqual(missing.status_code, 409)
         self.assertEqual(initial.status_code, 200)
-        self.assertEqual(changed_identity.status_code, 409)
+        self.assertEqual(confirmed.status_code, 200)
+        self.assertEqual(len(runtime.requests), 1)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["status"], "pending_delivery")
         self.assertEqual(rows[0]["userName"], "테스트 사용자")

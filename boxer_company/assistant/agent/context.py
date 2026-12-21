@@ -17,7 +17,6 @@ from boxer_company.assistant.natural_language_read import (
     _barcodes,
     _clean_message,
     _mask_barcodes,
-    same_actor_messages,
 )
 from boxer_company.assistant.prompt_security import (
     looks_like_prompt_exfiltration_question,
@@ -26,6 +25,7 @@ from boxer_company.assistant.request_reference import slack_local_datetime
 from boxer_company.assistant.routing.common import (
     _DEVICE_NAME_TOKEN_PATTERN,
     _current_local_date,
+    same_actor_messages,
 )
 from boxer_company.recordings.query_dates import _date_candidate
 

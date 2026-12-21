@@ -8,15 +8,21 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from boxer_company.assistant.routing.common import (
-    AssistantRequestScopeMismatch,
-    CompanyOperationRequestContract as CompanyAssistantRequest,
     _DEVICE_NAME_TOKEN_PATTERN,
-    _extract_barcode,
+    COMMAND_SUFFIX,
+    AssistantRequestScopeMismatch,
     _normalize_spaces,
-    company_settings as cs,
-    core_settings as s,
     resolve_assistant_request_scope,
     window_assistant_context_entries,
+)
+from boxer_company.assistant.routing.common import (
+    CompanyOperationRequestContract as CompanyAssistantRequest,
+)
+from boxer_company.assistant.routing.common import (
+    company_settings as cs,
+)
+from boxer_company.assistant.routing.common import (
+    core_settings as s,
 )
 from boxer_company.assistant.routing.files import (
     _is_recording_streaming_restore_request,
@@ -37,72 +43,30 @@ def _extract_db_query(question: str) -> str | None:
     return None
 
 
-_BABY_SELECTION_CONTEXT_KEYWORDS = (
-    "유저 조회",
-    "유저조회",
-    "산모 조회",
-    "산모조회",
-    "람다",
-    "lambda",
-)
+_PROFILE_LOOKUP = r"(?:유저|산모)\s*조회"
 
 
-_BABY_SELECTION_ISSUE_KEYWORDS = (
-    "안 나",
-    "안나",
-    "누락",
-    "한 명만",
-    "한명만",
-    "하나만",
-    "선택",
-)
+def _app_user_command(question: str, barcode: str, command: str) -> bool:
+    """앱 사용자 조회는 현재 문장에 대상 하나와 조회 명령만 있을 때 허용한다."""
+    target = rf"(?:바코드\s*[:=]?\s*)?{re.escape(barcode)}"
+    return bool(re.fullmatch(
+        rf"(?:{target}\s*{command}|{command}\s*{target})" + COMMAND_SUFFIX,
+        question.strip(), re.IGNORECASE,
+    ))
 
 
-_BABY_SELECTION_ANALYSIS_KEYWORDS = (
-    "원인",
-    "왜",
-    "분석",
-)
-
-
-def _contains_any(text: str, keywords: tuple[str, ...]) -> bool:
-    return any(keyword in text for keyword in keywords)
-
-
-def _should_analyze_app_user_baby_selection(
-    question: str,
-    barcode: str,
-) -> bool:
-    normalized = (question or "").strip().lower()
-    if not normalized or barcode not in normalized:
-        return False
-    return _contains_any(
-        normalized,
-        _BABY_SELECTION_CONTEXT_KEYWORDS,
-    ) and _contains_any(
-        normalized,
-        _BABY_SELECTION_ISSUE_KEYWORDS,
-    ) and _contains_any(
-        normalized,
-        _BABY_SELECTION_ANALYSIS_KEYWORDS,
+def _should_analyze_app_user_baby_selection(question: str, barcode: str) -> bool:
+    # 이 분석도 앱 사용자 API를 호출하므로 예시 속 바코드나 타인의 정보로 조회하지 않는다.
+    return _app_user_command(
+        question, barcode,
+        rf"(?:{_PROFILE_LOOKUP}|람다|lambda)(?:에서|시)?\s*(?:아기|아이|태아)?\s*"
+        r"(?:한\s*명만|하나만|선택|누락|안\s*나)(?:\s*(?:나오는|오는|되는|된|보이는|선택되는))?"
+        r"\s*(?:원인(?:\s*분석)?|분석|이유)",
     )
 
 
 def _should_lookup_barcode(question: str, barcode: str) -> bool:
-    normalized = (question or "").strip()
-    lookup_keywords = ("유저 조회", "유저조회", "산모 조회", "산모조회")
-
-    non_profile_hints_ko = ("영상", "녹화", "촬영", "로그", "개수", "갯수", "최신", "마지막")
-    has_non_profile_hint = _contains_any(normalized, non_profile_hints_ko)
-    has_lookup_keyword = _contains_any(normalized, lookup_keywords)
-    if has_non_profile_hint and not has_lookup_keyword:
-        return False
-
-    if normalized.startswith(barcode):
-        suffix = normalized[len(barcode) :].strip()
-        return suffix in lookup_keywords
-
-    return has_lookup_keyword
+    return _app_user_command(question, barcode, _PROFILE_LOOKUP)
 
 
 _BARCODE_VALIDATION_CONTEXT_HINTS = (
@@ -310,10 +274,14 @@ _REQUEST_LOG_OVERVIEW_PREFIXES = (
 )
 
 
-_REQUEST_LOG_DATE_PATTERN = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
-
-
-_REQUEST_LOG_LIMIT_PATTERN = re.compile(r"(?<![-\d])([1-9]\d?)(?![-\d])")
+_REQUEST_LOG_DATE_PATTERN = re.compile(r"20\d{2}-\d{2}-\d{2}")
+_REQUEST_LOG_LIMIT_PATTERN = re.compile(r"(100|[1-9]\d?)(?:개|건)?")
+_REQUEST_LOG_SUFFIX = re.compile(r"(?:조회|확인|보여|알려)" + COMMAND_SUFFIX + r"\Z")
+_REQUEST_LOG_MODES = {
+    "사용자": "users", "유저": "users", "user": "users", "users": "users",
+    "라우트": "routes", "경로": "routes", "route": "routes", "routes": "routes",
+    "최근": "recent", "recent": "recent",
+}
 
 
 @dataclass(frozen=True)
@@ -325,194 +293,92 @@ class RequestLogQuerySpec:
     user_query: str | None = None
 
 
-def _request_log_timezone() -> ZoneInfo:
-    return ZoneInfo(s.REQUEST_LOG_TIMEZONE)
-
-
-def _request_log_today() -> str:
-    return datetime.now(_request_log_timezone()).date().isoformat()
-
-
-def _request_log_yesterday() -> str:
-    return (datetime.now(_request_log_timezone()).date() - timedelta(days=1)).isoformat()
-
-
 def _extract_request_log_query(question: str) -> RequestLogQuerySpec | None:
-    normalized = str(question or "").strip()
-    if not normalized:
-        return None
-
-    remainder = ""
-    matched_prefix = ""
+    """현재 명령의 종류와 대상, 기간, 건수를 분리하고 상충하는 조건은 조회하지 않는다."""
+    normalized = _normalize_spaces(question)
     for prefix in (*_REQUEST_LOG_PREFIXES, *_REQUEST_LOG_OVERVIEW_PREFIXES):
-        if normalized.lower().startswith(prefix.lower()):
-            matched_prefix = prefix
-            remainder = normalized[len(prefix):].strip()
+        if normalized.lower().startswith(prefix):
+            remainder = _REQUEST_LOG_SUFFIX.sub("", normalized[len(prefix):]).strip()
             break
     else:
         return None
 
-    lowered_remainder = remainder.lower()
-    if remainder.startswith("최근") or lowered_remainder.startswith("recent"):
-        target_date, scope_label = _extract_request_log_scope(
-            remainder,
-            default_scope="today",
-        )
-        return RequestLogQuerySpec(
-            mode="recent",
-            target_date=target_date,
-            scope_label=scope_label,
-            limit=_extract_request_log_limit(remainder, default=100, max_limit=100),
-        )
+    # '최근20건', '사용자오늘'처럼 붙여 쓴 기존 명령도 받되, 이름이나 Slack ID의
+    # 일부를 기간이나 건수로 사용하지 않는다. Allison은 전체 기간(all)이 아니다.
+    remainder = re.sub(r"^(최근|사용자|유저|라우트|경로)(?=오늘|어제|전체|누적|\d)", r"\1 ", remainder)
+    summary = prefix in _REQUEST_LOG_OVERVIEW_PREFIXES
+    mode = period = user_query = limit = None
+    # '요청 로그 하지마'의 뒷말을 사용자명으로 해석하지 않는다. 기존 영문 이름과
+    # Slack ID는 그대로 받고, 한글이나 공백이 있는 이름은 큰따옴표로 경계를 표시한다.
+    remainder = remainder.replace("“", '"').replace("”", '"')
+    for field in re.findall(r'"[^"]+"|\S+', remainder):
+        token = field.lower()
+        if token in _REQUEST_LOG_MODES:
+            if mode is not None:
+                return None
+            mode = _REQUEST_LOG_MODES[token]
+        elif token in {"오늘", "어제", "전체", "누적", "today", "yesterday", "all"} or _REQUEST_LOG_DATE_PATTERN.fullmatch(token):
+            if period is not None:
+                return None
+            period = token
+        elif count := _REQUEST_LOG_LIMIT_PATTERN.fullmatch(token):
+            if limit is not None:
+                return None
+            limit = int(count.group(1))
+        elif token in {"통계", "요약", "overview", "summary"}:
+            summary = True
+        elif user_query is None and re.fullmatch(r'[A-Za-z][A-Za-z0-9.-]*|"[가-힣A-Za-z][가-힣A-Za-z0-9 .-]*"', field):
+            user_query = field.strip('"')
+        else:
+            return None
 
-    if (
-        remainder.startswith("사용자")
-        or remainder.startswith("유저")
-        or lowered_remainder.startswith("user")
-    ):
-        target_date, scope_label = _extract_request_log_scope(
-            remainder,
-            default_scope="today",
-        )
-        return RequestLogQuerySpec(
-            mode="users",
-            target_date=target_date,
-            scope_label=scope_label,
-            limit=_extract_request_log_limit(remainder, default=10, max_limit=20),
-        )
-
-    if (
-        remainder.startswith("라우트")
-        or remainder.startswith("경로")
-        or lowered_remainder.startswith("route")
-    ):
-        target_date, scope_label = _extract_request_log_scope(
-            remainder,
-            default_scope="today",
-        )
-        return RequestLogQuerySpec(
-            mode="routes",
-            target_date=target_date,
-            scope_label=scope_label,
-            limit=_extract_request_log_limit(remainder, default=10, max_limit=20),
-        )
-
-    user_query = _extract_request_log_user_query(remainder)
-    if matched_prefix in _REQUEST_LOG_OVERVIEW_PREFIXES:
-        target_date, scope_label = _extract_request_log_scope(
-            remainder,
-            default_scope="today",
-        )
-        return RequestLogQuerySpec(
-            mode="overview",
-            target_date=target_date,
-            scope_label=scope_label,
-            limit=_extract_request_log_limit(remainder, default=5, max_limit=10),
-        )
-
-    target_date, scope_label = _extract_request_log_scope(
-        remainder,
-        default_scope="today",
-    )
-    return RequestLogQuerySpec(
-        mode="recent",
-        target_date=target_date,
-        scope_label=scope_label,
-        limit=_extract_request_log_limit(remainder, default=100, max_limit=100),
-        user_query=user_query,
-    )
-
-
-def _extract_request_log_user_query(text: str) -> str | None:
-    normalized = str(text or "").strip()
-    if not normalized:
+    # 요약을 원문 목록으로 바꾸거나 통계에서 사용자 필터를 버리고 전체를 조회하지 않는다.
+    if (user_query and (mode or summary)) or (summary and mode == "recent"):
         return None
+    mode = mode or ("overview" if summary else "recent")
+    default_limit, max_limit = {
+        "recent": (100, 100), "overview": (5, 10), "users": (10, 20), "routes": (10, 20),
+    }[mode]
 
-    working = _REQUEST_LOG_DATE_PATTERN.sub(" ", normalized)
-    working = re.sub(
-        r"\b(today|yesterday|all|recent|user|users|route|routes|summary|overview)\b",
-        " ",
-        working,
-        flags=re.IGNORECASE,
+    # 요청 로그의 현지 날짜로 한 번만 계산한다. 미지정은 오늘, 명시한 전체만 무제한이다.
+    if period in {"전체", "누적", "all"}:
+        target_date, scope_label = None, "전체 누적"
+    elif period and _REQUEST_LOG_DATE_PATTERN.fullmatch(period):
+        try:
+            target_date = datetime.strptime(period, "%Y-%m-%d").date().isoformat()
+        except ValueError:
+            return None
+        scope_label = f"`{target_date}`"
+    else:
+        today = datetime.now(ZoneInfo(s.REQUEST_LOG_TIMEZONE)).date()
+        yesterday = period in {"어제", "yesterday"}
+        target_date = (today - timedelta(days=1) if yesterday else today).isoformat()
+        scope_label = f"{'어제' if yesterday else '오늘'} (`{target_date}`)"
+    return RequestLogQuerySpec(
+        mode=mode, target_date=target_date, scope_label=scope_label,
+        limit=min(limit or default_limit, max_limit), user_query=user_query,
     )
-    working = re.sub(r"(?<![-\d])[1-9]\d?(?![-\d])", " ", working)
-    for token in (
-        "오늘",
-        "어제",
-        "전체",
-        "누적",
-        "최근",
-        "사용자",
-        "유저",
-        "라우트",
-        "경로",
-        "요약",
-        "통계",
-    ):
-        working = working.replace(token, " ")
-    compact = " ".join(working.split()).strip(" ,")
-    return compact or None
-
-
-def _extract_request_log_scope(
-    text: str,
-    *,
-    default_scope: str,
-) -> tuple[str | None, str]:
-    normalized = str(text or "").strip()
-    lowered = normalized.lower()
-
-    date_match = _REQUEST_LOG_DATE_PATTERN.search(normalized)
-    if date_match:
-        target_date = date_match.group(1)
-        return target_date, f"`{target_date}`"
-
-    if "어제" in normalized or "yesterday" in lowered:
-        target_date = _request_log_yesterday()
-        return target_date, f"어제 (`{target_date}`)"
-
-    if "오늘" in normalized or "today" in lowered:
-        target_date = _request_log_today()
-        return target_date, f"오늘 (`{target_date}`)"
-
-    if "전체" in normalized or "누적" in normalized or "all" in lowered:
-        return None, "전체 누적"
-
-    if default_scope == "today":
-        target_date = _request_log_today()
-        return target_date, f"오늘 (`{target_date}`)"
-    return None, "전체 누적"
-
-
-def _extract_request_log_limit(
-    text: str,
-    *,
-    default: int,
-    max_limit: int,
-) -> int:
-    match = _REQUEST_LOG_LIMIT_PATTERN.search(text or "")
-    if not match:
-        return default
-    return min(max(1, int(match.group(1))), max_limit)
 
 
 def _extract_s3_log_request(normalized_question: str) -> dict[str, str]:
-    path_match = cs.S3_LOG_PATH_PATTERN.search(normalized_question)
-    if path_match:
-        device_name = path_match.group(1)
-        log_date = path_match.group(2)
-        return {"kind": "log", "device_name": device_name, "log_date": log_date}
-
-    tokens = [token.strip().strip("`'\",.()[]{}") for token in normalized_question.split()]
-    date_token = ""
-    for token in tokens:
-        if cs.S3_LOG_DATE_TOKEN_PATTERN.match(token):
-            date_token = token
-            break
-        file_match = cs.S3_LOG_FILE_TOKEN_PATTERN.match(token)
-        if file_match:
-            date_token = file_match.group(1)
-            break
+    # 조회 문장을 토큰 전체로 대조한다. 첫 장비나 날짜를 고르고 나머지 지시를
+    # 무시하면 금지 문구, 복수 대상, 조회 방법 질문도 실제 로그를 읽게 된다.
+    device_name = date_token = ""
+    for token in normalized_question.split():
+        if token.lower() in cs.S3_LOG_RESERVED_TOKENS:
+            continue
+        path = cs.S3_LOG_PATH_PATTERN.fullmatch(token)
+        file = cs.S3_LOG_FILE_TOKEN_PATTERN.fullmatch(token)
+        if path and not device_name and not date_token:
+            device_name, date_token = path.groups()
+        elif file or cs.S3_LOG_DATE_TOKEN_PATTERN.fullmatch(token):
+            if date_token:
+                raise ValueError("조회할 날짜를 하루만 입력해줘")
+            date_token = file.group(1) if file else token
+        elif not device_name and cs.S3_DEVICE_NAME_PATTERN.fullmatch(token):
+            device_name = token
+        else:
+            raise ValueError("장비 한 대와 날짜 하루만 입력해줘. 예: s3 로그 MB-200 2026-03-04")
 
     if not date_token:
         raise ValueError("로그 조회는 날짜가 필요해. 예: s3 로그 <device-name> 2026-03-04")
@@ -520,26 +386,6 @@ def _extract_s3_log_request(normalized_question: str) -> dict[str, str]:
         datetime.strptime(date_token, "%Y-%m-%d")
     except ValueError as exc:
         raise ValueError("날짜 형식은 YYYY-MM-DD로 입력해줘") from exc
-
-    device_name = ""
-    for token in tokens:
-        if not token:
-            continue
-        if token == date_token:
-            continue
-        lowered = token.lower()
-        if lowered in cs.S3_LOG_RESERVED_TOKENS:
-            continue
-        if cs.S3_LOG_FILE_TOKEN_PATTERN.match(token):
-            continue
-        if "/" in token:
-            prefix, suffix = token.split("/", 1)
-            if cs.S3_LOG_FILE_TOKEN_PATTERN.match(suffix) and cs.S3_DEVICE_NAME_PATTERN.match(prefix):
-                device_name = prefix
-                break
-        if cs.S3_DEVICE_NAME_PATTERN.match(token):
-            device_name = token
-            break
 
     if not device_name:
         raise ValueError("장비명을 같이 입력해줘. 예: s3 로그 <device-name> 2026-03-04")
@@ -560,10 +406,13 @@ def _extract_s3_request(question: str) -> dict[str, str] | None:
         return _extract_s3_log_request(normalized)
 
     if any(keyword in normalized for keyword in ("초음파", "영상")) or "ultrasound" in lowered:
-        barcode = _extract_barcode(normalized)
-        if not barcode:
-            raise ValueError("영상 조회는 바코드(11자리 숫자)가 필요해. 예: s3 영상 12345678910")
-        return {"kind": "ultrasound", "barcode": barcode}
+        match = re.fullmatch(
+            r"s3\s+(?:(?:초음파\s*)?영상|초음파|ultrasound)\s+(?:바코드\s*)?(\d{11})"
+            r"(?:\s*(?:조회|확인|보여))?" + COMMAND_SUFFIX, normalized, re.IGNORECASE,
+        )
+        if not match:
+            raise ValueError("영상 조회는 바코드 하나만 입력해줘. 예: s3 영상 12345678910")
+        return {"kind": "ultrasound", "barcode": match.group(1)}
 
     raise ValueError("지원 형식: s3 영상 <바코드> 또는 s3 로그 <장비명> <YYYY-MM-DD>")
 

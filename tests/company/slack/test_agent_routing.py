@@ -1,94 +1,86 @@
-"""슬랙 멘션부터 API의 실제 경로 판정까지 검사한다. 외부 API와 발송만 막는다."""
+"""슬랙에서 일반 질문과 별도 권한이 필요한 요청의 전달 경계를 검증한다."""
 
 from dataclasses import replace
 
 import pytest
 
 from boxer_company.assistant.contracts import AssistantMessage, build_message_result
-from boxer_company.assistant.operations import (
-    match_live_device_company_operation_route,
-    match_mutation_capable_company_operation_route,
+from boxer_company.assistant.transport_contracts import (
+    MAX_CONTEXT_CHARS,
+    MAX_CONTEXT_ENTRIES,
+    MAX_OPERATION_CONTEXT_CHARS,
 )
 from boxer_company.team import context as team_context
 from boxer_company_adapter_slack.api.client import _serialize_request
-from boxer_company_api.assistant.routing import resolve_effective_turn_route
-from boxer_company_api.assistant.schemas import AssistantTurnInput
 from tests.company.slack import agent_fixtures
 from tests.company.slack.agent_fixtures import (
     AGENT_ANSWER,
     INCIDENT_ANSWER,
-    INCIDENT_THREAD,
+    INCIDENT_HISTORY,
     REPEATED_QUESTION,
 )
 
 send = agent_fixtures.send
-_NO_MATCH = build_message_result(
-    route="unhandled", outcome="no_evidence", fallback_reason="no_matching_route", body="대상 없음",
-)
-
-
-def test_investigation_requires_operations_but_cannot_start_device_actions(send):
-    (call,), _ = send(INCIDENT_THREAD[0][1], INCIDENT_ANSWER)
-    request = call.args[0]
-    turn = AssistantTurnInput.model_validate(_serialize_request(request, route_group=call.kwargs["route_group"]))
-    assert turn.auditContext is not None and turn.agentRoute == INCIDENT_ANSWER.route
-    received = turn.to_company_request(request.request_id)
-    assert match_live_device_company_operation_route(received) is None
-    assert match_mutation_capable_company_operation_route(received) is None
-    assert resolve_effective_turn_route(received, client_route_group="natural_language_read").client_hint_mismatch
 
 
 def test_sync_followup_requires_an_incident_from_the_same_actor(send):
-    history = ({"kind": "message", "source": "slack", "author_id": "U1", "text": INCIDENT_THREAD[0][1]},)
-    for actor, group, result in (("U1", "operations", INCIDENT_ANSWER), ("U2", "natural_language_read", AGENT_ANSWER)):
-        (call,), answer = send("그럼 동기화가 안 된 거야?", result, actor=actor, context=history)
+    for actor, group, result in (("U1", "operations", INCIDENT_ANSWER), ("U2", "question", AGENT_ANSWER)):
+        (call,), answer = send("그럼 동기화가 안 된 거야?", result, actor=actor, context=INCIDENT_HISTORY)
         assert call.kwargs["route_group"] == group
         assert answer == result
 
 
-@pytest.mark.parametrize(("question", "group", "route"), (
-    ("2026-12-03 MB2-X00001에서 81000000000을 스캔한 로그를 분석해줘", "log", "barcode_log_analysis"),
-    ("81000000000 2026-12-03 테스트산부인과 3진료실에서 녹화 실패 원인 분석", "failure", "recording_failure_analysis"),
-))
-def test_explicit_recording_analysis_keeps_the_location_aware_read_route(send, question, group, route):
-    expected = build_message_result(route=route, outcome="answered", body="저장 로그 조회")
-    (call,), answer = send(question, expected)
-    assert call.kwargs["route_group"] == group and answer == expected
-    request = call.args[0]
-    turn = AssistantTurnInput.model_validate(_serialize_request(request, route_group=group))
-    received = turn.to_company_request(request.request_id)
-    effective = resolve_effective_turn_route(received, client_route_group=turn.routeGroup)
-    assert not effective.client_hint_mismatch and effective.route_group == group
-    assert match_live_device_company_operation_route(received) is None
-
-
-def test_agent_precedes_read_and_falls_back_only_on_validated_miss(send):
-    count = build_message_result(route="recordings_filter", outcome="answered", body="집계 결과")
-    question = "81000000000 어제 영상 몇 개야?"
-    (call,), answer = send(question, AGENT_ANSWER)
-    assert call.kwargs["route_group"] == "natural_language_read" and answer == AGENT_ANSWER
-    calls, answer = send(question, _NO_MATCH, count)
-    assert [c.kwargs["route_group"] for c in calls] == ["natural_language_read", "structured"]
-    assert calls[0].args[0].metadata["agent_route"] == AGENT_ANSWER.route
-    assert "agent_route" not in calls[1].args[0].metadata
-    assert answer == count
-    (call,), answer = send("cfg1_barcode_sync_date가 11/26이면 무슨 뜻이야?", AGENT_ANSWER)
-    assert call.kwargs["route_group"] == "natural_language_read" and answer == AGENT_ANSWER
-
-
-def test_stored_question_and_bot_are_not_agent_input(send, monkeypatch):
+def test_stored_question_uses_api_but_bot_and_disabled_keep_legacy_route(send, monkeypatch):
     monkeypatch.setattr(team_context, "TEAM_MEMBER_PROFILES", ({"name": "테스터", "user_id": "U2"},))
     chat = build_message_result(route="company_freeform", outcome="answered", body="응답")
-    (call,), answer = send("테스터가 최근 뭐랬어?", chat)
-    assert call.kwargs["route_group"] == "freeform" and answer == chat
+    (call,), answer = send("테스터가 최근 뭐랬어?", chat, context=INCIDENT_HISTORY)
+    assert call.kwargs["route_group"] == "question" and answer == chat
+    assert not call.args[0].context_entries
     count = build_message_result(route="recordings_filter", outcome="answered", body="집계 결과")
     for options in ({"bot": True}, {"enabled": False}):
         (call,), answer = send("81000000000 어제 영상 몇 개야?", count, **options)
         assert call.kwargs["route_group"] == "structured" and answer == count
 
 
+@pytest.mark.parametrize("question", ("이 장비 접속이 왜 안 돼?", "이거 왜 그래?"))
+def test_question_preserves_whole_root_and_latest_reply_within_both_limits(send, question):
+    root = {"created_at": "1797300000.000001", "text": "예시병원 / 2진료실"}
+    replies = [
+        {"created_at": f"1797300000.{i:06d}", "text": f"{i} " + "가" * 500}
+        for i in range(2, MAX_CONTEXT_ENTRIES + 2)
+    ]
+    (call,), _ = send(question, AGENT_ANSWER, context=[root, *replies])
+    sent = _serialize_request(call.args[0], route_group="question")["contextEntries"]
+    assert sent[0]["text"] == root["text"] and sent[-1]["text"] == replies[-1]["text"]
+    assert len(sent) <= MAX_CONTEXT_ENTRIES and sum(len(entry["text"]) for entry in sent) <= MAX_CONTEXT_CHARS
+
+
+def test_question_does_not_use_a_partial_root_to_select_one_device(send):
+    # 잘린 원글에 두 번째 진료실만 누락되면 첫 위치가 유일한 후보로 보이게 된다.
+    root = {"kind": "message", "source": "slack", "created_at": "1797300000.000001",
+            "text": "예시병원 / 2진료실 " + "가" * MAX_CONTEXT_CHARS + " / 3진료실"}
+    reply = {**root, "created_at": "1797300000.000002", "text": "SSH 접속 실패"}
+    (call,), _ = send("이 장비 연결 상태 알려줘", AGENT_ANSWER, context=(root, reply))
+    payload = _serialize_request(call.args[0], route_group="question")
+    assert [entry["text"] for entry in payload["contextEntries"]] == [reply["text"]]
+
+
+def test_file_followup_never_transmits_a_barcode_without_its_device(send):
+    # 다른 사람의 댓글을 함께 보내면 바코드 길이만 남아 장비 조건이 잘릴 수 있다.
+    previous = {"author_id": "U1", "created_at": "1797300000.000001", "text": "81000000000 MB2-X00001"}
+    reply = {"author_id": "U2", "created_at": "1797300000.000002", "text": "가" * (MAX_OPERATION_CONTEXT_CHARS - 11)}
+    result = build_message_result(route="device_file_download", outcome="needs_input", body="대상 확인")
+    (call,), _ = send("2026-12-18 영상다운", result, context=(previous, reply))
+    sent = _serialize_request(call.args[0], route_group="operations")["contextEntries"]
+    assert [entry["text"] for entry in sent] == [previous["text"]]
+
+
 @pytest.mark.parametrize(("question", "result", "group"), (
     ("MB2-X00001 장비 정보", "device_detail", "device_detail"),
+    ("가상병원에 등록된 장비 목록 알려줘", "devices_filter", "device_detail"),
+    ("MB2-X00001 원격 접속 ping 확인", "device_remote_access_probe", "operations"),
+    ("MB2-X00001 장비 상태", "device_status_probe", "operations"),
+    ("MB2-X00001 진단 시작", "device_diagnostic_snapshot", "operations"),
     ("81000000000 핑크바코드로 등록된 이유는?", "barcode_pink_classification_reason", "operations"),
     ("81000000000 유효성 검사해줘", "barcode_validation_status", "operations"),
     ("81000000000 유저 조회", "app_user_lookup", "operations"),
@@ -99,10 +91,23 @@ def test_protected_queries_never_use_early_read(send, question, result, group):
     assert call.kwargs["route_group"] == group and answer == expected
 
 
-def test_ambiguous_device_detail_or_diagnostic_asks_before_any_probe(send):
-    calls, answer = send("MB2-X00001 왜 장비 정보 이상해?")
-    assert not calls
-    assert "장비 정보" in answer and "진단 시작" in answer
+@pytest.mark.parametrize("question", (
+    "MB2-X00001 왜 장비 정보 이상해?",
+    "mommybox-v2 전원 꺼",
+    "<@UOTHER> MB2-X00001 스캐너 패치",
+))
+def test_only_an_unambiguous_command_can_enter_device_operations(send, question):
+    (call,), answer = send(question, AGENT_ANSWER)
+    assert call.kwargs["route_group"] == "question" and answer == AGENT_ANSWER
+
+
+@pytest.mark.parametrize(("question", "options"), (
+    ("MB2-X00001 ping은 되는데 SSH 왜 안 돼?", {"bot": True}),
+    ("MB2-X00001 PING 실패할 때 장비 상태는?", {"enabled": False}),
+))
+def test_legacy_ping_symptom_cannot_start_a_probe(send, question, options):
+    calls, answer = send(question, **options)
+    assert not calls and "원격 접속 ping 확인" in answer
 
 
 @pytest.mark.parametrize(("question", "response"), (

@@ -209,6 +209,24 @@ def _client(
 
 
 class CompanyApiClientContractTests(unittest.TestCase):
+    def test_question_rejects_injected_device_and_memory_scope_before_sending(self) -> None:
+        stamp = "1785312000.000001"
+        request = _request(metadata={"channel_id": "C1", "message_id": stamp})
+        identity = {
+            "workspaceId": "T1", "channelId": "C1", "actorId": "U1",
+            "threadTs": stamp, "currentMessageTs": stamp,
+            "channelKind": "channel", "triggerKind": "app_mention",
+        }
+        session = _FakeSession()
+        api = _client(session)
+        for invalid in (
+            replace(request, metadata={**request.metadata, "device_name": "MB2-X00001"}),
+            replace(request, memory_context={**identity, "retrievalId": "previous"}),
+        ):
+            with self.assertRaises(CompanyApiContractError):
+                api.answer(invalid, route_group="question")
+        self.assertFalse(session.calls)
+
     def test_progress_malformed_error_and_eof_are_ambiguous_no_retry(
         self,
     ) -> None:
@@ -295,7 +313,7 @@ class CompanyApiClientContractTests(unittest.TestCase):
         with self.assertRaises(CompanyApiContractError):
             _client(session).answer(request, route_group="operations")
 
-    def test_operations_and_natural_language_read_never_retry_transport_or_503(
+    def test_operations_and_questions_never_retry_transport_or_503(
         self,
     ) -> None:
         # 장비 작업과 자연어 해석은 전송 결과가 불명확하거나 503이어도
@@ -319,7 +337,7 @@ class CompanyApiClientContractTests(unittest.TestCase):
                 CompanyApiAvailabilityError,
             ),
         )
-        for route_group in ("device_detail", "operations", "natural_language_read"):
+        for route_group in ("question", "device_detail", "operations", "natural_language_read"):
             for first_result, error_type in cases:
                 with self.subTest(
                     route_group=route_group,

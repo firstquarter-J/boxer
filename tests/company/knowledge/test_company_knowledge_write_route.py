@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from unittest.mock import Mock
 
 from boxer_company.assistant.contracts import CompanyAssistantRequest
@@ -37,6 +38,13 @@ def _request() -> CompanyAssistantRequest:
 
 
 class ThreadPlaybookLearningAssistantRouteTests(unittest.TestCase):
+    def test_discussing_or_negating_learning_never_stores_the_thread(self) -> None:
+        learner = Mock()
+        route = ThreadPlaybookLearningAssistantRoute(learner=learner, context_max_chars=5_000)
+        for question in ("스레드 학습 방법 알려줘", "이 스레드 학습하지 마", "이 스레드 학습하고 장비 꺼줘"):
+            self.assertIsNone(route.handle(replace(_request(), question=question)))
+        learner.assert_not_called()
+
     def test_calls_learner_with_server_derived_thread_scope(self) -> None:
         captured: dict[str, object] = {}
         claude_client = object()

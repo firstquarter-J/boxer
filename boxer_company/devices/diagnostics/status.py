@@ -34,6 +34,7 @@ from boxer_company.devices.ssh_security import (
 )
 from boxer_company.integrations.mda import (
     _get_mda_device_detail,
+    _reported_ssh_ready,
     _send_mda_device_ping,
     _wait_for_mda_device_agent_ssh,
 )
@@ -593,11 +594,8 @@ def _build_led_pattern_help_evidence(question: str) -> dict[str, Any]:
     }
 
 
-def _build_led_pattern_help_reply(question: str) -> str:
-    evidence = _build_led_pattern_help_evidence(question)
-    interpretation = evidence.get("patternInterpretation") if isinstance(evidence, dict) else {}
-    if not isinstance(interpretation, dict):
-        interpretation = {}
+def _build_led_pattern_help_reply(interpretation: dict[str, Any]) -> str:
+    """근거를 만들 때 확정한 LED 패턴으로 모델을 쓸 수 없을 때의 안내를 작성한다."""
 
     reference_states = []
     related_state_names = {
@@ -2372,7 +2370,7 @@ def _build_mda_ping_line(ping_result: dict[str, Any] | None) -> str:
     payload = ping_result if isinstance(ping_result, dict) else {}
     raw_status = payload.get("status")
     ping_status = raw_status if isinstance(raw_status, bool) else None
-    ping_message = _display_mda_ping_message(_display_value(payload.get("message"), default=""))
+    ping_message = _display_mda_ping_message(payload.get("message"))
     line = f"• ping 전송 여부: {_format_remote_access_status_display(ping_status, positive='성공', negative='실패')}"
     if ping_message:
         line = f"{line} | {ping_message}"
@@ -2426,24 +2424,6 @@ def _append_remote_access_notion_section(
     return f"{normalized_text}\n\n{section}"
 
 
-def _extract_remote_access_state(device_info: dict[str, Any]) -> dict[str, Any]:
-    device_connected = bool(device_info.get("deviceIsConnected")) if "deviceIsConnected" in device_info else None
-    agent_connected = bool(device_info.get("isConnected")) if "isConnected" in device_info else None
-    agent_ssh = device_info.get("agentSsh") if isinstance(device_info.get("agentSsh"), dict) else {}
-    host = _display_value(agent_ssh.get("host"), default="")
-    try:
-        port = int(agent_ssh.get("port") or 0)
-    except (TypeError, ValueError):
-        port = 0
-    return {
-        "deviceConnected": device_connected,
-        "agentConnected": agent_connected,
-        "host": host,
-        "port": port,
-        "hasSshInfo": bool(host) and port > 0,
-    }
-
-
 def _render_single_probe_result(
     *,
     title: str,
@@ -2475,39 +2455,43 @@ def _build_remote_access_diagnosis(
     device_info: dict[str, Any],
 ) -> dict[str, str]:
     ping_message_lower = ping_message.lower()
-    remote_state = _extract_remote_access_state(device_info)
-    device_connected = remote_state["deviceConnected"]
-    agent_connected = remote_state["agentConnected"]
-    ssh_ready = bool(remote_state["hasSshInfo"])
-    has_ssh_info = bool(remote_state["host"]) or bool(remote_state["port"])
+    device_connected = device_info.get("deviceIsConnected")
+    agent_connected = device_info.get("isConnected")
+    ssh_ready = _reported_ssh_ready(device_info.get("agentSsh"))
 
     if "not found" in ping_message_lower or "장비 상태를 찾지 못" in ping_message:
         return {
             "summary": "MDA에서 장비 상태를 못 찾아서 실시간 원격 접속 판단이 아직 안 돼",
             "action": "장비명과 MDA 등록 상태를 먼저 확인해",
         }
-    if ping_status and device_connected is None and agent_connected is None and not has_ssh_info:
+    if ping_status and device_connected is None and agent_connected is None and ssh_ready is None:
         return {
             "summary": "장비 ping 전송은 성공했지만 상세 상태를 아직 못 읽었어",
             "action": "잠시 후 다시 점검하거나 MDA 장비 상세 상태를 확인해",
         }
-    if not ping_status or device_connected is False:
+    # 명령 전송 실패와 장비의 연결 상태는 서로 다른 관측값이다.
+    if not ping_status:
         return {
-            "summary": "박서가 직접 ping도 못 보냈어. 장비 자체가 MDA 기준 offline이라 병원 네트워크나 장비 연결 문제를 먼저 봐야 해",
+            "summary": "MDA에서 ping 전송에 실패했어. 전송 결과만으로 장비의 연결 상태를 확정할 수 없어",
+            "action": "MDA의 앱과 에이전트 연결 상태, 마지막 갱신 시각을 확인해",
+        }
+    if device_connected is False:
+        return {
+            "summary": "MDA에 장비 앱이 미연결로 표시돼",
             "action": "장비 전원, 병원 네트워크, 앱 연결 상태를 먼저 확인한 뒤 다시 점검해",
         }
     if agent_connected is False:
         return {
-            "summary": "장비 통신은 보이는데 원격 접속 준비가 안 된 상태야",
+            "summary": "MDA에 에이전트가 미연결로 표시돼",
             "action": "장비 쪽 원격 접속 서비스 상태를 먼저 확인해",
         }
     if not ssh_ready:
         return {
-            "summary": "장비는 온라인인데 SSH 접속이 안 열려 있어 보여. 병원 네트워크 쪽 문제로 보는 게 맞고, 특히 SSH 방화벽이나 포트 제한 가능성이 커",
-            "action": "병원 쪽 방화벽, 포트 22 제한, 원격 접속 허용 정책을 확인해",
+            "summary": "MDA에 SSH 터널 종료가 보고됐어" if ssh_ready is False else "MDA에서 SSH 접속 정보를 확인하지 못했어",
+            "action": "에이전트의 터널 생성 상태와 저장된 SSH 오류를 확인해",
         }
     return {
-        "summary": "장비 통신과 SSH 접속 경로는 둘 다 보여. 실제 SSH 접속 실패면 인증값, 포트, 일시 상태를 확인하면 돼",
+        "summary": "MDA에 SSH 접속 정보가 있어. 실제 SSH 접속 성공 여부는 확인하지 못했어",
         "action": "SSH 계정/비밀번호, 포트, 접속 시각 기준 상태를 같이 확인해",
     }
 
@@ -2522,7 +2506,7 @@ def _build_status_overview_ssh_unavailable_guidance(
     payload = ping_result if isinstance(ping_result, dict) else {}
     raw_status = payload.get("status")
     ping_status = raw_status if isinstance(raw_status, bool) else None
-    ping_message = _display_mda_ping_message(_display_value(payload.get("message"), default=""))
+    ping_message = _display_mda_ping_message(payload.get("message"))
 
     if normalized_reason == "ssh_auth_failed":
         return {
@@ -2559,33 +2543,32 @@ def _build_status_overview_ssh_unavailable_guidance(
     }
 
 
+def _diagnose_remote_access_probe(
+    device_info: dict[str, Any], ping_result: dict[str, Any],
+) -> dict[str, str]:
+    """명시적 점검의 본문과 근거에 같은 MDA 관측과 판단을 사용한다."""
+    return _build_remote_access_diagnosis(
+        ping_status=bool(ping_result.get("status")),
+        ping_message=_display_mda_ping_message(ping_result.get("message")),
+        device_info=device_info,
+    )
+
+
 def _render_device_remote_access_probe_result(
     *,
     device_name: str,
     device_info: dict[str, Any],
     ping_result: dict[str, Any],
+    diagnosis: dict[str, str] | None = None,
 ) -> str:
     lines = _build_device_header_lines(
         title="*장비 원격 접속 점검*",
         device_name=device_name,
         device_info=device_info,
     )
-
-    ping_status = bool(ping_result.get("status"))
-    ping_message = _display_mda_ping_message(_display_value(ping_result.get("message"), default=""))
-    agent_connected = bool(device_info.get("isConnected")) if "isConnected" in device_info else None
-    agent_ssh = device_info.get("agentSsh") if isinstance(device_info.get("agentSsh"), dict) else {}
-    host = _display_value(agent_ssh.get("host"), default="")
-    try:
-        port = int(agent_ssh.get("port") or 0)
-    except (TypeError, ValueError):
-        port = 0
-    ssh_ready = True if host and port > 0 else False if agent_ssh or agent_connected is not None else None
-    diagnosis = _build_remote_access_diagnosis(
-        ping_status=ping_status,
-        ping_message=ping_message,
-        device_info=device_info,
-    )
+    ssh_ready = _reported_ssh_ready(device_info.get("agentSsh"))
+    if diagnosis is None:
+        diagnosis = _diagnose_remote_access_probe(device_info, ping_result)
 
     lines.append(_build_mda_ping_line(ping_result))
     lines.append(
@@ -3460,10 +3443,10 @@ def _probe_device_remote_access(device_name: str) -> tuple[str, dict[str, Any]]:
         "deviceName": normalized_device_name,
     }
     ping_result = _send_mda_device_ping(normalized_device_name)
-    remote_state = _extract_remote_access_state(device_info)
+    diagnosis = _diagnose_remote_access_probe(device_info, ping_result)
     notion_references = (
         _select_remote_access_notion_references()
-        if (not bool(remote_state["hasSshInfo"]) or not bool(ping_result.get("status")))
+        if not _reported_ssh_ready(device_info.get("agentSsh")) or not ping_result.get("status")
         else []
     )
     evidence_payload: dict[str, Any] = {
@@ -3483,12 +3466,9 @@ def _probe_device_remote_access(device_name: str) -> tuple[str, dict[str, Any]]:
         device_name=normalized_device_name,
         device_info=device_info,
         ping_result=ping_result,
+        diagnosis=diagnosis,
     )
-    evidence_payload["diagnosis"] = _build_remote_access_diagnosis(
-        ping_status=bool(ping_result.get("status")),
-        ping_message=_display_mda_ping_message(_display_value(ping_result.get("message"), default="")),
-        device_info=device_info,
-    )
+    evidence_payload["diagnosis"] = diagnosis
     if notion_references:
         result_text = _append_remote_access_notion_section(result_text, notion_references)
     return result_text, evidence_payload

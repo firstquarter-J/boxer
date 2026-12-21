@@ -165,6 +165,16 @@ class CompanyApiRuntimeIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(device_query.call_args.kwargs["status"], "ACTIVE")
 
+        # 이전 클라이언트가 상세 조회로 분류해도 설명 요청으로는 SSH를 열지 않는다.
+        device_query.reset_mock()
+        with TestClient(app) as client:
+            client.post(
+                "/internal/v1/assistant/turns",
+                headers={**headers, "X-Request-ID": "req-device-help"},
+                json={**payload, "question": "MB2-C00419 장비 정보 조회 방법 알려줘", "scope": None},
+            )
+        device_query.assert_not_called()
+
         # 별도 HTTP turn도 독립된 최초 open 예산을 하나씩 받는다.
         device_query.reset_mock()
         with TestClient(app) as client:

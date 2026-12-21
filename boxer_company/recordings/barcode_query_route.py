@@ -1,9 +1,38 @@
 from __future__ import annotations
 
+import logging
+import re
+from collections.abc import Callable
+from datetime import date
+
+import pymysql
+
+from boxer_company.accounts.barcode_validation import (
+    _query_barcode_pink_classification_reason,
+    _query_barcode_validation_status,
+)
+from boxer_company.assistant.answer_composer import (
+    CompanyEvidenceAnswerComposer,
+    CompanyEvidenceAnswerPolicy,
+)
+from boxer_company.assistant.commonmark import slack_mrkdwn_to_commonmark
+from boxer_company.assistant.contracts import (
+    CompanyAssistantRequest,
+    CompanyAssistantResult,
+    SourceReference,
+    build_message_result,
+)
+from boxer_company.assistant.routing.common import _current_local_date
+from boxer_company.assistant.routing.operations import (
+    _is_barcode_pink_classification_reason_request,
+    _is_barcode_validation_status_request,
+    _is_recording_streaming_restore_request,
+)
+
 # Read matcher와 transport source 검증은 Slack/API가 공유하는 순수 정본을 쓴다.
 from boxer_company.assistant.routing.read import (
-    AssistantRequestScopeMismatch,
     _BABY_MAGIC_RESULT_LINK_PATTERN,
+    AssistantRequestScopeMismatch,
     _extract_log_date_with_presence,
     _is_baby_ai_list_request_without_barcode,
     _is_barcode_all_recorded_dates_request,
@@ -14,48 +43,16 @@ from boxer_company.assistant.routing.read import (
     _is_barcode_video_length_request,
     _is_barcode_video_list_request,
     _is_barcode_video_recorded_on_date_request,
-    has_structured_location_filter,
+    barcode_scope_error,
     is_safe_baby_magic_source_uri,
+    match_barcode_query_route,
     resolve_assistant_request_scope,
 )
-from boxer_company.assistant.routing.operations import (
-    _is_barcode_pink_classification_reason_request,
-    _is_barcode_validation_status_request,
-    _is_recording_streaming_restore_request,
-)
-from boxer_company.assistant.routing.common import _current_local_date
-
-import logging
-import re
-from datetime import date
-from typing import Callable
-
-import pymysql
-
-from boxer_company.config import settings as cs
-from boxer_company.assistant.answer_composer import (
-    CompanyEvidenceAnswerComposer,
-    CompanyEvidenceAnswerPolicy,
-)
-from boxer_company.assistant.commonmark import slack_mrkdwn_to_commonmark
-from boxer_company.assistant.contracts import (
-    build_message_result,
-    CompanyAssistantRequest,
-    CompanyAssistantResult,
-    SourceReference,
-)
-from boxer_company.recordings.context import (
-    RecordingsContextBarcodeMismatch,
-    RequestScopedRecordingsContext,
-)
-from boxer_company.recordings.query_dates import _date_candidate, recording_count_dates
 from boxer_company.assistant.scope_guard import (
     build_scope_mismatch_result,
 )
-from boxer_company.accounts.barcode_validation import (
-    _query_barcode_pink_classification_reason,
-    _query_barcode_validation_status,
-)
+from boxer_company.assistant.transport_contracts import AGENT_READ_ROUTE
+from boxer_company.config import settings as cs
 from boxer_company.integrations.box_db import (
     _query_all_recorded_dates_by_barcode,
     _query_baby_ai_list_by_barcode,
@@ -71,6 +68,28 @@ from boxer_company.knowledge.evidence_rules import (
     _build_company_retrieval_rules,
     _transform_company_retrieval_payload,
 )
+from boxer_company.recordings.analysis_scope import validate_barcode_read
+from boxer_company.recordings.context import (
+    RecordingsContextBarcodeMismatch,
+    RequestScopedRecordingsContext,
+)
+from boxer_company.recordings.query_dates import (
+    _date_candidate,
+    _DateCandidate,
+    recording_count_dates,
+)
+
+# 기존 handle의 판정 순서와 응답 이름을 유지한다. 일반 질문은 서버에서 허용한
+# 이름만 대조하며 아래의 표현별 판정 함수나 MDA, 복구 실행기로 다시 보내지 않는다.
+_DETAIL_QUERIES = {
+    "baby_ai_list": (_is_barcode_baby_ai_list_request, "barcode_baby_ai_list", "베이비매직 목록"),
+    "video_info": (_is_barcode_video_info_request, "barcode_video_info", "영상 정보"),
+    "video_list": (_is_barcode_video_list_request, "barcode_video_list", "영상 목록"),
+    "video_length": (_is_barcode_video_length_request, "barcode_video_length", "영상 길이"),
+    "recording_dates": (_is_barcode_all_recorded_dates_request, "barcode_all_recorded_dates", "전체 녹화 날짜"),
+}
+
+
 class BarcodeQueryAssistantRoute:
     name = "barcode_query"
 
@@ -128,6 +147,16 @@ class BarcodeQueryAssistantRoute:
             # 복원은 7단계 action API 대상이므로 기존 정책 가드와 Slack 경로에 남긴다.
             return None
 
+        # 구버전의 집계와 상세도 같은 범위를 지킨다. 분석 등 다른 경로의
+        # 질문까지 막지 않도록 실제 바코드 조회로 분류된 경우에만 되묻는다.
+        if barcode and (error := barcode_scope_error(question, scope)):
+            route = match_barcode_query_route(request)
+            if not route:
+                return None
+            return build_message_result(
+                route=route, outcome="needs_input", body=error, fallback_reason="unsupported_recordings_scope",
+            )
+
         if barcode and _is_barcode_video_count_request(question, barcode):
             # 한 바코드의 개수만 지원한다. 질문에 들어 있는 조건을 버리고 전체를 조회하지 않는다.
             if len(set(cs.BARCODE_PATTERN.findall(question))) > 1:
@@ -136,13 +165,6 @@ class BarcodeQueryAssistantRoute:
                     outcome="needs_input",
                     body="확인할 11자리 바코드 하나를 알려줘.",
                     fallback_reason="ambiguous_request",
-                )
-            if scope.hospital_name or scope.room_name or scope.device_name or has_structured_location_filter(question):
-                return build_message_result(
-                    route="barcode_video_count",
-                    outcome="needs_input",
-                    body="바코드별 개수를 보려면 병원, 병실이나 장비 조건을 빼고 다시 물어봐줘.",
-                    fallback_reason="unsupported_recordings_scope",
                 )
             dates = recording_count_dates(question, _current_local_date())
             if dates.ambiguous:
@@ -162,88 +184,10 @@ class BarcodeQueryAssistantRoute:
                 fallback_reason="missing_barcode",
             )
 
-        if _is_barcode_baby_ai_list_request(question, barcode):
-            def query_baby_ai() -> str:
-                target_date, has_requested_date = _extract_log_date_with_presence(
-                    question
-                )
-                return _query_baby_ai_list_by_barcode(
-                    barcode or "",
-                    target_date if has_requested_date else None,
-                )
-
-            return self._run_query(
-                route="barcode_baby_ai_list",
-                query=query_baby_ai,
-                body_builder=_to_baby_magic_commonmark,
-                source_builder=_build_baby_magic_sources,
-                format_error_prefix="베이비매직 목록 조회 요청 형식 오류",
-                dependency_error="베이비매직 목록 조회 중 오류가 발생했어. DB 연결 정보와 네트워크 상태를 확인해줘",
-                retry_error="베이비매직 목록 조회 중 오류가 발생했어. 잠시 후 다시 시도해줘",
-                request_id=request.request_id,
-            )
-
-        if _is_barcode_video_info_request(question, barcode):
-            return self._run_recordings_query(
-                route="barcode_video_info",
-                query=lambda context: _query_recordings_detail_by_barcode(
-                    barcode or "",
-                    recordings_context=context,
-                ),
-                dependency_error="영상 정보 조회 중 오류가 발생했어. DB 연결 정보와 네트워크 상태를 확인해줘",
-                retry_error="영상 정보 조회 중 오류가 발생했어. 잠시 후 다시 시도해줘",
-                request_id=request.request_id,
-            )
-
-        if _is_barcode_video_list_request(question, barcode):
-            return self._run_recordings_query(
-                route="barcode_video_list",
-                query=lambda context: _query_recordings_list_by_barcode(
-                    barcode or "",
-                    recordings_context=context,
-                ),
-                dependency_error="영상 목록 조회 중 오류가 발생했어. DB 연결 정보와 네트워크 상태를 확인해줘",
-                retry_error="영상 목록 조회 중 오류가 발생했어. 잠시 후 다시 시도해줘",
-                request_id=request.request_id,
-            )
-
-        if _is_barcode_video_length_request(question, barcode):
-            def query_length() -> str:
-                context = self._recordings.get()
-                target_date, has_requested_date = _extract_log_date_with_presence(
-                    question
-                )
-                if has_requested_date:
-                    return _query_recordings_length_on_date_by_barcode(
-                        barcode or "",
-                        target_date,
-                        recordings_context=context,
-                    )
-                return _query_recordings_length_by_barcode(
-                    barcode or "",
-                    recordings_context=context,
-                )
-
-            return self._run_query(
-                route="barcode_video_length",
-                query=query_length,
-                format_error_prefix="영상 길이 조회 요청 형식 오류",
-                dependency_error="영상 길이 조회 중 오류가 발생했어. DB 연결 정보와 네트워크 상태를 확인해줘",
-                retry_error="영상 길이 조회 중 오류가 발생했어. 잠시 후 다시 시도해줘",
-                request_id=request.request_id,
-            )
-
-        if _is_barcode_all_recorded_dates_request(question, barcode):
-            return self._run_recordings_query(
-                route="barcode_all_recorded_dates",
-                query=lambda context: _query_all_recorded_dates_by_barcode(
-                    barcode or "",
-                    recordings_context=context,
-                ),
-                dependency_error="전체 녹화 날짜 조회 중 오류가 발생했어. DB 연결 정보와 네트워크 상태를 확인해줘",
-                retry_error="전체 녹화 날짜 조회 중 오류가 발생했어. 잠시 후 다시 시도해줘",
-                request_id=request.request_id,
-            )
+        if barcode:
+            for tool, (matches, _, _) in _DETAIL_QUERIES.items():
+                if matches(question, barcode):
+                    return self._run_details(request, tool, barcode)
 
         last_requested = _is_barcode_last_recorded_at_request(question, barcode)
         if barcode and (last_requested or _is_barcode_video_recorded_on_date_request(question, barcode)):
@@ -264,6 +208,63 @@ class BarcodeQueryAssistantRoute:
             assert day.target_date is not None
             return self.answer_recorded_on_date(request, barcode, day.target_date)
         return None
+
+    def answer_selected(
+        self, request: CompanyAssistantRequest, skill: str,
+    ) -> CompanyAssistantResult:
+        """LLM이 선택한 단일 조회의 대상과 조건을 원문에서 검증한 뒤 기존 DB 읽기만 실행한다."""
+        if skill not in _DETAIL_QUERIES:
+            return build_message_result(
+                route=AGENT_READ_ROUTE, outcome="denied", fallback_reason="unsupported_detail_tool",
+                body="지원하는 영상 조회 항목을 알려줘.",
+            )
+        scope = validate_barcode_read(
+            request, route=_DETAIL_QUERIES[skill][1], expected_barcode=self._recordings.barcode,
+            supports_day=skill in {"video_length", "baby_ai_list"},
+        )
+        if isinstance(scope, CompanyAssistantResult):
+            return scope
+        barcode, dates = scope
+        return self._run_details(request, skill, barcode, dates)
+
+    def _run_details(
+        self, request: CompanyAssistantRequest, tool: str, barcode: str, dates: _DateCandidate | None = None,
+    ) -> CompanyAssistantResult:
+        """두 경로에서 조회 본문, 응답 이름, 오류 처리와 베이비매직 링크 검증을 공유한다."""
+        _, route, title = _DETAIL_QUERIES[tool]
+
+        def target_day() -> str | None:
+            # 기존 경로의 날짜 파싱 오류는 _run_query가 기존 안내 문구로 바꾼다.
+            if dates is not None:
+                return dates.target_date.isoformat() if dates.target_date else None
+            day, specified = _extract_log_date_with_presence(request.question)
+            return day if specified else None
+
+        def query() -> str:
+            if tool == "baby_ai_list":
+                return _query_baby_ai_list_by_barcode(barcode, target_day())
+            context = self._recordings.get(requested_barcode=barcode)
+            if tool == "video_length":
+                if day := target_day():
+                    return _query_recordings_length_on_date_by_barcode(barcode, day, recordings_context=context)
+                return _query_recordings_length_by_barcode(barcode, recordings_context=context)
+            read = {
+                "video_info": _query_recordings_detail_by_barcode,
+                "video_list": _query_recordings_list_by_barcode,
+                "recording_dates": _query_all_recorded_dates_by_barcode,
+            }[tool]
+            return read(barcode, recordings_context=context)
+
+        baby_ai = tool == "baby_ai_list"
+        error_title = title if baby_ai or tool == "video_length" else "바코드"
+        return self._run_query(
+            route=route, query=query, request_id=request.request_id,
+            body_builder=_to_baby_magic_commonmark if baby_ai else None,
+            source_builder=_build_baby_magic_sources if baby_ai else None,
+            format_error_prefix=f"{error_title} 조회 요청 형식 오류",
+            dependency_error=f"{title} 조회 중 오류가 발생했어. DB 연결 정보와 네트워크 상태를 확인해줘",
+            retry_error=f"{title} 조회 중 오류가 발생했어. 잠시 후 다시 시도해줘",
+        )
 
     # 규칙 경로와 서버가 승인한 자연어 경로에서 같은 조회 및 응답 계약을 사용한다.
     def answer_video_count(
@@ -442,24 +443,6 @@ class BarcodeQueryAssistantRoute:
                 body=retry_error,
                 fallback_reason="query_error",
             )
-
-    def _run_recordings_query(
-        self,
-        *,
-        route: str,
-        query: Callable[[dict], str],
-        dependency_error: str,
-        retry_error: str,
-        request_id: str,
-    ) -> CompanyAssistantResult:
-        return self._run_query(
-            route=route,
-            query=lambda: query(self._recordings.get()),
-            format_error_prefix="바코드 조회 요청 형식 오류",
-            dependency_error=dependency_error,
-            retry_error=retry_error,
-            request_id=request_id,
-        )
 
     def _run_query(
         self,

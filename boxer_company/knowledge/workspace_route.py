@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import logging
-from typing import Any, Callable
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from typing import Any
 
 from boxer import AnswerEngine
 from boxer_company.assistant.answer_composer import (
@@ -11,14 +12,19 @@ from boxer_company.assistant.answer_composer import (
     CompanyEvidenceAnswerPolicy,
 )
 from boxer_company.assistant.contracts import (
-    build_message_result,
     CompanyAssistantRequest,
     CompanyAssistantResult,
     SourceReference,
+    build_message_result,
 )
+from boxer_company.assistant.natural_language_read import _clean_message
 from boxer_company.knowledge.answer_safety import (
     build_notion_document_security_refusal,
     needs_notion_document_security_refusal,
+)
+from boxer_company.knowledge.evidence_rules import (
+    _build_company_retrieval_rules,
+    _transform_company_retrieval_payload,
 )
 from boxer_company.knowledge.workspace_search import (
     CompanyNotionSearchResult,
@@ -27,10 +33,6 @@ from boxer_company.knowledge.workspace_search import (
     _load_company_notion_references,
     _looks_like_company_notion_search,
     _search_company_notion,
-)
-from boxer_company.knowledge.evidence_rules import (
-    _build_company_retrieval_rules,
-    _transform_company_retrieval_payload,
 )
 
 
@@ -75,6 +77,16 @@ class CompanyNotionAssistantRoute:
     ) -> CompanyAssistantResult | None:
         if not self._deps.looks_like_search(request.question):
             return None
+        return self.answer_selected(request, self.name)
+
+    def answer_selected(
+        self,
+        request: CompanyAssistantRequest,
+        skill: str,
+    ) -> CompanyAssistantResult | None:
+        """노션을 선택한 뒤에는 표현을 재분류하지 않고 현재 질문의 검색어만 사용한다."""
+        if skill != self.name:
+            return None
 
         if not self._deps.is_search_configured():
             return build_message_result(
@@ -84,6 +96,8 @@ class CompanyNotionAssistantRoute:
                 fallback_reason="not_configured",
             )
 
+        # 슬랙 링크나 멘션이 검색어로 쓰이거나 문서 답변의 입력에 섞이지 않게 한다.
+        request = replace(request, question=_clean_message(request.question))
         notion_query = self._deps.extract_query(request.question)
         if not notion_query:
             return build_message_result(

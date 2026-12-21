@@ -73,11 +73,11 @@ def state_path(tmp_path: Path) -> Path:
     return path
 
 
-def test_negated_command_never_writes() -> None:
-    question = "마미박스 무료병원 자동 업데이트 끄지 마"
+def test_only_explicit_commands_control_auto_update() -> None:
     control = Mock()
-    result = DailyAutoUpdateAssistantRoute(control).handle(_request(question))
-    assert result.outcome == "needs_input"
+    route = DailyAutoUpdateAssistantRoute(control)
+    for question in ("마미박스 무료병원 자동 업데이트 끄지 마", "`에이전트 자동 업데이트 켜`"):
+        assert route.handle(_request(question)) is None
     control.read.assert_not_called()
     control.set_enabled.assert_not_called()
 

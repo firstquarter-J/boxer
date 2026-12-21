@@ -9,8 +9,8 @@ from datetime import datetime, timedelta, timezone
 from threading import Lock
 from time import monotonic
 
-from boxer_company.assistant.agent.planner import Plan
-from boxer_company.assistant.contracts import build_message_result
+from boxer_company.assistant.agent.loop import ReadAgent
+from boxer_company.assistant.contracts import CompanyAssistantRequest, build_message_result
 from boxer_company.devices.dashboard import DashboardUnavailable, DeviceDashboard, SnapshotExpired
 from boxer_company.recordings.web_read import WebRecordingAnswer, WebRecordingScope, answer_web_recording
 from boxer_company_api.assistant.schemas import AssistantTurnInput, serialize_result
@@ -68,12 +68,13 @@ class WebRecordingTurns:
         self,
         turn: AssistantTurnInput,
         *,
-        request_id: str,
+        request: CompanyAssistantRequest,
         dashboard: DeviceDashboard,
-        plan: Callable[[dict], Plan | None],
+        agent: ReadAgent,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> dict:
         assert turn.webContext is not None and turn.actorId is not None
+        request_id = request.request_id
         ctx = turn.webContext
         now = clock()
         if not now < ctx.deadlineAt <= now + timedelta(seconds=_MAX_DEADLINE_SECONDS):
@@ -97,8 +98,8 @@ class WebRecordingTurns:
                 conversation.device_name = current_name
                 device = (ctx.deviceSeq, current_name)
             result = answer_web_recording(
-                turn.question, device=device, previous=conversation.previous,
-                plan=plan, received_at=now, deadline=ctx.deadlineAt, clock=clock,
+                request, agent=agent, device=device, previous=conversation.previous,
+                received_at=now, deadline=ctx.deadlineAt, clock=clock,
             )
             return _payload(result, request_id)
         except SnapshotExpired:

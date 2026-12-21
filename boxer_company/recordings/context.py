@@ -18,11 +18,6 @@ class RequestScopedRecordingsContext:
     _value: dict[str, Any] | None = None
     _error: Exception | None = None
 
-    def prefetch(self) -> dict[str, Any] | None:
-        if not self.barcode:
-            return None
-        return self.get()
-
     def validate_barcode(self, requested_barcode: str | None) -> None:
         fixed_barcode = str(self.barcode or "").strip()
         normalized_requested = str(requested_barcode or "").strip()

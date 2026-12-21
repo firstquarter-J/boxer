@@ -10,18 +10,6 @@ from boxer_company.config.deployment import get_deployment_profile
 from boxer.core.utils import _truncate_text
 from boxer_company.common.formatting import _display_value
 
-_CODE_HINTS = (
-    "마미박스",
-    "mommybox",
-    "박스",
-    "legacy",
-    "2.11.300",
-    "코드",
-    "버전",
-    "모듈",
-    "recorder",
-)
-
 _NETWORK_ERROR_HINTS = (
     "couldn't renew jwt",
     "send status: failed",
@@ -143,12 +131,6 @@ _TAG_CODE_TARGETS: dict[str, list[dict[str, Any]]] = {
         },
     ],
 }
-
-
-def _has_code_hints(question: str) -> bool:
-    text = (question or "").strip()
-    lowered = text.lower()
-    return any(hint in text or hint in lowered for hint in _CODE_HINTS)
 
 
 def _normalized_log_text(value: Any) -> str:
@@ -426,26 +408,8 @@ def _select_code_reference_ref(question: str) -> str:
     return "v2.11.300"
 
 
-def _build_code_evidence(question: str, tags: list[str]) -> list[dict[str, Any]]:
-    include_due_to_question = _has_code_hints(question)
-    include_due_to_tags = any(
-        tag in tags
-        for tag in (
-            "restart_detected",
-            "ffmpeg_error",
-            "ffmpeg_timestamp_error",
-            "device_busy",
-            "db_row_missing",
-            "upload_network_error",
-            "finish_anomaly",
-            "finish_delay",
-        )
-    )
-    if not include_due_to_question and not include_due_to_tags:
-        return []
-
-    selected_ref = _select_code_reference_ref(question)
-
+def _build_code_evidence(selected_ref: str, tags: list[str]) -> list[dict[str, Any]]:
+    """로그에서 확인한 이상 징후와 지정 버전에 대응하는 코드만 근거로 첨부한다."""
     items: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for tag in tags:
@@ -687,7 +651,7 @@ def _build_recording_failure_analysis_evidence(
         "summary": summary,
         "records": compact_records,
         "classificationTags": classification_tags,
-        "codeEvidence": _build_code_evidence(question, classification_tags),
+        "codeEvidence": _build_code_evidence(_select_code_reference_ref(question), classification_tags),
     }
 
 

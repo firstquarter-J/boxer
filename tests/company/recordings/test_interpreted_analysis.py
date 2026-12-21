@@ -9,7 +9,12 @@ from boxer_company.assistant.runtime import (
     CompanyAssistantRuntime,
     CompanyAssistantRuntimeDeps,
 )
-from boxer_company.recordings import barcode_log_route, failure_route
+from boxer_company.recordings import (
+    analysis_scope,
+    barcode_log,
+    barcode_log_route,
+    failure_route,
+)
 
 BARCODE = "12345678910"
 
@@ -61,7 +66,7 @@ def _turn(question, *, live=False, metadata=None, previous_day=""):
             "log",
             barcode_log_route,
             "_analyze_barcode_log_scan_events",
-            "그럼 스캔 기록도 찾아줘",
+            "에러를 포함한 전체 로그 보여줘",
         ),
     ],
 )
@@ -92,6 +97,94 @@ def test_interpreted_analysis_uses_confirmed_day_and_existing_db_s3_analyzers(
     assert analyze.call_args.kwargs["include_live_enrichment"] is False
 
 
+@pytest.mark.parametrize("day", [date(2026, 12, 10), None])
+def test_error_skill_keeps_session_errors_without_scan_timeline(day):
+    # 스캔이라는 표현이 있어도 선택된 오류 스킬을 유지하고, 날짜 생략 시에도
+    # 자동 탐색에서 이미 읽은 세션의 오류만 같은 범위로 돌려준다.
+    turn, _ = _turn(f"{BARCODE} {day or ''} 스캔 내역 빼고 문제된 줄만 보여줘")
+    engine = Mock()
+    engine.answer.return_value = AnswerResult(
+        text='{"intent":"barcode_log_errors"}', provider="ollama", used_llm=True
+    )
+    auto_day = date(2026, 12, 9)
+    devices = [{"deviceName": "MB2-X00001"}]
+    log = {
+        "found": True,
+        "key": "mock-log",
+        "content_length": 120,
+        "lines": [
+            f"[12:20:29] Scanned : {BARCODE}",
+            "[12:20:32] [app] [ERROR] sample-failure",
+            "[12:24:22] Scanned : C_STOPSESS",
+        ],
+    }
+    with (
+        patch.object(barcode_log, "_extract_phase1_date_window", return_value=(auto_day, auto_day)),
+        patch.object(barcode_log, "_lookup_device_contexts_by_barcode", return_value=devices),
+        patch.object(
+            barcode_log, "_merge_device_contexts_with_recordings_hospital_scope", return_value=(devices, False)
+        ),
+        patch.object(barcode_log, "_load_recordings_rows_on_date_by_barcode", return_value=[]),
+        patch.object(barcode_log, "_fetch_s3_device_log_lines", return_value=log) as fetch,
+    ):
+        result = turn.answer_natural_language_read(turn.request, engine)
+    assert result.outcome == "answered"
+    assert "sample-failure" in result.messages[0].body
+    assert "scanned 이벤트" not in result.messages[0].body
+    fetch.assert_called_once_with("mock-s3", "MB2-X00001", str(day or auto_day), tail_only=False)
+
+
+@pytest.mark.parametrize(
+    ("stage", "location", "device_seq"),
+    [("log", "MB2-X00001", None), ("failure", "테스트병원 2진료실", 13)],
+)
+def test_explicit_log_target_limits_both_recordings_and_s3(stage, location, device_seq):
+    # 과거 녹화에 다른 병원이 있어도 지정한 장비의 당일 녹화와 로그만 조회한다.
+    turn, loader = _turn(
+        f"{BARCODE} 2026-12-10 {location} 로그 분석",
+        metadata={"route_group": "question"},
+    )
+    route = turn.routes_for_stage(stage)[0]
+    with (
+        patch.object(
+            analysis_scope,
+            "_lookup_device_contexts_by_hospital_room",
+            return_value=[{"deviceName": "MB2-X00001", "deviceSeq": 13}],
+        ),
+        patch.object(
+            barcode_log,
+            "_lookup_device_contexts_by_hospital_seqs",
+            return_value=[{"deviceName": "MB2-X00002"}],
+        ) as expand,
+        patch.object(
+            barcode_log, "_load_recordings_rows_on_date_by_barcode", return_value=[]
+        ) as rows,
+        patch.object(
+            barcode_log, "_fetch_s3_device_log_lines", return_value={"found": False}
+        ) as fetch,
+    ):
+        result = route.handle(
+            turn.request, interpreted=analysis_scope.InterpretedAnalysisScope(route.name, BARCODE, date(2026, 12, 10))
+        )
+    assert result.outcome == "answered"
+    loader.assert_not_called()
+    expand.assert_not_called()
+    rows.assert_called_once_with(
+        BARCODE, "2026-12-10", device_seq=device_seq, device_name="MB2-X00001"
+    )
+    fetch.assert_called_once_with(
+        "mock-s3", "MB2-X00001", "2026-12-10", tail_only=False
+    )
+
+
+def test_legacy_device_log_without_day_never_falls_back_to_other_devices():
+    # 장비명의 1218은 조회 날짜가 아니다. 날짜 없는 지정 장비를 전체 장비로 넓히지도 않는다.
+    turn, loader = _turn(f"{BARCODE} MB2-1218 로그 분석")
+    result = turn.routes_for_stage("log")[0].handle(turn.request)
+    assert result.outcome == "needs_input"
+    loader.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("stage", "barcode", "live"),
     [("failure", "10987654321", False), ("log", BARCODE, True)],
@@ -99,8 +192,8 @@ def test_interpreted_analysis_uses_confirmed_day_and_existing_db_s3_analyzers(
 def test_interpreted_analysis_rejects_scope_changes_before_lookup(stage, barcode, live):
     turn, loader = _turn("왜 누락됐어?", live=live)
     route = turn.routes_for_stage(stage)[0]
-    result = route.answer_interpreted_analysis(
-        turn.request, barcode, date(2026, 12, 10)
+    result = route.handle(
+        turn.request, interpreted=analysis_scope.InterpretedAnalysisScope(route.name, barcode, date(2026, 12, 10))
     )
     assert result.outcome == "denied"
     loader.assert_not_called()

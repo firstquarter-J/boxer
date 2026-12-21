@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import re
-
+from dataclasses import dataclass
 
 MEMORY_MANAGE_ROUTE = "conversation_memory_manage"
 
@@ -18,8 +17,9 @@ class MemoryCommand:
 
 
 def parse_memory_command(question: str) -> MemoryCommand | None:
-    value = str(question or "").strip().rstrip(".!?")
-    if re.fullmatch(r"내\s*(?:기억|답변\s*선호)(?:를|는)?\s*(?:보여줘|알려줘|목록)", value):
+    """목록 질문은 허용하되 물음표가 붙은 삭제나 선호 변경은 실행하지 않는다."""
+    value = str(question or "").strip().rstrip(".!")
+    if re.fullmatch(r"내\s*(?:기억|답변\s*선호)(?:를|는)?\s*(?:보여줘|알려줘|목록)[?？]*", value):
         return MemoryCommand("list")
     if re.fullmatch(r"(?:이\s*기억|내\s*기억)(?:을|은)?\s*(?:잊어줘|삭제해줘)", value):
         return MemoryCommand("choose_forget")

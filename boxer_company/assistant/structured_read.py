@@ -3,69 +3,62 @@
 from __future__ import annotations
 
 import re
-from typing import Literal, get_args
 
-from boxer_company.assistant.contracts import (
-    CompanyAssistantRequest,
-    CompanyAssistantResult,
-    build_message_result,
-)
+from boxer_company.assistant.contracts import CompanyAssistantRequest
 from boxer_company.assistant.routing.common import (
     _DEVICE_NAME_TOKEN_PATTERN,
+    _YEAR_ONLY_PATTERN,
     _current_local_date,
     _extract_device_name_scope,
+    has_room_number_list,
     resolve_assistant_request_scope,
 )
 from boxer_company.assistant.routing.read import (
     _DEVICE_SEQ_PATTERN,
     _DEVICE_STATUS_PATTERN,
+    _DEVICE_TERM,
     _HOSPITAL_ROOM_SEQ_PATTERN,
     _HOSPITAL_SEQ_PATTERN,
     _HOSPITAL_TERM,
     _ROOM_TERM,
+    _barcode_count_location_text,
     _extract_capture_seq_filters,
     _extract_device_flag_filters,
     _extract_device_seq_filter,
     _extract_device_status_filter,
+    _extract_structured_location,
     _extract_year_filter,
     _has_live_device_intent,
     _StructuredQueryMatch,
+    has_recording_status_filter,
 )
-from boxer_company.assistant.structured_route import StructuredAssistantRoute
+from boxer_company.config.settings import BARCODE_PATTERN
 from boxer_company.recordings.query_dates import _date_candidate
 
-StructuredReadIntent = Literal[
-    "hospital_count",
-    "hospital_list",
-    "room_count",
-    "room_list",
-    "device_count",
-]
-STRUCTURED_READ_INTENTS = get_args(StructuredReadIntent)
-_SCOPE_PROMPTS = {
+STRUCTURED_SCOPE_PROMPTS = {
     "hospital": "확인할 병원명이나 병원 등록 날짜, 연도 중 하나를 알려줘.",
     "room": "병실을 확인할 병원명이나 병원 번호 하나를 알려줘.",
     "device": "장비 수를 확인할 병원명이나 설치, 활성 조건을 알려줘.",
+    "recording": "녹화 조회는 장비 조건 없이 병원, 진료실, 날짜 하루 또는 연도를 알려줘.",
+    "capture": "캡처 조회는 장비 조건 없이 바코드, 병원, 진료실, 날짜 하루 또는 연도를 알려줘.",
+}
+_MEDIA_ROUTES = {
+    "recording_search": "recordings_filter",
+    "recording_count": "recordings_filter",
+    "capture_search": "ultrasound_captures_filter",
+    "capture_count": "ultrasound_captures_filter",
 }
 
-# 기존 명령의 구분자 대신 이름 뒤에 조사가 붙는 질문도 원문에서 범위를 확정한다.
-# "병원은 몇 곳"과 "진료실이 어디"처럼 종류만 언급한 말은 이름으로 쓰지 않는다.
-_HOSPITAL_NAME = re.compile(
-    r"(?<!\w)([\w-]+(?:병원|의원|클리닉|센터|산부인과))"
-    r"(?=에서|에는|에도|에|의|은|는|이|가|과|와|을|를|\W|$)"
-)
-_ROOM_NAME = re.compile(
-    r"(?<!\w)((?:\d+\s*층\s*)?(?:[\w-]+(?:진료실|초음파실|병실)|\d+호))"
-    r"(?=에서|에는|에도|에|의|은|는|이|가|과|와|을|를|\W|$)"
-)
-_DEVICE = re.compile(
-    r"장비|마미박스|기기|단말|devices?|machines?|units?", re.IGNORECASE
-)
 _UNSUPPORTED = re.compile(
     r"유료|무료|제외|빼고|지역|고장|오류|장애|폐업|계약|최근|비율|접속|연결|지난달|이번 달|"
-    r"녹화|영상|촬영|캡처|파일|로그|다운로드|복구|복원|꺼줘|켜줘|껐다|"
-    r"\b(?:paid|free|except|exclude|recent|recordings?|videos?|logs?|files?)\b",
+    r"파일|로그|다운로드|복구|복원|꺼줘|켜줘|껐다|"
+    r"\b(?:paid|free|except|exclude|recent|logs?|files?)\b",
     re.IGNORECASE,
+)
+_MEDIA_FILTER = re.compile(r"녹화|영상|촬영|캡처|\b(?:recordings?|videos?|captures?)\b", re.IGNORECASE)
+# DB에 전달할 수 없는 조건이나 불완전한 식별자가 남으면 날짜만으로 대상을 넓히지 않는다.
+_UNSUPPORTED_MEDIA_FILTER = re.compile(
+    r"상반기|하반기|분기|상태|status|(?<!\w)MB\d+-|\d{9,}", re.IGNORECASE
 )
 _ID_PATTERNS = (
     _HOSPITAL_SEQ_PATTERN,
@@ -106,7 +99,19 @@ def _device_flags(question: str) -> tuple[int | None, int | None] | None:
     normalized = re.sub(
         r"\bnot\s+active\b", "inactive", normalized, flags=re.IGNORECASE
     )
-    normalized = re.sub(r"설치(?:되어|돼)\s*있", "설치된 장비", normalized)
+    # '설치돼 있지 않은'을 긍정형 '설치돼 있'까지만 바꾸면 반대 집합을 센다.
+    normalized = re.sub(
+        r"설치(?:되어|돼)\s*있(지\s*(?:않|못))?",
+        lambda match: "미설치 장비" if match[1] else "설치된 장비",
+        normalized,
+    )
+    # 능동형과 피동형의 설치 조건을 같은 DB 필터로 읽는다. 이중 부정은 추측하지 않는다.
+    installation = re.search(r"(?<!\w)(미|(?:안|못)\s*)?설치\s*(?:(안|못)\s*)?[한된]\s*장비", normalized)
+    if installation:
+        if installation[1] and installation[2]:
+            return None
+        flag = "미설치 장비" if installation[1] or installation[2] else "설치된 장비"
+        normalized = normalized[:installation.start()] + flag + normalized[installation.end():]
     normalized = re.sub(
         r"\b(?:not installed|uninstalled)\b",
         "미설치 장비",
@@ -124,21 +129,42 @@ def _device_flags(question: str) -> tuple[int | None, int | None] | None:
     return active, installed
 
 
-def _match(
-    request: CompanyAssistantRequest, intent: StructuredReadIntent
+def build_selected_query_match(
+    request: CompanyAssistantRequest, skill: str,
 ) -> _StructuredQueryMatch | None:
+    """선택한 스킬이 실제로 적용할 수 있는 조건만 허용한다. 누락이나 충돌 시 조회하지 않는다."""
     # 모델이 범위나 식별자를 생성할 수 없다. 대화에만 있는 이전 대상도 자동 적용하지 않는다.
     question = request.question
     scope = resolve_assistant_request_scope(request)
-    if scope.barcode or _UNSUPPORTED.search(question):
+    if _UNSUPPORTED.search(question) or has_room_number_list(question):
         return None
-    for pattern in (*_ID_PATTERNS, _HOSPITAL_NAME, _ROOM_NAME, _DEVICE_STATUS_PATTERN):
+    media_route = _MEDIA_ROUTES.get(skill)
+    if not media_route and (scope.barcode or _MEDIA_FILTER.search(question)):
+        return None
+    for pattern in (*_ID_PATTERNS, _DEVICE_STATUS_PATTERN):
         if len(pattern.findall(question)) > 1:
             return None
-    hospital = _HOSPITAL_NAME.search(question)
-    room = _ROOM_NAME.search(question)
-    hospital_name = hospital.group(1) if hospital else None
-    room_name = room.group(1) if room else None
+
+    # 4자리 병원, 장비 번호를 월일이나 연도로 해석하지 않는다.
+    date_text = question
+    for pattern in _ID_PATTERNS:
+        date_text = pattern.sub(" ", date_text)
+    year = _extract_year_filter(date_text)
+    if year is not None:
+        # 연도별 조회를 지원하는 경로에서만 '26년' 같은 원래 표기까지 제거한다.
+        date_text, removed = _YEAR_ONLY_PATTERN.subn(" ", date_text, count=1)
+        if not removed:
+            date_text = re.sub(rf"(?<![\d./-]){year}(?:\s*년도?)?(?![\d./-])", " ", date_text, count=1)
+    day = _date_candidate(date_text, _current_local_date())
+    if day.ambiguous or (day.target_date and year is not None):
+        return None
+
+    # '어제 2진료실'은 날짜와 병실만, '예시 2진료실'은 병원 약칭까지 유지한다.
+    location_text = _barcode_count_location_text(date_text, day.text)
+    location = _extract_structured_location(location_text, allow_alias=bool(media_route))
+    if location is None:
+        return None
+    hospital_name, room_name = location
     hospital_seq, room_seq = _extract_capture_seq_filters(question)
     device_name = _extract_device_name_scope(question)
     device_seq = _extract_device_seq_filter(question)
@@ -157,27 +183,17 @@ def _match(
     ):
         return None
 
-    # 4자리 병원/장비 번호를 월일이나 연도로 해석하지 않는다.
-    date_text = question
-    for pattern in _ID_PATTERNS:
-        date_text = pattern.sub(" ", date_text)
-    year = _extract_year_filter(date_text)
-    if year is not None:
-        date_text = re.sub(rf"(?<!\d){year}(?:년도?)?(?!\d)", " ", date_text, count=1)
-    day = _date_candidate(date_text, _current_local_date())
-    if day.ambiguous or (day.target_date and year is not None):
-        return None
     filtered_by_date = day.target_date is not None or year is not None
     has_hospital = bool(hospital_name or hospital_seq is not None)
     has_room = bool(room_name or room_seq is not None)
+    room_text = date_text.replace(hospital_name, " ", 1) if hospital_name else date_text
     has_device = any(
         value is not None
         for value in (device_name, device_seq, status, active_flag, install_flag)
     )
-    if intent == "device_count":
+    if skill == "device_count":
         if (
-            not _DEVICE.search(question)
-            or _has_live_device_intent(question)
+            _has_live_device_intent(question)
             or filtered_by_date
             or not (has_hospital or has_room or has_device)
             or (
@@ -185,27 +201,37 @@ def _match(
                 and not has_hospital
                 and room_seq is None
             )
-            or (_ROOM_TERM.search(question) and not has_room)
+            or (_ROOM_TERM.search(room_text) and not has_room)
             or (status is None and re.search(r"상태|status", question, re.IGNORECASE))
         ):
             return None
         route = "devices_filter"
-    elif has_device or _DEVICE.search(question):
+    elif has_device or _DEVICE_TERM.search(question):
         return None
-    elif intent in ("room_count", "room_list"):
+    elif media_route:
+        # 두 DB 조회는 장비, 복수 바코드, 날짜 범위를 지원하지 않는다. 장소나 바코드가
+        # 불명확하면 날짜만 남겨 전체 병원의 기록으로 확장하지 않는다.
+        barcodes = set(BARCODE_PATTERN.findall(question))
         if (
-            not _ROOM_TERM.search(question)
-            or filtered_by_date
-            or not (has_hospital or room_seq is not None)
-            or (not has_room and re.search(r"초음파실|분만실|수술실|원장실", question))
+            len(barcodes) > 1
+            or _UNSUPPORTED_MEDIA_FILTER.search(location_text)
+            or has_recording_status_filter(question)
+            or (scope.barcode and scope.barcode not in barcodes)
+            or (not barcodes and re.search(r"바코드|barcode", question, re.IGNORECASE))
+            or (_HOSPITAL_TERM.search(date_text) and not has_hospital)
+            or (_ROOM_TERM.search(room_text) and not has_room)
+            or not (has_hospital or has_room or filtered_by_date or (barcodes and skill.startswith("capture_")))
         ):
             return None
+        route = media_route
+    elif skill in ("room_count", "room_list"):
+        if filtered_by_date or not (has_hospital or room_seq is not None):
+            return None
         route = "hospital_rooms_filter"
-    elif intent in ("hospital_count", "hospital_list"):
+    elif skill in ("hospital_count", "hospital_list"):
         if (
-            not _HOSPITAL_TERM.search(question)
-            or has_room
-            or _ROOM_TERM.search(question)
+            has_room
+            or _ROOM_TERM.search(room_text)
             or not (has_hospital or filtered_by_date)
         ):
             return None
@@ -214,7 +240,7 @@ def _match(
         return None
     return _StructuredQueryMatch(
         route=route,
-        barcode=None,
+        barcode=scope.barcode,
         hospital_name=hospital_name,
         hospital_seq=hospital_seq,
         room_name=room_name,
@@ -227,21 +253,6 @@ def _match(
         target_date=day.target_date.isoformat() if day.target_date else None,
         target_year=year,
         date_error=None,
-        count_only=intent.endswith("_count"),
+        # 목록은 바코드와 파일 정보도 반환하므로 집계 스킬은 DB에서 개수만 구한다.
+        count_only=skill.endswith("_count"),
     )
-
-
-def answer_structured_read(
-    request: CompanyAssistantRequest,
-    intent: StructuredReadIntent,
-    route: StructuredAssistantRoute,
-) -> CompanyAssistantResult | None:
-    matched = _match(request, intent)
-    if matched is None:
-        return build_message_result(
-            route="natural_language_read",
-            outcome="needs_input",
-            body=_SCOPE_PROMPTS[intent.partition("_")[0]],
-            fallback_reason="unsupported_structured_scope",
-        )
-    return route.answer_matched(request, matched)

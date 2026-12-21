@@ -12,7 +12,6 @@ from boxer_company.assistant.contracts import CompanyAssistantRequest
 from boxer_company.assistant.factory import create_company_assistant_runtime
 from boxer_company.assistant.routing.read import (
     WEEKLY_RECORDINGS_SUMMARY_ROUTE,
-    match_weekly_recordings_summary_route,
 )
 from boxer_company.automation.contracts import AutomationCycleRequest
 from boxer_company.automation.schedule import (
@@ -25,7 +24,7 @@ from boxer_company.recordings.reports.weekly_route import (
     WeeklyRecordingsSummaryAssistantRoute,
 )
 from boxer_company_adapter_slack.api.client import _deserialize_result_payload
-from boxer_company_adapter_slack.api.routes import CompanyWeeklySummaryApiRolloutService
+from boxer_company_adapter_slack.api.routes import SlackAssistantTurns
 from boxer_company_adapter_slack.automation import weekly_recordings as weekly
 from boxer_company_adapter_slack.automation.api_client import (
     AutomationRemoteDeliveryBatch,
@@ -48,9 +47,35 @@ def request(question, *, barcode=None):
     )
 
 
-def test_barcode_scope_does_not_expand_into_a_company_report():
-    scoped = request("지난주 초음파 영상 현황", barcode="12345678910")
-    assert match_weekly_recordings_summary_route(scoped) is None
+def test_selected_report_does_not_expand_invalid_scope_into_a_company_report(recordings_db):
+    route = WeeklyRecordingsSummaryAssistantRoute()
+    barcode = request("지난주 초음파 영상 현황", barcode="12345678910")
+    assert route.handle(barcode) is None
+    for scoped in (
+        barcode,
+        request("지난주 A병원 2진료실 집계"),
+        request("지난주 MB2-X00001은 얼마나 찍혔어?"),
+        request("지난주 해당 병원에서는 얼마나 찍혔어?"),
+        request("지난주 업로드가 성공한 영상 집계"),
+        request("지난달 주간 녹화 통계"),
+    ):
+        assert route.answer_selected(scoped, route.name).outcome == "needs_input"
+    assert route.answer_selected(request("엑셀만 보여줘"), "recordings_trend").outcome == "needs_input"
+    assert route.answer_selected(request("최근 4주와 어제 추이"), "recordings_trend").outcome == "needs_input"
+    assert not recordings_db
+
+
+def test_selected_reports_honor_period_and_hospital_without_legacy_phrasing(recordings_db):
+    route = WeeklyRecordingsSummaryAssistantRoute()
+    now = datetime(2026, 9, 16, 12, tzinfo=ZoneInfo("Asia/Seoul"))
+    with patch("boxer_company.recordings.reports.weekly_route._coerce_weekly_recordings_report_now", return_value=now):
+        week = route.answer_selected(request("지난주엔 몇 건 찍혔어?"), route.name)
+        trend = route.answer_selected(request("A병원에서 최근 4주 사이에 얼마나 달라졌어?"), "recordings_trend")
+    assert "2026-09-07 ~ 2026-09-13" in week.messages[0].body
+    assert "2026-08-17 ~ 2026-09-13" in trend.messages[0].body
+    assert "**대상 병원** A병원" in trend.messages[0].body
+    assert week.outcome == trend.outcome == "answered"
+    assert not week.files and not trend.files
 
 
 @pytest.fixture
@@ -166,14 +191,9 @@ def render_authenticated_report(question):
     assert len(result.messages) == 4
     api = Mock()
     api.answer.return_value = result
-    next_service = Mock()
-    service = CompanyWeeklySummaryApiRolloutService(
-        next_service=next_service, api_client=api, logger=logging.getLogger(__name__),
-    )
-    assert service.answer(request(question)) == result
-    api.answer.assert_called_once()
-    assert api.answer.call_args.kwargs["route_group"] == "structured"
-    next_service.answer.assert_not_called()
+    service = SlackAssistantTurns(api, logging.getLogger(__name__))
+    assert service.read(request(question), "structured") == result
+    api.answer.assert_called_once_with(request(question), route_group="structured")
     reply = Mock()
     assert render_company_assistant_result(
         result, reply=reply, actor_id="U1", client=None, logger=logging.getLogger(__name__),

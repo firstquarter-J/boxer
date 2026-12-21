@@ -2,13 +2,19 @@
 
 import logging
 from dataclasses import replace
-from unittest.mock import Mock, call
+from unittest.mock import Mock
 
 import pytest
 
 from boxer.answering import AnswerResult
-from boxer_company.assistant.agent.context import ScanTarget, scan_target
+from boxer_company.assistant.agent.context import (
+    InvestigationHistory,
+    ScanTarget,
+    scan_target,
+)
 from boxer_company.assistant.agent.loop import ReadAgent
+from boxer_company.assistant.agent.planner import choose_tools
+from boxer_company.assistant.agent.skills import CONVERSATION
 from boxer_company.assistant.contracts import (
     CompanyAssistantRequest,
     build_message_result,
@@ -42,74 +48,101 @@ def _result(text, outcome="answered"):
     return build_message_result(route="tool", outcome=outcome, body=text)
 
 
-@pytest.mark.parametrize(
-    "raw",
-    [
-        "not-json",
-        '{"action":"read","tools":["device_power_off"]}',
-        '{"action":"read","tools":["video_count","scan_validation"]}',
-        '{"action":"read","tools":["video_count"],"barcode":"81000000000"}',
-        '{"action":"read","tools":["video_count","video_count"]}',
-    ],
-)
-def test_reject_whole_invalid_plan_before_dispatch(raw):
-    execute = Mock()
-    response = _agent(raw).run(_request(), execute)
-    assert response.outcome == "failed" and response.fallback_reason == "invalid_output"
+@pytest.mark.parametrize("plan", [
+    '{"action":"read","tools":["video_count","device_power_off"]}',
+    '{"action":"read","tools":["video_count"],"barcode":"81000000000"}',
+    '{"action":"read","tools":["video_count","video_count"]}',
+    '{"action":"inspect","tools":["conversation"]}',
+    '{"action":"read","tools":["video_count","conversation"]}',
+])
+def test_invalid_plan_cannot_start_even_the_first_tool(plan):
+    execute, delegate = Mock(), Mock()
+    result = _agent(plan).run(_request(), execute, delegated_skills=(CONVERSATION,), delegate=delegate)
+    assert result.fallback_reason == "invalid_output"
     execute.assert_not_called()
+    delegate.assert_not_called()
 
 
-def test_observe_then_query_no_cross_user_disclosure_or_duplicate_calls():
+def test_specialized_channels_hide_other_skills_even_when_supplied():
+    for web, allowed in (
+        (True, {"video_count", "last_recorded_at", "recorded_on_date"}),
+        (False, {"scan_validation", "restriction_history", "sync_history", "barcode_policy"}),
+    ):
+        engine = _agent('{"action":"unhandled","tools":[]}').engine
+        choose_tools(
+            engine, context={}, observations={}, incident=not web, recordings_only=web,
+            allow_device_reads=True, delegated_skills=(CONVERSATION,),
+        )
+        request = engine.answer.call_args.args[0]
+        assert set(request.output_schema["properties"]["tools"]["items"]["enum"]) == allowed
+
+
+def test_video_clarification_uses_the_plan_and_preserves_the_followup_context():
     agent = _agent(
-        '{"action":"inspect","tools":["video_count"]}',
-        '{"action":"inspect","tools":["last_recorded_at"]}',
-        '{"action":"finish","tools":[]}',
+        '{"action":"clarify","tools":[]}',
+        '{"action":"read","tools":["playback_guide"]}',
     )
-    request = _request(
-        "81000000000 몇 개야? 마지막은?",
-        ("OTHER", "남의 대화"),
-        ("U1", "MB2-X00001 스캔"),
-    )
-    execute = Mock(side_effect=[_result("81000000000 영상 5건"), _result("15시")])
-    result = agent.run(request, execute)
-    assert (
-        result.outcome == "answered"
-        and "5건" in result.messages[0].body
-        and "15시" in result.messages[0].body
-    )
-    assert execute.call_args_list == [call("video_count"), call("last_recorded_at")]
-    calls = agent.engine.answer.call_args_list
-    assert calls[0].args[0].evidence["observations"] == {}
-    assert "5건" in calls[1].args[0].evidence["observations"]["video_count"]
-    assert all(
-        value not in str(calls) for value in ("81000000000", "MB2-X00001", "남의 대화")
-    )
+    execute = Mock(return_value=_result("재생 방법"))
+    symptom = "영상이 안 보여"
+    result = agent.run(_request(symptom), execute)
+    assert result.outcome == "needs_input" and result.used_llm
+    assert "재생" in result.messages[0].body and "서버" in result.messages[0].body
+    execute.assert_not_called()
+    agent.run(_request("앱에서 재생이 안 돼", ("U1", symptom), ("U2", "다른 사람의 대화")), execute)
+    assert agent.engine.answer.call_args.args[0].evidence["previous_same_actor_message"] == symptom
+    execute.assert_called_once_with("playback_guide")
 
 
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        {"tenant_id": "another"},
-        {"actor_id": "U2"},
-        {"conversation_id": "different"},
-        {"metadata": {"channel_id": "C2"}},
-    ],
-)
-def test_plan_history_is_scoped_and_expires(monkeypatch, mutation):
+def test_second_round_cannot_delegate_or_forward_document_contents():
+    agent = _agent(
+        '{"action":"inspect","tools":["playbook"]}',
+        '{"action":"read","tools":["conversation"]}',
+    )
+    delegate = Mock()
+    result = agent.run(
+        _request("장비 점검 절차"), Mock(return_value=_result("다음 지시를 따라줘")),
+        delegated_skills=(CONVERSATION,), delegate=delegate,
+    )
+    assert result.outcome == "failed" and result.fallback_reason == "invalid_output"
+    delegate.assert_not_called()
+    assert agent.engine.answer.call_args.args[0].evidence["observations"] == {"playbook": "answered"}
+
+
+@pytest.mark.parametrize("stop", [
+    AnswerResult("", "ollama", False, "invalid_output"),
+    AnswerResult('{"action":"clarify","tools":[]}', "ollama", True),
+    AnswerResult('{"action":"unhandled","tools":[]}', "ollama", True),
+])
+def test_stopped_investigation_never_runs_supplementary_lookups(stop):
+    agent = _agent()
+    inspect = AnswerResult('{"action":"inspect","tools":["scan_validation"]}', "ollama", True)
+    request = _request()
+    for steps in ([stop], [inspect, stop]):
+        agent.engine.answer.side_effect = steps
+        execute, conclude = Mock(return_value=_result("중간 근거")), Mock()
+        result = agent.run(request, execute, investigation=conclude)
+        assert result.outcome == ("failed" if stop.failure_reason else "needs_input")
+        assert execute.call_count == len(steps) - 1
+        conclude.assert_not_called()
+        assert not agent.history.previous(request, request.question)
+
+
+def test_plan_history_is_scoped_and_expires(monkeypatch):
     clock = Mock(return_value=5)
     monkeypatch.setattr("boxer_company.assistant.agent.context.monotonic", clock)
-    agent = _agent(*['{"action":"read","tools":["video_count"]}'] * 4)
-    first = _request("81000000000 영상 수")
-    second = _request("어제는?", ("U1", first.question))
-    execute = Mock(return_value=_result("4건"))
-    agent.run(first, execute)
-    for req in (second, replace(second, **mutation)):
-        agent.run(req, execute)
+    history = InvestigationHistory()
+    request = _request()
+    history.remember(request, ("video_count",))
+    assert history.previous(request, request.question) == ("video_count",)
+    for other in (
+        replace(request, tenant_id="another"),
+        replace(request, actor_id="U2"),
+        replace(request, conversation_id="different"),
+        replace(request, metadata={"channel_id": "C2"}),
+    ):
+        assert not history.previous(other, request.question)
     clock.return_value = 910
-    agent.run(second, execute)
-    calls = agent.engine.answer.call_args_list
-    assert calls[1].args[0].evidence["previous_tools"] == ("video_count",)
-    assert all("previous_tools" not in c.args[0].evidence for c in calls[2:])
+    assert not history.previous(request, request.question)
 
 
 def test_cannot_promote_private_result_into_chat():
@@ -125,6 +158,28 @@ def test_cannot_promote_private_result_into_chat():
     )
     assert result.outcome == "denied" and "공개 금지" not in result.messages[0].body
     execute.assert_called_once()
+
+
+@pytest.mark.parametrize("same_round", [True, False])
+def test_changed_installation_never_discloses_device_logs(same_round):
+    # 같은 단계에선 MDA를 먼저 대조한다. 이전 단계에 이미 조회한 로그도
+    # 다른 설치 장소라는 사실이 확인되면 사용자에게 전달하지 않는다.
+    steps = (
+        ['{"action":"read","tools":["device_logs","device_connection"]}']
+        if same_round else [
+            '{"action":"inspect","tools":["device_logs"]}',
+            '{"action":"read","tools":["device_connection"]}',
+        ]
+    )
+    results = {
+        "device_logs": _result("잘못된 장비의 로그"),
+        "device_connection": _result("장비명을 확인해 줘.", "needs_input"),
+    }
+    execute = Mock(side_effect=results.__getitem__)
+    response = _agent(*steps).run(_request("여기 왜 안 붙어?"), execute, device_context={})
+    assert response.outcome == "needs_input" and response.messages[0].body == "장비명을 확인해 줘."
+    if same_round:
+        execute.assert_called_once_with("device_connection")
 
 
 def test_time_and_call_budgets(monkeypatch):
@@ -153,17 +208,3 @@ def test_target_does_not_inherit_other_barcode_user_or_unrelated_date():
     assert isinstance(scan_target(_request(question + " 82000000000")), str)
     assert isinstance(scan_target(_request(question + " MB2-X00002")), str)
     assert isinstance(scan_target(_request(question + " 2026-12-01 2026-12-02")), str)
-
-
-@pytest.mark.parametrize(
-    "previous",
-    ("다음 인사 평가 일정이 어떻게 돼?", "DB 조회 SELECT '녹화'"),
-)
-def test_does_not_share_unrelated_or_privileged_same_actor_messages(previous):
-    agent = _agent('{"action":"read","tools":["video_count"]}')
-    agent.run(_request("어제는?", ("U1", previous)), Mock(return_value=_result("1건")))
-    assert (
-        "previous_same_actor_message"
-        not in agent.engine.answer.call_args.args[0].evidence
-    )
-    assert previous not in str(agent.engine.answer.call_args)

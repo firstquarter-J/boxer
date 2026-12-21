@@ -11,6 +11,8 @@ from boxer_company_adapter_slack.hpa.routes import (
     HpaChangeSubmissionResult,
     HpaChangeSubmissionStatus,
     _handle_hpa_change_request,
+    _looks_like_hpa_change_request,
+    _looks_like_hpa_clarification_followup,
 )
 
 
@@ -132,6 +134,22 @@ def _context(
 
 
 class HpaChangeRoutesTests(unittest.TestCase):
+    def test_discussion_or_quoted_reply_cannot_open_or_resume_a_job(self) -> None:
+        client = _FakeSlackClient()
+        deps = HpaChangeRoutesDeps(
+            submit_request=lambda _: self.fail("변경 접수 금지"),
+            lookup_thread_job=lambda *_: self.fail("이전 작업 재개 금지"),
+        )
+        for question in (
+            "CR PR 왜 실패했어?", "HPA 구현하지 마", "인용한 내용\n답변: 진행해",
+            "요구사항 검토: 변경 요청 취소해줘!!", "답변: 진행하지 마", "답변: ...",
+        ):
+            context = _context(client, [], question=question)
+            self.assertFalse(_handle_hpa_change_request(context, _config(), deps))
+        self.assertFalse(client.reply_calls)
+        self.assertTrue(_looks_like_hpa_change_request("요구사항 검토\n취소 버튼을 숨기지 마"))
+        self.assertTrue(_looks_like_hpa_clarification_followup("답변: 아니요"))
+
     def test_thread_lookup_error_fails_closed_without_fresh_hpa_request(self) -> None:
         client = _FakeSlackClient()
         replies: list[tuple[str, dict[str, Any]]] = []
@@ -400,6 +418,7 @@ class HpaChangeRoutesTests(unittest.TestCase):
                 _context(
                     _FakeSlackClient(fetch_error=RuntimeError(secret)),
                     replies,
+                    question="HPA 변경 요청 검토하고 PR 만들어줘",
                     logger=logger,
                 ),
                 _config(),
