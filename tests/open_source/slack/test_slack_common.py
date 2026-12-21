@@ -1,9 +1,10 @@
 import logging
 import unittest
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from boxer_adapter_slack.events import handlers as common
+from boxer_adapter_slack.events.threads import load_slack_thread_context_entries
 
 
 class _FakeApp:
@@ -21,6 +22,21 @@ class _FakeApp:
 
 
 class SlackCommonTests(unittest.TestCase):
+    def test_incomplete_page_cannot_supply_the_previous_message(self) -> None:
+        client = Mock()
+        client.conversations_replies.return_value = {
+            "messages": [
+                {"ts": "100.1", "user": "U1", "text": "원글"},
+                {"ts": "100.2", "user": "U1", "text": "오래된 답글"},
+            ],
+            "response_metadata": {"next_cursor": "more"},
+        }
+        args = client, logging.getLogger(__name__), "C1", "100.1", "100.5"
+        self.assertEqual(load_slack_thread_context_entries(*args), [])
+        root, = load_slack_thread_context_entries(*args, root_window=(2, 100))
+        self.assertEqual(root["created_at"], "100.1")
+        self.assertIsNone(root.get("author_id"))
+
     def test_app_mention_uses_authorized_bot_identity_and_preserves_other_mentions(self) -> None:
         # 전처리된 질문만 봇 멘션을 빼고 raw 본문·스레드는 첨부/명령 수집에 그대로 넘긴다.
         cases = (
@@ -54,7 +70,7 @@ class SlackCommonTests(unittest.TestCase):
                     self.assertEqual(payload["thread_ts"], "1792392500.000001")
                     self.assertEqual(event["files"], [{"id": "F1"}])
 
-    def test_app_mention_reply_stays_in_existing_thread(self) -> None:
+    def test_each_distinct_mention_replies_once_in_the_existing_thread(self) -> None:
         say_calls: list[dict[str, Any]] = []
 
         def mention_handler(payload, reply, client, logger: logging.Logger) -> None:
@@ -68,20 +84,24 @@ class SlackCommonTests(unittest.TestCase):
             patch.object(common, "App", _FakeApp),
         ):
             app = common.create_slack_app(mention_handler)
-            app.handlers["app_mention"](
-                {
-                    "text": "<@U_BOT> HPA 변경 요청 검토",
-                    "user": "U_TEST",
-                    "channel": "C_TEST",
-                    "ts": "222.222",
-                    "thread_ts": "111.111",
-                    "team": "T_TEST",
-                },
-                lambda **kwargs: say_calls.append(kwargs),
-                object(),
-            )
+            # 재전달 후 같은 스레드에 동일한 질문을 다시 작성한 경우까지 구분한다.
+            for event_id, ts in (("Ev1", "222.222"), ("Ev1", "222.222"), ("Ev2", "333.333")):
+                app.handlers["app_mention"](
+                    {
+                        "text": "<@U_BOT> 변경 요청 검토",
+                        "user": "U_TEST",
+                        "channel": "C_TEST",
+                        "ts": ts,
+                        "thread_ts": "111.111",
+                        "team": "T_TEST",
+                    },
+                    lambda **kwargs: say_calls.append(kwargs),
+                    object(),
+                    body={"event_id": event_id},
+                )
+                self.assertEqual(len(say_calls), 1 if event_id == "Ev1" else 2)
 
-        self.assertEqual(say_calls[0]["thread_ts"], "111.111")
+        self.assertEqual([call["thread_ts"] for call in say_calls], ["111.111", "111.111"])
 
 if __name__ == "__main__":
     unittest.main()
