@@ -176,6 +176,9 @@ DEVICE_SCANNER_ABI_PATCH_STATE_MAX_AGE_SEC = int(
 )
 DEVICE_FILE_TEMP_DIR = os.getenv("DEVICE_FILE_TEMP_DIR", "/tmp/boxer-device-files").strip()
 DEVICE_FILE_TEMP_RETENTION_SEC = int(os.getenv("DEVICE_FILE_TEMP_RETENTION_SEC", "86400"))
+# 슬랙 작업 응답 기본 한도(1,300초) 안에 연결 정리와 실패 안내까지 끝낼 시간을 남긴다.
+DEVICE_FILE_OPERATION_TIMEOUT_SEC = max(1, int(os.getenv("DEVICE_FILE_OPERATION_TIMEOUT_SEC", "1200")))
+DEVICE_FILE_IDLE_TIMEOUT_SEC = max(1, int(os.getenv("DEVICE_FILE_IDLE_TIMEOUT_SEC", "120")))
 DEVICE_FILE_SEARCH_PATHS = [
     item.strip()
     for item in os.getenv(

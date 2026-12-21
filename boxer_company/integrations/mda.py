@@ -937,14 +937,21 @@ def _wait_for_mda_device_agent_ssh(
     resend_every: int | None = None,
     force_reopen: bool = False,
     resend_enabled: bool = True,
+    operation_deadline: float | None = None,
 ) -> dict[str, Any]:
     """동일 장비 lifecycle을 직렬화하고 API의 단일-open 예산을 강제한다."""
 
     api_context = _is_company_api_device_ssh_context()
-    with _device_ssh_lock(device_name):
-        result = _wait_for_mda_device_agent_ssh_locked(
+    # 파일 작업은 다른 요청의 SSH 개방을 기다린 시간도 동일한 기한에서 차감한다.
+    lock = _device_ssh_lock(device_name)
+    wait = -1 if operation_deadline is None else max(0, operation_deadline - time.monotonic())
+    if wait == 0 or not lock.acquire(timeout=wait):
+        return {"ready": False}
+    try:
+        return _wait_for_mda_device_agent_ssh_locked(
             device_name,
             host=host,
+            operation_deadline=operation_deadline,
             poll_timeout_sec=poll_timeout_sec,
             poll_interval_sec=poll_interval_sec,
             resend_every=resend_every,
@@ -954,7 +961,8 @@ def _wait_for_mda_device_agent_ssh(
             resend_enabled=resend_enabled and not api_context,
             api_force_reopen_blocked=api_context and force_reopen,
         )
-    return result
+    finally:
+        lock.release()
 
 
 def _wait_for_mda_device_agent_ssh_locked(
@@ -967,6 +975,7 @@ def _wait_for_mda_device_agent_ssh_locked(
     force_reopen: bool = False,
     resend_enabled: bool = True,
     api_force_reopen_blocked: bool = False,
+    operation_deadline: float | None = None,
 ) -> dict[str, Any]:
     actual_poll_timeout = max(
         1,
@@ -1010,7 +1019,9 @@ def _wait_for_mda_device_agent_ssh_locked(
             "reusedExisting": True,
         }
 
-    if api_force_reopen_blocked or (
+    # 장비 상태 조회 중 기한이 지난 경우 새 터널을 열지 않는다.
+    expired = operation_deadline is not None and time.monotonic() >= operation_deadline
+    if expired or api_force_reopen_blocked or (
         _is_company_api_device_ssh_context()
         and _company_api_device_ssh_open_attempted(device_name)
     ):
@@ -1034,10 +1045,17 @@ def _wait_for_mda_device_agent_ssh_locked(
     open_result = _open_mda_device_ssh(device_name, host=host_to_use)
 
     deadline = time.monotonic() + actual_poll_timeout
+    if operation_deadline is not None:
+        deadline = min(deadline, operation_deadline)
     poll_count = 0
     last_state = current_state
     while time.monotonic() < deadline:
-        time.sleep(actual_poll_interval)
+        if operation_deadline is None:
+            time.sleep(actual_poll_interval)
+        else:
+            time.sleep(min(actual_poll_interval, max(0, operation_deadline - time.monotonic())))
+            if time.monotonic() >= operation_deadline:
+                break
         poll_count += 1
         last_state = _get_mda_device_agent_ssh(device_name)
         agent_ssh = ((last_state or {}).get("agentSsh") or {}) if isinstance(last_state, dict) else {}
@@ -1076,6 +1094,7 @@ def _wait_for_mda_device_agent_ssh_locked(
             resend_enabled
             and not force_reopen
             and poll_count % actual_resend_every == 0
+            and (operation_deadline is None or time.monotonic() < operation_deadline)
         ):
             open_result = _open_mda_device_ssh(device_name, host=host_to_use)
 
