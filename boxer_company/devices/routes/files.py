@@ -50,6 +50,7 @@ from boxer_company.integrations.box_db import (
     _lookup_device_contexts_by_barcode,
     _lookup_device_contexts_by_barcode_on_date,
     _lookup_device_contexts_by_hospital_room,
+    _lookup_device_location_by_name,
 )
 from boxer_company.devices.files import (
     _build_device_file_download_config_message,
@@ -156,6 +157,9 @@ class DeviceFileOperationsRouteDeps:
     )
     hospital_room_device_loader: HospitalRoomDeviceLoader = (
         _lookup_device_contexts_by_hospital_room
+    )
+    device_location_loader: Callable[[str], dict[str, Any] | None] = (
+        _lookup_device_location_by_name
     )
     locate_files: FileLookup = _locate_barcode_file_candidates
     check_log_upload: LogUpload = _check_and_request_device_log_upload
@@ -365,7 +369,8 @@ class DeviceFileOperationsAssistantRoute:
                 fallback_reason="barcode_scope_required",
             )
 
-        recordings_context = self._deps.recordings_loader(barcode)
+        # 병실이나 장비를 지정하면 다른 장비로 확장하지 않으므로 녹화 이력도 읽지 않는다.
+        recordings_context: dict[str, Any] | None = None
         has_exact_scope = bool(hospital_name and room_name) or explicit_device is not None
         device_contexts: list[dict[str, Any]] | None
         if hospital_name and room_name:
@@ -414,14 +419,15 @@ class DeviceFileOperationsAssistantRoute:
                 fallback_reason="device_scope_required",
             )
         elif explicit_device is not None:
-            device_contexts = [
-                {
-                    "deviceName": explicit_device,
-                    "hospitalName": hospital_name,
-                    "roomName": room_name,
-                }
-            ]
+            # 녹화 이력이 없는 장비 파일도 응답과 CS 이력에 같은 등록 위치를 쓴다.
+            # 등록 정보가 없어도 요청한 장비 하나에서만 로그와 파일을 찾는다.
+            location = self._deps.device_location_loader(explicit_device) or {
+                "hospitalName": hospital_name,
+                "roomName": room_name,
+            }
+            device_contexts = [{**location, "deviceName": explicit_device}]
         else:
+            recordings_context = self._deps.recordings_loader(barcode)
             summary = recordings_context.get("summary") or {}
             recording_count = int(summary.get("recordingCount") or 0)
             has_device_mapping = any(

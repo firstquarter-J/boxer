@@ -1886,6 +1886,27 @@ def _query_devices_by_filters(
     return _truncate_text("\n".join(lines), max(1, cs.DB_QUERY_MAX_RESULT_CHARS))
 
 
+def _lookup_device_location_by_name(device_name: str) -> dict[str, Any] | None:
+    """장비명으로 현재 등록 위치와 CS 이력용 번호를 조회한다. 미등록이면 None을 반환한다."""
+    connection = _create_db_connection(s.DB_QUERY_TIMEOUT_SEC)
+    try:
+        with connection.cursor() as cursor:
+            # deviceName은 고유 키다. 삭제된 장비는 제외하고 병실이 없거나 다른 병원에
+            # 속하면 병실명과 번호만 비워 장비와 병원 정보는 그대로 전달한다.
+            cursor.execute(
+                "SELECT d.seq AS deviceSeq, h.seq AS hospitalSeq, hr.seq AS hospitalRoomSeq, "
+                "h.hospitalName, hr.roomName "
+                "FROM devices d "
+                "LEFT JOIN hospitals h ON h.seq = d.hospitalSeq "
+                "LEFT JOIN hospital_rooms hr ON hr.seq = d.hospitalRoomSeq AND hr.hospitalSeq = h.seq "
+                "WHERE d.deviceName = %s AND d.deletedAt IS NULL",
+                (device_name,),
+            )
+            return cursor.fetchone()
+    finally:
+        connection.close()
+
+
 def _lookup_device_contexts_by_barcode(
     barcode: str,
     recordings_context: dict[str, Any] | None = None,

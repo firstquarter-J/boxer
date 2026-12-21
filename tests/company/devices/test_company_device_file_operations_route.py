@@ -65,6 +65,7 @@ def _deps(**changes: object) -> DeviceFileOperationsRouteDeps:
         hospital_room_device_loader=Mock(
             return_value=[{"deviceName": _DEVICE}]
         ),
+        device_location_loader=Mock(return_value=None),
         locate_files=Mock(return_value=("*파일 조회 결과*", {"records": []})),
         check_log_upload=Mock(
             return_value=("*장비 로그 업로드 확인*", {})
@@ -220,17 +221,9 @@ def test_gateway_loads_context_only_when_current_target_is_missing() -> None:
 
 
 def test_file_execution_uses_first_explicit_barcode_and_device() -> None:
-    # Slack parser가 앞에서 찾은 대상만 file domain helper에 전달한다.
-    recordings_loader = Mock(
-        return_value={
-            "summary": {"recordingCount": 1},
-            "rows": [{"deviceSeq": 1}],
-        }
-    )
-    locate = Mock(return_value=("*파일 조회 결과*", {"records": []}))
-    route = DeviceFileOperationsAssistantRoute(
-        _deps(recordings_loader=recordings_loader, locate_files=locate)
-    )
+    # 등록 위치가 없어도 첫 장비만 검색하고 바코드의 다른 장비로 확장하지 않는다.
+    deps = _deps()
+    route = DeviceFileOperationsAssistantRoute(deps)
 
     result = route.handle(
         _request(
@@ -241,7 +234,9 @@ def test_file_execution_uses_first_explicit_barcode_and_device() -> None:
 
     assert result is not None
     assert result.outcome == "answered"
-    recordings_loader.assert_called_once_with(_BARCODE)
+    deps.device_location_loader.assert_called_once_with(_DEVICE)
+    deps.recordings_loader.assert_not_called()
+    locate = deps.locate_files
     locate.assert_called_once()
     assert locate.call_args.args[1] == _BARCODE
     assert locate.call_args.kwargs["device_contexts"] == [
@@ -550,48 +545,46 @@ def test_download_uses_single_api_probe_with_private_links() -> None:
     assert locate.call_args.kwargs["resend_ssh_open"] is False
 
 
-def test_download_logs_mda_activity_with_request_scope() -> None:
-    link = "https://download.example/a.motion.mp4?token=opaque"
-    payload = {
-        "records": [
-            {
-                "deviceName": _DEVICE,
-                "deviceSeq": 41,
-                "hospitalSeq": 5,
-                "hospitalRoomSeq": 8,
-                "hospitalName": "테스트병원",
-                "roomName": "1진료실",
-                "sessions": [
-                    {
-                        "probe": {
-                            "ok": True,
-                            "files": ["/AppData/Videos/a.motion.mp4"],
-                        },
-                        "download": {
-                            "downloads": [
-                                {
-                                    "ok": True,
-                                    "fileName": "a.motion.mp4",
-                                    "url": link,
-                                }
-                            ]
-                        },
-                    }
-                ],
-            }
-        ]
+def test_device_download_uses_registered_location_in_messages_and_activity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 녹화 DB에 이력이 없어도 장비 로그와 파일이 있으면 등록된 위치로 안내한다.
+    file_id = "abcdef1234567890"
+    file_name = f"{file_id}.motion.mp4"
+    link = f"https://download.example/{file_name}?token=opaque"
+    location = {
+        "deviceSeq": 41,
+        "hospitalSeq": 5,
+        "hospitalRoomSeq": 8,
+        "hospitalName": "테스트병원",
+        "roomName": "1진료실",
     }
+    log_lines = [
+        f"[09:00:00] Scanned : {_BARCODE}",
+        f"[09:00:01] Started recording : {file_id} | {_BARCODE} ||| segment : 0",
+        "[09:00:30] Scanned : C_STOPSESS",
+    ]
+    fetch_log = Mock(return_value={"found": True, "lines": log_lines})
+    probe = {
+        "agentSsh": {"host": "device.example", "port": 22},
+        "results": [
+            {"fileId": file_id, "ok": True, "files": [f"/AppData/Videos/{file_name}"]}
+        ],
+    }
+    download = {"downloads": [{"ok": True, "fileName": file_name, "url": link}]}
+    monkeypatch.setattr(device_files, "_fetch_s3_device_log_lines", fetch_log)
+    monkeypatch.setattr(device_files, "_probe_device_files_for_record", Mock(return_value=probe))
+    monkeypatch.setattr(device_files, "_download_device_files_to_s3", Mock(return_value=download))
     create_activity = Mock(return_value={"status": True})
     deps = _deps(
-        locate_files=Mock(
-            return_value=("*장비 영상 다운로드 결과*", payload)
-        ),
+        device_location_loader=Mock(return_value=location),
+        locate_files=device_files._locate_barcode_file_candidates,
         create_activity_log=create_activity,
     )
     route = DeviceFileOperationsAssistantRoute(deps)
 
     original_request = _request(
-        f"{_BARCODE} 2026-03-06 영상 다운로드",
+        f"{_DEVICE} 2026-03-06 {_BARCODE} 다운로드",
         metadata={
             "channel_id": "CHANNEL-1",
             "actor_name": "홍 길동",
@@ -602,6 +595,10 @@ def test_download_logs_mda_activity_with_request_scope() -> None:
     assert result is not None
     assert result.outcome == "answered"
     assert result.operation_result is not None
+    deps.recordings_loader.assert_not_called()
+    fetch_log.assert_called_once_with(
+        deps.s3_client_factory.return_value, _DEVICE, "2026-03-06", tail_only=False
+    )
     create_activity.assert_not_called()
 
     action = DeviceFileDownloadDeliveryActionInput.model_validate(
@@ -625,17 +622,22 @@ def test_download_logs_mda_activity_with_request_scope() -> None:
     )
 
     assert delivered is not None
+    for message in (result.messages[0], delivered.messages[0]):
+        assert "병원: `테스트병원`" in message.body
+        assert "병실: `1진료실`" in message.body
     assert "다운로드 내역 기록되었습니다" in delivered.messages[0].body
     create_activity.assert_called_once()
     activity = create_activity.call_args.args[0]
     assert activity["activityType"] == "recording.download"
-    assert activity["deviceSeq"] == 41
+    for key in ("deviceSeq", "hospitalSeq", "hospitalRoomSeq"):
+        assert activity[key] == location[key]
     detail = json.loads(activity["detailLog"])
+    assert location.items() <= detail.items()
     assert detail["slackUserId"] == "ACTOR-1"
     assert detail["slackUserName"] == "홍 길동"
     assert detail["slackChannelId"] == "CHANNEL-1"
     assert detail["slackThreadTs"] == "CONVERSATION-1"
-    assert detail["downloadFileNames"] == ["a.motion.mp4"]
+    assert detail["downloadFileNames"] == [file_name]
 
     replayed = restarted_route.handle(
         replace(
