@@ -464,8 +464,9 @@ def _normalize_mda_device_detail(row: dict[str, Any], *, device_name: str) -> di
         "captureBoardType": _normalize_mda_state_text(device_state.get("captureBoardType")),
         "hospitalName": _display_value(hospital.get("hospitalName"), default="미확인"),
         "roomName": _display_value(hospital_room.get("roomName"), default="미확인"),
-        "isConnected": _normalize_mda_boolean(agent_state.get("isConnected")),
-        "deviceIsConnected": _normalize_mda_boolean(device_state.get("isConnected")),
+        # 상태 보고가 없으면 미확인으로 남긴다. 장비 작업은 기존처럼 True일 때만 허용한다.
+        "isConnected": _normalize_optional_mda_boolean(agent_state.get("isConnected")),
+        "deviceIsConnected": _normalize_optional_mda_boolean(device_state.get("isConnected")),
         "isRecording": _normalize_device_activity_boolean(
             device_state.get("isRecording")
         ),
@@ -926,6 +927,19 @@ def _has_usable_agent_ssh_endpoint(agent_ssh: Any) -> bool:
     if status and status not in {"open", "opened", "ready", "connected"}:
         return False
     return bool(agent_ssh.get("host")) and bool(agent_ssh.get("port"))
+
+
+def _reported_ssh_ready(agent_ssh: Any) -> bool | None:
+    """읽기 전용 진단은 종료 보고와 미보고를 구분한다. 터널 개방과 재시도 판단은 바꾸지 않는다."""
+    if not isinstance(agent_ssh, dict):
+        return None
+    if str(agent_ssh.get("status") or "").strip().lower() in {"close", "closed"}:
+        return False
+    # 정규화한 MDA 포트 중 실제 TCP 범위에 있는 값만 접속 정보로 표시한다.
+    port = agent_ssh.get("port")
+    if type(port) is int and 1 <= port <= 65535 and _has_usable_agent_ssh_endpoint(agent_ssh):
+        return True
+    return None
 
 
 def _wait_for_mda_device_agent_ssh(

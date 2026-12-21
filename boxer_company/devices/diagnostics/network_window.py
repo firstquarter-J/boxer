@@ -90,8 +90,10 @@ def resolve_network_window(question: str, now: datetime | None = None) -> dict[s
     if not isinstance(reference, datetime):
         raise NetworkDateWindowError("조회 기준 시각을 확인해줘")
     reference = reference.replace(tzinfo=local_zone) if reference.tzinfo is None else reference.astimezone(local_zone)
-    # 명백한 버전 토큰만 제외한다. 2026.10.21/26.10.21 같은 날짜는 그대로 파싱한다.
+    # 버전과 장비명(MB2-1218)의 숫자는 날짜가 아니다. 기간 검사와 실제 조회에
+    # 같은 문장을 사용해야 '어제'를 두 날짜로 판단하거나 장비명을 날짜로 쓰지 않는다.
     text = _VERSION_TOKEN_PATTERN.sub(" ", str(question or "").strip())
+    text = dates._DEVICE_NAME_TOKEN_PATTERN.sub(" ", text)
     try:
         # invalid 뒤 valid가 붙은 질문도 오늘이나 첫 유효일로 바꾸지 않고 거절한다.
         expressions = _date_expressions(text)
