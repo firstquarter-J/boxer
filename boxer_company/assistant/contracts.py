@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal, Mapping
+from typing import Any, Literal
 
 from boxer.context.entries import ContextEntry
-
 
 AssistantChannel = Literal["slack", "web", "api", "test"]
 AssistantOutcome = Literal[
@@ -87,6 +87,14 @@ class CompanyAssistantResult:
     files: tuple[AssistantFile, ...] = field(default_factory=tuple)
     # 대화 본문이 아닌 후속 수집 receipt이며 구 client에는 생략한다.
     memory_capture: Mapping[str, Any] | None = None
+
+    @property
+    def has_conversation_messages(self) -> bool:
+        """모든 본문을 현재 대화에 표시할 수 있는지 확인한다. 파일과 영수증은 별도로 검사한다."""
+        return bool(self.messages) and all(
+            message.delivery_scope == "conversation" and not message.private_links
+            for message in self.messages
+        )
 
 
 def build_message_result(

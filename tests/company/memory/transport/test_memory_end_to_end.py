@@ -17,7 +17,14 @@ import pytest
 from fastapi.testclient import TestClient
 from httpx import Response
 
+from boxer.answering import AnswerResult
+from boxer_company.assistant.agent.loop import ReadAgent
 from boxer_company.assistant.freeform_route import CompanyFreeformAssistantRoute
+from boxer_company.assistant.runtime import (
+    CompanyAssistantRuntime,
+    CompanyAssistantRuntimeDeps,
+)
+from boxer_company.config import settings as company_settings
 from boxer_company.memory.contracts import canonical_digest, source_revision
 from boxer_company.memory.extraction import MemoryExtractor, ProviderResult
 from boxer_company.memory.store import MemoryStore, initialize_memory_store
@@ -26,7 +33,7 @@ from boxer_company_adapter_slack.api.client import (
     CompanyApiClientSettings,
     CompanyAssistantApiClient,
 )
-from boxer_company_adapter_slack.api.routes import CompanyFreeformApiRolloutService
+from boxer_company_adapter_slack.api.routes import SlackAssistantTurns
 from boxer_company_adapter_slack.dispatch.assistant_bridge import (
     build_company_assistant_request,
     render_company_assistant_result,
@@ -86,12 +93,10 @@ class Slack:
 class Runtime:
     def __init__(self):
         self.requests = []
-        self.inputs = []
         self.route = CompanyFreeformAssistantRoute(self.answerer, provider_ready=lambda: True,
             context_max_chars=5000, timeout_message="시간 초과", provider="claude")
 
     def answerer(self, question, context, system):
-        self.inputs.append((question, context, system))
         if "retrieved_memory(JSON 참고 데이터):\n" in context:
             # 저장 조회 상태는 근거 항목과 구별하며 빈 DB의 상태만으로 인용하지 않는다.
             rows = json.loads(context.split("retrieved_memory(JSON 참고 데이터):\n", 1)[1])
@@ -117,7 +122,8 @@ class MemoryEndToEndTests(unittest.TestCase):
             caller_id="slack-memory-test", token=TOKEN, tenant_ids=frozenset({"T1"}),
             channels=frozenset({"slack"}), actor_ids=frozenset({"UA"}),
             capabilities=frozenset({"assistant.turn.read", "assistant.operation.execute"})),),
-            memory_enabled=True, memory_read_enabled=True, memory_state_path=str(path))
+            memory_enabled=True, memory_read_enabled=True, memory_state_path=str(path),
+            natural_language_read_enabled=True)
         self.runtime = Runtime()
         app = create_company_api_app(settings=settings, assistant_runtime=self.runtime,
             readiness_probe=lambda: True, automation_coordinator=None,
@@ -137,16 +143,14 @@ class MemoryEndToEndTests(unittest.TestCase):
         self.memory.bot_user_id = "UBOT"
         self.client.memory_request_preparer = self.memory.prepare
 
-    def turn(self, question, timestamp, *, channel="C1", through_rollout=False):
+    def turn(self, question, timestamp, *, channel="C1", agent=False):
         payload = {"workspace_id": "T1", "user_id": "UA", "channel_id": channel,
                    "current_ts": timestamp, "thread_ts": timestamp, "question": question,
                    "raw_text": question, "text": question, "request_log": {}}
         request = build_company_assistant_request(payload)
         request = replace(request, memory_context=self.memory.context_for(payload))
-        if through_rollout:
-            service = CompanyFreeformApiRolloutService(None, api_client=self.client,
-                logger=logging.getLogger(__name__))
-            return service.answer(request)
+        if agent:
+            return SlackAssistantTurns(self.client, logging.getLogger(__name__)).read(request)
         return self.client.answer(request, route_group="freeform")
 
     def seed(self):
@@ -180,18 +184,25 @@ class MemoryEndToEndTests(unittest.TestCase):
         outcome = MemoryWorker(self.store, MemoryExtractor(model)).run_once()
         self.assertEqual(outcome["state"], "succeeded", outcome)
 
-    def test_real_capture_delivery_extract_and_retrieval_roundtrip(self):
+    def test_question_selects_conversation_before_stored_retrieval(self):
+        # 합성 Slack과 실제 API, SQLite 사이에서 기억 조회가 도구 선택 뒤 한 번만 일어나야 한다.
         self.seed()
-        # 일반 채널의 저장 기억 인용도 실제 Slack wrapper를 지나 사용자 출력까지 살아야 한다.
-        result = self.turn("나는 어떤 답변을 좋아하지?", SECOND, through_rollout=True)
-        self.assertIsNotNone(result)
+        self.session.calls.clear()
+        planner = Mock()
+        planner.answer.return_value = AnswerResult('{"action":"read","tools":["conversation"]}', "claude", True)
+        assistant = CompanyAssistantRuntime(CompanyAssistantRuntimeDeps(
+            answer_engine=planner, provider_ready=lambda: True, get_s3_client=Mock(),
+            read_agent=ReadAgent(planner, logging.getLogger(__name__)), freeform_routes=(self.runtime.route,),
+        ))
+        with (
+            patch.object(company_settings, "AGENT_ENABLED", True),
+            patch.object(self.runtime, "answer_question", assistant.answer_question, create=True),
+            patch.object(self.slack, "conversations_replies", side_effect=AssertionError("unexpected thread read")),
+        ):
+            result = self.turn("내가 좋아하는 답변 방식이 뭐야?", SECOND, agent=True)
         self.assertEqual(result.outcome, "answered")
-        evidence = [entry for entry in self.runtime.requests[-1].memory_entries if entry.get("kind") != "retrieval_status"]
-        self.assertEqual(len(evidence), 1)
-        self.assertIn("결론부터 짧게", self.runtime.inputs[-1][1])
-        self.assertTrue(result.sources)
+        self.assertTrue(result.memory_capture)
         self.assertIn("/archives/C1/", result.sources[0].uri)
-        self.assertTrue(any(path.endswith("/retrievals") for path, _ in self.session.calls))
         reply = Mock()
         sent = render_company_assistant_result(result, reply=reply, actor_id="UA", client=None,
             logger=logging.getLogger(__name__))
@@ -201,7 +212,8 @@ class MemoryEndToEndTests(unittest.TestCase):
         self.assertIn("결론부터 짧게", rendered)
         self.assertIn("<" + result.sources[0].uri + "|이전 대화 근거>", rendered)
         self.assertNotIn("[memory:", rendered)
-        self.assertNotIn("일반 답변 서비스 상태를 확인할 수 없어", rendered)
+        self.assertNotIn("결론부터 짧게", str(planner.answer.call_args_list))
+        self.assertEqual([path for path, _ in self.session.calls], ["/internal/v1/assistant/turns"])
 
     def test_other_channel_and_deleted_source_are_not_reused(self):
         self.seed()
@@ -357,9 +369,9 @@ def test_stored_scope_uses_only_existing_memory_without_reading_unstored_slack_r
         request = build_company_assistant_request(payload)
         request = replace(request, memory_context=memory.context_for(payload))
 
-        # 실제 HTTP와 SQLite의 저장 조회 범위부터 Slack wrapper의 인용 렌더링까지 연결한다.
-        rollout = CompanyFreeformApiRolloutService(None, api_client=api, logger=logging.getLogger(__name__))
-        result = rollout.answer(request)
+        # 실제 HTTP와 SQLite의 저장 조회 범위부터 슬랙 인용 렌더링까지 연결한다.
+        turns = SlackAssistantTurns(api, logging.getLogger(__name__))
+        result = turns.read(request, "knowledge")
         assert result is not None
         reply = Mock()
         sent = render_company_assistant_result(result, reply=reply, actor_id="UA", client=None,

@@ -1,7 +1,9 @@
 """Slack Bolt 멘션과 메시지 이벤트를 등록하고 확장 앱의 처리기를 호출한다."""
 
 import logging
+from collections import OrderedDict
 from collections.abc import Callable
+from threading import Lock
 from typing import Any
 
 from slack_bolt import App
@@ -40,6 +42,9 @@ from boxer_adapter_slack.events.request_log import (
 )
 from boxer_adapter_slack.events.text import _extract_question, _format_reply_text
 
+# 한 앱 인스턴스에서 최근 멘션의 재전달만 구분한다. 메시지 원문과 응답은 보관하지 않는다.
+_RECENT_MENTION_LIMIT = 4096
+
 
 def _extract_slack_workspace_id(
     event: dict[str, Any],
@@ -73,6 +78,8 @@ def create_slack_app(
         except Exception:
             logger.warning("Failed to initialize request log storage", exc_info=True)
     app = App(token=ss.SLACK_BOT_TOKEN, signing_secret=ss.SLACK_SIGNING_SECRET)
+    recent_mentions: OrderedDict[str, None] = OrderedDict()
+    mention_lock = Lock()
 
     def observe_message(event: dict[str, Any], body: dict[str, Any] | None, client: Any) -> None:
         if message_observer is None:
@@ -92,6 +99,17 @@ def create_slack_app(
         context: dict[str, Any] | None = None,
     ) -> None:
         observe_message(event, body, client)
+        # Bolt는 동일한 이벤트를 여러 스레드에 넘길 수 있다. 응답 재사용만으로는
+        # 댓글과 DM이 두 번 나가므로 처리 전에 ID를 선점하고, 실제 작업은 잠금 밖에서 한다.
+        # 전송 결과가 불확실해도 자동 재실행하지 않는다. 새 멘션은 같은 문구여도 별개다.
+        event_id = (body or {}).get("event_id")
+        if isinstance(event_id, str) and event_id.strip():
+            with mention_lock:
+                if event_id in recent_mentions:
+                    return
+                recent_mentions[event_id] = None
+                if len(recent_mentions) > _RECENT_MENTION_LIMIT:
+                    recent_mentions.popitem(last=False)
         raw_text = event.get("text") or ""
         text = raw_text.lower()
         user_id = event.get("user")

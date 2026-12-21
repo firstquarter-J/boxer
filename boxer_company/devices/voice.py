@@ -1,8 +1,14 @@
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
+from boxer_company.assistant.contracts import (
+    CompanyAssistantRequest,
+    CompanyAssistantResult,
+    build_message_result,
+)
+from boxer_company.assistant.transport_contracts import AGENT_READ_ROUTE
 from boxer_company.common.formatting import _display_value
 from boxer_company.config import settings as cs
-
 
 # 장비에 전달할 수 있는 값은 이 네 개로 고정한다. Slack 문구나 LLM 출력으로
 # command/acme를 조립하지 않아 임의 장비 명령 실행 경로가 되지 않게 한다.
@@ -22,6 +28,17 @@ _DEVICE_VOICE_TYPES = {
 
 def _device_voice_labels() -> tuple[str, ...]:
     return tuple(_DEVICE_VOICE_COMMANDS)
+
+
+def answer_voice_options(request: CompanyAssistantRequest, skill: str) -> CompanyAssistantResult:
+    """서버가 허용한 음성 선택지 조회에는 내부 설정값과 장비 명령을 제외한 이름만 반환한다."""
+    return build_message_result(
+        route=AGENT_READ_ROUTE,
+        outcome="answered",
+        body="장비에서 선택할 수 있는 음성은 다음과 같아.\n" + "\n".join(
+            f"- {label}" for label in _device_voice_labels()
+        ),
+    )
 
 
 def _extract_device_voice_label(question: str) -> str | None:

@@ -35,23 +35,10 @@ class DailyAutoUpdateCommand:
 
 
 def parse_daily_auto_update_command(question: str) -> DailyAutoUpdateCommand | None:
-    # 전체 문장이 짧은 명령과 일치할 때만 변경한다. 부정·조건·복합 명령이나
-    # 인용된 명령의 설명 요청을 부분 문자열만 보고 실행하지 않는다.
-    text = re.sub(r"^(?:\s*<@[^>]+>)+", "", str(question or ""))
-    compact = re.sub(r"[\s`]+", "", text.lower()).strip(".!~")
-    if "자동업데이트" not in compact or not any(
-        token in compact
-        for token in (
-            "마미박스",
-            "박스",
-            "box",
-            "에이전트",
-            "agent",
-            "데일리",
-            "일일",
-            "순회",
-        )
-    ):
+    """대상과 동작이 모두 명확한 경우만 설정 제어로 보내고 나머지는 일반 질문으로 남긴다."""
+    # 인용 부호를 지우면 사용 예시를 설정 변경으로 오인한다. 공백과 끝맺음만 정리한다.
+    compact = re.sub(r"\s+", "", str(question or "").lower()).rstrip(".!~")
+    if "자동업데이트" not in compact:
         return None
 
     prefix, _, suffix = compact.partition("자동업데이트")
@@ -66,7 +53,7 @@ def parse_daily_auto_update_command(question: str) -> DailyAutoUpdateCommand | N
     target = targets.get(prefix)
     daily = prefix in {"데일리", "일일", "순회", "데일리순회", "일일순회"}
     if target is None and not daily:
-        return DailyAutoUpdateCommand("needs_input")
+        return None
 
     if re.fullmatch(
         r"(?:상태|상태확인|상태조회|확인|조회|여부)(?:해|해줘|해요|해주세요|알려줘|보여줘)?[?？]?"
@@ -86,4 +73,4 @@ def parse_daily_auto_update_command(question: str) -> DailyAutoUpdateCommand | N
         suffix,
     ):
         return DailyAutoUpdateCommand("enable", target)
-    return DailyAutoUpdateCommand("needs_input")
+    return None

@@ -8,6 +8,8 @@ from unittest.mock import ANY, Mock, patch
 from boxer_company.assistant.contracts import (
     CompanyAssistantRequest,
 )
+from boxer_company.assistant.routing.operations import match_company_operation_route
+from boxer_company.assistant.routing.read import requires_dedicated_turn
 from boxer_company.config import settings as cs
 from boxer_company.devices.routes.operations import (
     DEVICE_OPERATION_DELIVERY_ACTION,
@@ -51,6 +53,73 @@ class DeviceOperationsRouteTests(unittest.TestCase):
         )
         configured.start()
         self.addCleanup(configured.stop)
+
+    def test_only_a_direct_command_can_contact_a_device(self) -> None:
+        contact = Mock()
+        route = DeviceOperationsAssistantRoute(DeviceOperationsRouteDeps(
+            request_box_update=contact, request_power_off=contact, change_voice=contact,
+            patch_pm2_memory=contact, probe_runtime_component=contact, start_diagnostic=contact,
+            probe_remote_access=contact, start_diagnostic_analysis=contact,
+        ))
+        for question in (
+            "MB2-C00419 ping 안 되는데 전원 꺼진 상태야?",
+            "MB2-C00419 장비 업데이트 이후 ping 실패하는 이유는?",
+            "MB2-C00419 MB2-C00420 장비 종료",
+            "전원 MB2-C00419 꺼줘",
+            "MB2-C00419 귀여운 음성으로 바꾸는 방법 알려줘",
+            "MB2-C00419 메모리 패치하지 마",
+            "`MB2-C00419 PM2 상태 확인`",
+            "MB2-C00419 진단 시작하고 장비 종료해줘",
+            "MB2-C00419 어제 앱 진단",
+            "MB2-C00419 SSH ping 실패 이유는?",
+        ):
+            self.assertEqual(route.handle(_request(question)).outcome, "needs_input", question)
+        contact.assert_not_called()
+
+    def test_voice_catalog_requires_a_complete_command(self) -> None:
+        # 설정값이 담긴 목록은 명시적 작업만 직접 표시한다. 일반 질문은 에이전트가 처리한다.
+        catalog = Mock(return_value="음성 목록")
+        route = DeviceOperationsAssistantRoute(DeviceOperationsRouteDeps(build_voice_catalog=catalog))
+        for text in ("음성 목록이 왜 안 보여?", "음성 목록 보여주지 마", "`음성 목록`"):
+            request = _request(text)
+            self.assertFalse(requires_dedicated_turn(request, match_company_operation_route(request)), text)
+            self.assertIsNone(route.handle(request), text)
+
+        command = _request("장비 음성 세트 목록 보여줘")
+        self.assertTrue(requires_dedicated_turn(command, match_company_operation_route(command)))
+        self.assertEqual(route.handle(command).route, "device_voice_catalog")
+        catalog.assert_called_once_with()
+
+    def test_command_target_must_fit_the_delivery_contract(self) -> None:
+        # 일반 명령과 스캐너 전용 명령 모두 전달 가능한 최대 길이까지만 실행한다.
+        device = "MB2-" + "A" * 155 + "1"
+        contact = Mock(return_value=("완료", {}))
+        route = DeviceOperationsAssistantRoute(DeviceOperationsRouteDeps(
+            request_power_off=contact, apply_scanner_abi_patch=contact,
+        ))
+        with patch.object(cs, "DEVICE_SCANNER_ABI_PATCH_ENABLED", True):
+            for command in ("전원 꺼", "스캐너 패치"):
+                contact.reset_mock()
+                route.handle(_request(f"{device}1 {command}"))
+                contact.assert_not_called()
+                route.handle(_request(f"{device} {command}"))
+                contact.assert_called_once()
+                self.assertEqual(contact.call_args.kwargs["device_name"], device)
+
+    def test_followup_uses_saved_snapshot_without_another_ssh_request(self) -> None:
+        load = Mock(return_value={"request": {"deviceName": "MB2-C00419"}})
+        route = DeviceOperationsAssistantRoute(DeviceOperationsRouteDeps(
+            load_diagnostic_snapshot=load, build_diagnostic_followup_fallback=lambda *_: "저장 결과",
+        ))
+        request = _request(
+            "그래서 종료 원인은?", metadata={"channel_id": "C1"},
+            context_entries=({"text": "MB2-C00419 진단 시작"},),
+        )
+        with patch("boxer_company.devices.diagnostics.analysis._wait_for_mda_device_agent_ssh") as ssh:
+            result = route.handle(request)
+        self.assertEqual(result.messages[0].body, "저장 결과")
+        load.assert_called_once_with(workspace_id="TENANT-1", channel_id="C1", thread_ts="THREAD-1")
+        ssh.assert_not_called()
 
     def test_mutation_failure_is_not_retried_or_exposed(self) -> None:
         update = Mock(side_effect=RuntimeError("secret-mda-token"))

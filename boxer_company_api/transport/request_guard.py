@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import json
 import threading
 import time
-from typing import Any, Literal, Mapping
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, Literal
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +25,7 @@ class MutationRequestDecision:
 @dataclass(slots=True)
 class _Entry:
     fingerprint: str
+    audit_fingerprint: str
     state: Literal["in_flight", "completed", "uncertain"]
     expires_at: float
     payload: Mapping[str, Any] | None = None
@@ -55,15 +57,31 @@ class MutationRequestGuard:
         request_id: str,
         turn: Any,
         mutation_capable: bool,
+        delivery_receipt: bool = False,
     ) -> MutationRequestDecision:
         # route group만으로는 operations의 조회와 mutation을 구분할 수 없다.
         # API admission이 공통 domain matcher로 확정한 요청만 registry에 넣는다.
-        if not mutation_capable:
-            return MutationRequestDecision(status="bypass")
-
         tenant_id = str(getattr(turn, "tenantId", "") or "").strip()
         key = (str(caller_id or "").strip(), tenant_id, request_id)
+        if not mutation_capable:
+            # 읽기는 신규 예약이나 전체 만료 정리 없이 현재 ID만 확인한다. 재시작 또는
+            # 만료 후에는 기존대로 감사 DB와 각 실행부가 전달 확인을 검증한다.
+            with self._lock:
+                entry = self._entries.get(key)
+                if entry is None or entry.expires_at <= self._clock():
+                    return MutationRequestDecision(status="bypass")
+            if delivery_receipt and _matches_delivery(entry, turn):
+                return MutationRequestDecision(status="bypass")
+            return MutationRequestDecision(status="conflict")
+
         fingerprint = _turn_fingerprint(turn)
+        # 감사 확인은 원래 액션과 에이전트 표식을 싣지 않는다. 두 값이 없으면
+        # 같은 지문을 재사용하고 원문, 인자, 링크를 별도로 저장하지 않는다.
+        audit_fingerprint = (
+            _audit_fingerprint(turn)
+            if turn.operationAction is not None or turn.agentRoute is not None
+            else fingerprint
+        )
         now = float(self._clock())
 
         with self._lock:
@@ -85,6 +103,7 @@ class MutationRequestGuard:
             )
             self._entries[key] = _Entry(
                 fingerprint=fingerprint,
+                audit_fingerprint=audit_fingerprint,
                 state="in_flight",
                 # 실행 중 entry는 정상 완료/불확실 전이 전까지 지우지 않는다.
                 expires_at=float("inf"),
@@ -150,6 +169,27 @@ class MutationRequestGuard:
         ]
         for key in expired:
             self._entries.pop(key)
+
+
+def _matches_delivery(entry: _Entry, turn: Any) -> bool:
+    """감사 마감은 같은 요청인지, 장비 활동 기록은 발송한 내역까지 같은지 확인한다."""
+    action = turn.operationAction
+    if action.name == "request_log_delivery":
+        # 실행 결과가 불명확해도 오류 안내 전달 여부는 남긴다. 이 확인은 예약을 해제하지 않는다.
+        return entry.audit_fingerprint == _audit_fingerprint(turn)
+    if entry.state != "completed" or not entry.payload:
+        return False
+    original = entry.payload.get("operationResult")
+    return (
+        isinstance(original, Mapping)
+        and original.get("kind") == action.name
+        and original.get("delivery") == action.delivery.model_dump(mode="json")
+        and entry.fingerprint == _turn_fingerprint(turn.model_copy(update={"operationAction": None}))
+    )
+
+
+def _audit_fingerprint(turn: Any) -> str:
+    return _turn_fingerprint(turn.model_copy(update={"operationAction": None, "agentRoute": None}))
 
 
 def _turn_fingerprint(turn: Any) -> str:

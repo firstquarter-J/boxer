@@ -1,17 +1,20 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import logging
-from typing import Any, Callable
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
 
 from boxer.context.entries import ContextEntry
 from boxer.context.windowing import _render_context_text
 from boxer.core import settings as s
-from boxer.core.llm import _build_claude_client
-from boxer.retrieval.synthesis import _synthesize_retrieval_answer
+from boxer.core.llm import InvalidStructuredOutput, _build_claude_client
+from boxer.retrieval.synthesis import (
+    SYNTHESIS_PROVIDERS,
+    EvidenceTransform,
+    synthesize_retrieval_answer,
+)
 
-
-EvidenceTransform = Callable[[Any], Any]
 SynthesizeFn = Callable[..., str]
 
 
@@ -26,6 +29,9 @@ class AnswerRequest:
     max_tokens: int | None = None
     timeout_sec: int | None = None
     output_schema: dict[str, Any] | None = None
+    model: str | None = None
+    # 고정된 시스템 지침만 전달할 때 명시적으로 켠다. 질문과 조회 결과는 evidence에 둔다.
+    cache_system_prompt: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,41 +40,7 @@ class AnswerResult:
     provider: str
     used_llm: bool
     failure_reason: str | None = None
-
-
-def synthesize_retrieval_answer(
-    question: str,
-    thread_context: str,
-    evidence_payload: Any,
-    *,
-    provider: str,
-    provider_client: Any | None = None,
-    system_prompt: str | None = None,
-    extra_rules: str = "",
-    evidence_transform: EvidenceTransform | None = None,
-    max_tokens: int | None = None,
-    timeout_sec: int | None = None,
-    output_schema: dict[str, Any] | None = None,
-) -> str:
-    """provider별 client와 timeout 이름을 숨긴 공개 retrieval synthesis facade다."""
-    normalized_provider = (provider or "").strip().lower()
-    return _synthesize_retrieval_answer(
-        question=question,
-        thread_context=thread_context,
-        evidence_payload=evidence_payload,
-        provider=normalized_provider,
-        claude_client=(
-            provider_client if normalized_provider == "claude" else None
-        ),
-        system_prompt=system_prompt,
-        extra_rules=extra_rules,
-        evidence_transform=evidence_transform,
-        max_tokens=max_tokens,
-        output_schema=output_schema,
-        ollama_timeout_sec=(
-            timeout_sec if normalized_provider == "ollama" else None
-        ),
-    )
+    usage: dict[str, int] | None = field(default=None, hash=False)
 
 
 class AnswerEngine:
@@ -97,19 +69,12 @@ class AnswerEngine:
         return self._provider
 
     def answer(self, request: AnswerRequest) -> AnswerResult:
-        if not self._provider:
-            return AnswerResult(
-                text="",
-                provider="",
-                used_llm=False,
-                failure_reason="provider_unconfigured",
-            )
-        if self._provider not in {"claude", "ollama"}:
+        if self._provider not in SYNTHESIS_PROVIDERS:
             return AnswerResult(
                 text="",
                 provider=self._provider,
                 used_llm=False,
-                failure_reason="unsupported_provider",
+                failure_reason="unsupported_provider" if self._provider else "provider_unconfigured",
             )
 
         # adapter가 전달한 정규화 entry만 렌더링해 채널 원본 payload가 prompt로 새지 않게 한다.
@@ -117,6 +82,18 @@ class AnswerEngine:
             list(request.context_entries),
             max_chars=self._context_max_chars,
         )
+        # 엔진은 여러 요청이 공유한다. 토큰 수는 한 호출 안에서만 수집하고,
+        # 별도 합성 함수를 주입한 호출에는 선택한 옵션만 추가한다.
+        usage: dict[str, int] = {}
+        options: dict[str, Any] = {}
+        if self._synthesize is synthesize_retrieval_answer:
+            options["on_usage"] = usage.update
+        if request.output_schema is not None:
+            options["output_schema"] = request.output_schema
+        if request.model:
+            options["model"] = request.model
+        if request.cache_system_prompt and self._provider == "claude":
+            options["cache_system_prompt"] = True
         try:
             text = self._synthesize(
                 question=request.question,
@@ -129,38 +106,17 @@ class AnswerEngine:
                 evidence_transform=request.evidence_transform,
                 max_tokens=request.max_tokens,
                 timeout_sec=request.timeout_sec,
-                # 기존 호출자가 주입한 합성 함수는 원래의 키워드 계약을 유지한다.
-                **({"output_schema": request.output_schema} if request.output_schema is not None else {}),
+                **options,
             ).strip()
-        except TimeoutError:
-            self._logger.warning("Evidence answer provider timed out provider=%s", self._provider)
-            return AnswerResult(
-                text="",
-                provider=self._provider,
-                used_llm=False,
-                failure_reason="timeout",
-            )
-        except RuntimeError as exc:
-            lowered = str(exc).lower()
-            reason = "timeout" if "timeout" in lowered or "timed out" in lowered else "provider_error"
-            self._logger.warning(
-                "Evidence answer provider failed provider=%s reason=%s",
-                self._provider,
-                reason,
-            )
-            return AnswerResult(
-                text="",
-                provider=self._provider,
-                used_llm=False,
-                failure_reason=reason,
-            )
+        except InvalidStructuredOutput:
+            # 통신 장애와 구별해 호출자가 거부된 출력으로 후속 작업을 시작하지 않게 한다.
+            return AnswerResult("", self._provider, False, failure_reason="invalid_output", usage=usage or None)
         except Exception as exc:
+            # 공급자 SDK와 주입한 합성 함수의 예외에는 질문과 인증 정보가 섞일 수 있다.
+            # 원문은 시간 초과 판별에만 쓰고 로그와 응답에는 고정된 실패 사유를 남긴다.
             lowered = f"{type(exc).__name__} {exc}".lower()
-            reason = (
-                "timeout"
-                if "timeout" in lowered or "timed out" in lowered
-                else "provider_error"
-            )
+            timed_out = isinstance(exc, TimeoutError) or "timeout" in lowered or "timed out" in lowered
+            reason = "timeout" if timed_out else "provider_error"
             self._logger.warning(
                 "Evidence answer provider failed provider=%s error_type=%s reason=%s",
                 self._provider,
@@ -172,19 +128,14 @@ class AnswerEngine:
                 provider=self._provider,
                 used_llm=False,
                 failure_reason=reason,
-            )
-
-        if not text:
-            return AnswerResult(
-                text="",
-                provider=self._provider,
-                used_llm=False,
-                failure_reason="empty_response",
+                usage=usage or None,
             )
         return AnswerResult(
             text=text,
             provider=self._provider,
-            used_llm=True,
+            used_llm=bool(text),
+            failure_reason=None if text else "empty_response",
+            usage=usage or None,
         )
 
 

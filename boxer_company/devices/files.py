@@ -1,11 +1,5 @@
 
 from boxer_company.config.deployment import localize_wall_datetime
-from boxer_company.assistant.routing.files import (
-    _DEVICE_FILE_DOWNLOAD_HINTS,
-    _DEVICE_FILE_ID_HINTS,
-    _DEVICE_FILE_RECOVERY_HINTS,
-    _DEVICE_FILE_REMOTE_HINTS,
-)
 import base64
 import json
 import hashlib
@@ -71,8 +65,6 @@ _DEVICE_FILE_LIST_HINTS = (
     "장비 파일",
     "로컬 파일",
 )
-
-# 운영자가 "영상 꺼내"라고 말하는 경우도 장비 파일 다운로드 의도로 본다.
 
 
 _TEMP_FILE_PREFIXES = ("device-file-", "device-upload-")
@@ -154,32 +146,9 @@ def _cleanup_device_temp_dir() -> None:
         return
 
 
-def _should_probe_device_files(question: str) -> bool:
-    text = (question or "").strip()
-    lowered = text.lower()
-    return any(hint in text or hint in lowered for hint in _DEVICE_FILE_REMOTE_HINTS)
-
-
 def _should_render_compact_device_file_list(question: str) -> bool:
-    text = (question or "").strip()
-    lowered = text.lower()
-    if any(hint in text or hint in lowered for hint in _DEVICE_FILE_ID_HINTS):
-        return False
-    if any(hint in text or hint in lowered for hint in _DEVICE_FILE_DOWNLOAD_HINTS):
-        return False
-    if any(hint in text or hint in lowered for hint in _DEVICE_FILE_RECOVERY_HINTS):
-        return False
-    return any(hint in text or hint in lowered for hint in _DEVICE_FILE_LIST_HINTS)
-
-
-def _should_render_compact_file_id_result(question: str) -> bool:
-    text = (question or "").strip()
-    lowered = text.lower()
-    if any(hint in text or hint in lowered for hint in _DEVICE_FILE_DOWNLOAD_HINTS):
-        return False
-    if any(hint in text or hint in lowered for hint in _DEVICE_FILE_RECOVERY_HINTS):
-        return False
-    return any(hint in text or hint in lowered for hint in _DEVICE_FILE_ID_HINTS)
+    """장비 파일 목록을 확인하라는 명령에만 요약 형식을 적용한다."""
+    return any(hint in question for hint in _DEVICE_FILE_LIST_HINTS)
 
 
 def _build_device_file_probe_config_message() -> str:

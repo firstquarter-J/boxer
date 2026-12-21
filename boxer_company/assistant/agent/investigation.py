@@ -7,7 +7,7 @@ from typing import Any
 
 from boxer_company.assistant.agent.context import scan_target
 from boxer_company.assistant.agent.loop import ReadAgent, ReadTrace
-from boxer_company.assistant.agent.planner import (
+from boxer_company.assistant.agent.skills import (
     INCIDENT_TOOLS,
     REQUIRED_INCIDENT_TOOLS,
 )

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from boxer_company.assistant.contracts import CompanyAssistantRequest
 from boxer_company.assistant.routing.operations import match_company_operation_route
 from boxer_company.assistant.routing.read import (
     match_device_detail_route,
+    requires_dedicated_turn,
 )
 
 
@@ -30,7 +31,20 @@ def resolve_effective_turn_route(
     # operation matcher는 typed action과 자연어 작업의 기존 우선순위를 모두
     # 공유한다. device mutation도 상세 조회 matcher와 겹칠 수 있어 먼저 본다.
     operation_route = match_company_operation_route(request)
-    if operation_route is not None:
+    if normalized_hint == "question":
+        # 이전 진단 시작 문구만으로 새 질문의 장비 접속을 허용하지 않는다.
+        if operation_route == "device_diagnostic_followup":
+            operation_route = match_company_operation_route(replace(request, context_entries=()))
+        if not requires_dedicated_turn(request, operation_route):
+            return EffectiveTurnRoute(route_group="question")
+        if operation_route is None:
+            # 장비 상세 또는 대상 충돌이 이미 확인됐다. 다시 해석해 일반 질문으로
+            # 낮추지 않고 호출 계약이 일치하지 않음을 표시한다.
+            return _sensitive_route("device_detail", client_route_group=normalized_hint)
+
+    # 요청 로그 전달 확인은 API에서 직접 처리한다. 실행 스킬이 없더라도
+    # 영수증의 원문을 장비 상세 조회로 재분류하지 않는다.
+    if operation_route is not None or request.metadata.get("operation_action") is not None:
         return _sensitive_route(
             "operations",
             client_route_group=normalized_hint,

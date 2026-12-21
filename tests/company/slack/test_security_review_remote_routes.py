@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from boxer_adapter_slack.events.text import _extract_question
 from boxer_company_adapter_slack.dispatch.security_review import (
     SecurityReviewMessageContext,
     SecurityReviewRoutesContext,
@@ -46,12 +47,11 @@ class _FakeSlackClient:
         return {"ts": f"10.{len(self.posts)}"}
 
 
-def _mention_payload() -> dict[str, Any]:
-    raw_text = "<@UBOXER> <@UBUDDY> 보안성 검토해"
+def _mention_payload(raw_text: str) -> dict[str, Any]:
     return {
         "raw_text": raw_text,
         "text": raw_text.lower(),
-        "question": "보안성 검토해",
+        "question": _extract_question(raw_text, bot_user_id="UBOXER"),
         "user_id": "UHYUN",
         "workspace_id": "T1",
         "channel_id": "C1",
@@ -85,14 +85,26 @@ def _logger() -> logging.Logger:
     return logger
 
 
+def test_review_question_cannot_start_or_close_a_session() -> None:
+    # 시작은 봇 메시지를 보내고, 요약은 진행 중인 세션을 종료한다.
+    for text in ("<@UBUDDY> 보안성 검토 어떻게 해?", "보안검토 요약하지마", "<@UBUDDY> <@UOTHER> 보안성 검토해"):
+        payload = _mention_payload(f"<@UBOXER> {text}")
+        assert not _handle_security_review_request(SecurityReviewRoutesContext(
+            question=payload["question"], payload=payload, user_id="UHYUN", channel_id="C1",
+            thread_ts="1.0", reply=lambda *_args, **_kwargs: None,
+            client=_FakeSlackClient(), logger=_logger(),
+        ))
+
+
 def test_remote_api_failure_never_starts_local_fallback() -> None:
     slack_client = _FakeSlackClient()
     replies: list[str] = []
+    payload = _mention_payload("<@UBOXER> <@UBUDDY> 보안성 검토해")
 
     handled = _handle_security_review_request(
         SecurityReviewRoutesContext(
-            question="보안성 검토해",
-            payload=_mention_payload(),  # type: ignore[arg-type]
+            question=payload["question"],
+            payload=payload,  # type: ignore[arg-type]
             user_id="UHYUN",
             channel_id="C1",
             thread_ts="1.0",

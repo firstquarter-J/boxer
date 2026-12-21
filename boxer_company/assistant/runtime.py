@@ -1,67 +1,43 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
 import logging
-from typing import Any, Callable, Literal, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import Any, Literal, get_args
 
 from boxer import AnswerEngine
-from boxer.context.entries import ContextEntry
-from boxer.context.windowing import (
-    _render_context_text,
-    window_context_entries,
-)
+from boxer.context.windowing import window_context_entries
 from boxer.core import settings as core_settings
-from boxer_company.config import settings as company_settings
 from boxer_company.assistant.agent.loop import ReadAgent
+from boxer_company.assistant.agent.questions import (
+    Conversation,
+    answer_selected_question,
+    question_handlers,
+    question_message,
+)
+from boxer_company.assistant.agent.skills import (
+    BUILTIN_SKILLS,
+    CONVERSATION,
+    DEVICE_TOOLS,
+    PLAYBOOK_TOPICS,
+    STRUCTURED_READ_INTENTS,
+    SUMMARY_TOOLS,
+    Skill,
+)
 from boxer_company.assistant.answer_composer import (
     CompanyEvidenceAnswerComposer,
     CompanyEvidenceAnswerComposerDeps,
 )
-from boxer_company.recordings.agent_summary import RecordingSummary, SUMMARY_TOOLS
-from boxer_company.recordings.barcode_log_route import (
-    BarcodeLogAssistantRoute,
-)
-from boxer_company.recordings.barcode_query_route import (
-    BarcodeQueryAssistantRoute,
-)
 from boxer_company.assistant.contracts import (
-    build_message_result,
     CompanyAssistantRequest,
     CompanyAssistantResult,
+    build_message_result,
 )
-from boxer_company.devices.routes.led import (
-    DeviceLedLogAssistantRoute,
-    DeviceLedPatternGuideAssistantRoute,
-    NotionReferenceLoader,
-)
-from boxer_company.knowledge.playbook_route import NotionPlaybookQAAssistantRoute
 from boxer_company.assistant.natural_language_read import (
-    PLAYBOOK_TOPICS,
     NaturalLanguageReadDecision,
     NaturalLanguageReadError,
     NaturalLanguageReadInterpreter,
 )
-from boxer_company.knowledge.workspace_route import (
-    CompanyNotionAssistantRoute,
-    CompanyNotionAssistantRouteDeps,
-)
-from boxer_company.recordings.failure_route import (
-    RecordingFailureAssistantRoute,
-)
-from boxer_company.assistant.service import (
-    CompanyAssistantRoute,
-    CompanyAssistantService,
-)
-from boxer_company.recordings.context import RequestScopedRecordingsContext
-from boxer_company.assistant.scope_guard import (
-    build_scope_mismatch_result,
-)
-from boxer_company.assistant.structured_route import (
-    StructuredAssistantRoute,
-)
-from boxer_company.assistant.structured_read import STRUCTURED_READ_INTENTS, answer_structured_read
-from boxer_company.knowledge.agent_search import search_operating_knowledge
-from boxer_company.knowledge.playbooks import _select_notion_references
 from boxer_company.assistant.prompt_security import (
     build_prompt_security_refusal,
     is_prompt_exfiltration_attempt,
@@ -69,14 +45,50 @@ from boxer_company.assistant.prompt_security import (
 from boxer_company.assistant.routing.read import (
     AssistantRequestScopeMismatch,
     _extract_barcode,
-    _extract_hospital_room_scope,
-    _extract_log_date_with_presence,
-    _has_recording_failure_analysis_hints,
-    has_structured_location_filter,
+    barcode_scope_error,
     resolve_assistant_request_scope,
 )
+from boxer_company.assistant.scope_guard import (
+    build_scope_mismatch_result,
+)
+from boxer_company.assistant.service import (
+    CompanyAssistantRoute,
+    answer_routes,
+    index_routes,
+)
+from boxer_company.assistant.structured_route import (
+    StructuredAssistantRoute,
+)
+from boxer_company.config import settings as company_settings
+from boxer_company.devices.diagnostics.agent import DeviceReads
+from boxer_company.devices.routes.led import (
+    DeviceLedLogAssistantRoute,
+    DeviceLedPatternGuideAssistantRoute,
+    NotionReferenceLoader,
+)
 from boxer_company.integrations.box_db import _load_recordings_context_by_barcode
-
+from boxer_company.knowledge.agent_search import (
+    DEVICE_POLICIES,
+    search_operating_knowledge,
+)
+from boxer_company.knowledge.playbook_route import NotionPlaybookQAAssistantRoute
+from boxer_company.knowledge.playbooks import _select_notion_references
+from boxer_company.knowledge.workspace_route import (
+    CompanyNotionAssistantRoute,
+    CompanyNotionAssistantRouteDeps,
+)
+from boxer_company.recordings.agent_summary import RecordingSummary
+from boxer_company.recordings.analysis_scope import InterpretedAnalysisScope
+from boxer_company.recordings.barcode_log_route import (
+    BarcodeLogAssistantRoute,
+)
+from boxer_company.recordings.barcode_query_route import (
+    BarcodeQueryAssistantRoute,
+)
+from boxer_company.recordings.context import RequestScopedRecordingsContext
+from boxer_company.recordings.failure_route import (
+    RecordingFailureAssistantRoute,
+)
 
 CompanyAssistantStage = Literal[
     "notion",
@@ -104,52 +116,8 @@ KnowledgeRouteFactory = Callable[
     Sequence[CompanyAssistantRoute],
 ]
 
-# Slack은 기존 글로벌 handler 사이에 각 stage를 끼워 넣고,
-# HTTP API는 이 순서 전체를 한 번에 실행해 같은 우선순위를 공유한다.
-COMPANY_ASSISTANT_STAGE_ORDER: tuple[CompanyAssistantStage, ...] = (
-    "notion",
-    "device",
-    "failure",
-    "log",
-    "structured",
-    "barcode",
-    "knowledge",
-    "freeform",
-    "operations",
-)
-COMPANY_ASSISTANT_MIGRATED_ROUTE_GROUPS: Mapping[
-    CompanyAssistantStage,
-    tuple[str, ...],
-] = {
-    "notion": ("company_notion",),
-    "device": (
-        "device_led_log_analysis",
-        "device_led_pattern_guide",
-    ),
-    "failure": ("recording_failure_analysis",),
-    "log": ("barcode_log_analysis",),
-    "structured": ("structured",),
-    "barcode": ("barcode_query",),
-    # Knowledge는 별도 read-only route 묶음을 외부에서 주입한다.
-    "knowledge": (),
-    # 일반 대화는 모든 근거 route 뒤의 명시적 final fallback이다.
-    "freeform": (),
-    # Mutation route는 구체 구현을 조립하는 프로세스만 주입한다.
-    "operations": (),
-}
-
-
-def _default_s3_query_enabled() -> bool:
-    return bool(core_settings.S3_QUERY_ENABLED)
-
-
-def _default_db_configured() -> bool:
-    return bool(
-        core_settings.DB_HOST
-        and core_settings.DB_USERNAME
-        and core_settings.DB_PASSWORD
-        and core_settings.DB_DATABASE
-    )
+# 단계가 지정되지 않은 기존 API만 이 순서로 첫 번째 응답을 찾는다.
+COMPANY_ASSISTANT_STAGE_ORDER: tuple[CompanyAssistantStage, ...] = get_args(CompanyAssistantStage)
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,17 +130,13 @@ class CompanyAssistantRuntimeDeps:
     synthesis_enabled: bool = True
     recordings_loader: RecordingsLoader = _load_recordings_context_by_barcode
     notion_reference_loader: NotionReferenceLoader = _select_notion_references
-    s3_query_enabled: ConfigFlag = _default_s3_query_enabled
-    db_configured: ConfigFlag = _default_db_configured
-    timeout_message: str = (
-        "AI 답변 생성 시간이 초과됐어. 잠시 후 다시 시도해줘"
-    )
+    s3_query_enabled: ConfigFlag = company_settings.is_s3_query_enabled
+    db_configured: ConfigFlag = company_settings.has_db_connection_settings
+    timeout_message: str = "AI 답변 생성 시간이 초과됐어. 잠시 후 다시 시도해줘"
     context_max_chars: int = core_settings.THREAD_CONTEXT_MAX_CHARS
     notion_route_deps: CompanyNotionAssistantRouteDeps | None = None
     request_guard: RequestGuard | None = None
-    # API처럼 더 좁은 read-only 구현이 필요한 프로세스만 표준
-    # structured route 앞에 주입한다. Slack local runtime은 기본 빈 tuple로
-    # 기존 enrichment와 route 우선순위를 그대로 유지한다.
+    # 보고서와 권한이 필요한 장비 상세는 기본 구조화 조회보다 먼저 검사한다.
     structured_read_routes: tuple[CompanyAssistantRoute, ...] = ()
     # 작업 route는 read route와 분리한 stage에 주입해 transport가
     # 별도 capability와 재시도 금지 정책을 적용할 수 있게 한다.
@@ -187,21 +151,8 @@ class CompanyAssistantRuntimeDeps:
     read_agent: ReadAgent | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class CompanyAssistantTurnScope:
-    """adapter가 별도 parser 없이 후속 요청을 판단할 수 있는 중립 scope다."""
-
-    barcode: str | None
-    hospital_name: str | None
-    room_name: str | None
-    has_requested_date: bool
-    is_scope_followup: bool
-    thread_context: str
-    has_failure_context_hint: bool
-
-
 class CompanyAssistantRuntime:
-    """Slack과 HTTP API가 공유하는 회사 read-only assistant 조립점이다."""
+    """회사 API에서 요청별 실행기와 캐시를 구성한다."""
 
     def __init__(
         self,
@@ -215,26 +166,32 @@ class CompanyAssistantRuntime:
         self._knowledge_routes = tuple(knowledge_routes)
         self._knowledge_route_factory = knowledge_route_factory
         self._logger = logger or logging.getLogger(__name__)
-        _validate_route_names(self._knowledge_routes)
 
-    @property
-    def stage_order(self) -> tuple[CompanyAssistantStage, ...]:
-        return COMPANY_ASSISTANT_STAGE_ORDER
-
-    @staticmethod
-    def needs_scope_context(question: str) -> bool:
-        """병원·병실·날짜 보강 요청일 때만
-        adapter가 대화 문맥을 읽게 한다.
-        """
-        return needs_assistant_scope_context(question)
+        # 공급자와 설정만 가진 실행기는 프로세스 안에서 공유한다.
+        # 녹화 캐시나 요청별 조회 상태가 필요한 실행기는 start_turn에서 조립한다.
+        self._composer = CompanyEvidenceAnswerComposer(
+            CompanyEvidenceAnswerComposerDeps(
+                answer_engine=deps.answer_engine,
+                synthesis_enabled=deps.synthesis_enabled,
+                provider_ready=deps.provider_ready,
+            ),
+            logger=self._logger,
+        )
+        self._notion = CompanyNotionAssistantRoute(
+            deps.notion_route_deps
+            or CompanyNotionAssistantRouteDeps(
+                answer_engine=deps.answer_engine,
+                synthesis_enabled=deps.synthesis_enabled,
+                provider_ready=deps.provider_ready,
+            ),
+            logger=self._logger,
+        )
 
     def start_turn(
         self,
         request: CompanyAssistantRequest,
     ) -> CompanyAssistantTurn:
-        """요청마다 scope와 route를 새로 만들어
-        다른 대화의 캐시를 격리한다.
-        """
+        """요청별 조회 범위와 캐시를 격리하고 설정을 한 번만 확인한다."""
         normalized_request, barcode = _normalize_turn_request(
             request,
             context_max_chars=self._deps.context_max_chars,
@@ -244,15 +201,7 @@ class CompanyAssistantRuntime:
             self._deps.request_guard,
             logger=self._logger,
         )
-        scope_mismatch_result = _resolve_scope_mismatch_result(
-            normalized_request
-        )
-        scope = _build_turn_scope(
-            normalized_request,
-            barcode=barcode,
-            context_max_chars=self._deps.context_max_chars,
-            has_scope_mismatch=scope_mismatch_result is not None,
-        )
+        scope_mismatch_result = _resolve_scope_mismatch_result(normalized_request)
         recordings = RequestScopedRecordingsContext(
             barcode=barcode,
             loader=self._deps.recordings_loader,
@@ -274,14 +223,8 @@ class CompanyAssistantRuntime:
         )
         return CompanyAssistantTurn(
             request=normalized_request,
-            scope=scope,
             recordings=recordings,
             route_groups=route_groups,
-            prefetch_enabled=(
-                db_configured
-                and request_guard_result is None
-                and scope_mismatch_result is None
-            ),
             request_guard_result=request_guard_result,
             scope_mismatch_result=scope_mismatch_result,
             logger=self._logger,
@@ -293,9 +236,7 @@ class CompanyAssistantRuntime:
         *,
         on_partial_result: PartialResultHandler | None = None,
     ) -> CompanyAssistantResult | None:
-        """API용 통합 진입점으로
-        표준 stage 순서를 처음부터 끝까지 실행한다.
-        """
+        """단계를 지정하지 않은 기존 API 요청만 표준 순서로 실행한다."""
         return self.start_turn(request).answer(
             on_partial_result=on_partial_result,
         )
@@ -307,11 +248,7 @@ class CompanyAssistantRuntime:
         *,
         on_partial_result: PartialResultHandler | None = None,
     ) -> CompanyAssistantResult | None:
-        """HTTP rollout이 의도한 stage만 실행해 앞선 route의 선점을 막는다."""
-
-        # adapter의 pure matcher가 고른 route group을 transport가 명시하면
-        # 공통 API도 같은 group만 실행한다. request guard와 scope guard는
-        # start_turn/answer_stage 안에서 그대로 먼저 적용된다.
+        """권한과 조회 범위 검사를 거쳐 API가 지정한 단계만 실행한다."""
         return self.start_turn(request).answer_stage(
             stage,
             on_partial_result=on_partial_result,
@@ -326,7 +263,53 @@ class CompanyAssistantRuntime:
             request,
             self._deps.natural_language_read_engine,
             None if request.metadata.get("legacy_natural_language_read") else self._deps.read_agent,
+            device_reads=(
+                DeviceReads(request, self._deps.get_s3_client)
+                if request.channel == "slack" and request.metadata.get("allow_device_reads") is True
+                else None
+            ),
         )
+
+    def answer_question(
+        self,
+        request: CompanyAssistantRequest,
+        *,
+        conversation: Conversation,
+        stored_only: bool,
+        allow_device_reads: bool,
+        allow_operation_reads: bool,
+    ) -> CompanyAssistantResult:
+        """한 질문에 한 번만 실행 그래프를 조립하고 선택된 도구에만 접근한다."""
+        agent = self.read_agent
+        if agent is None or request.channel != "slack":
+            return _natural_language_read_message(
+                "지금은 질문을 해석할 수 없어.",
+                reason="provider_unavailable",
+            )
+        # 인증된 대화 정보는 conversation 콜백만 갖는다. 계획, 도구와 후속 조회는
+        # 기억 항목이나 전달용 메타데이터를 전혀 받지 않는다.
+        request = replace(request, memory_context=None, memory_entries=())
+        turn = self.start_turn(request)
+        result = turn.answer_natural_language_read(
+            request,
+            agent.engine,
+            agent,
+            device_reads=DeviceReads(request, self._deps.get_s3_client) if allow_device_reads else None,
+            conversation=conversation,
+            allow_operation_reads=allow_operation_reads,
+            stored_only=stored_only,
+        )
+        if result is None:
+            return question_message(
+                "이 요청에 사용할 수 있는 기능이 없어. 지원 기능은 ‘사용법’으로 확인해줘.",
+                reason="unsupported_question",
+            )
+        return result
+
+    @property
+    def read_agent(self) -> ReadAgent | None:
+        """서버에서 허용한 웹 조회와 슬랙 질문에 같은 읽기 에이전트를 사용한다."""
+        return self._deps.read_agent
 
     def _build_route_groups(
         self,
@@ -335,34 +318,15 @@ class CompanyAssistantRuntime:
         s3_query_enabled: bool,
         db_configured: bool,
     ) -> dict[CompanyAssistantStage, tuple[CompanyAssistantRoute, ...]]:
-        composer = CompanyEvidenceAnswerComposer(
-            CompanyEvidenceAnswerComposerDeps(
-                answer_engine=self._deps.answer_engine,
-                synthesis_enabled=self._deps.synthesis_enabled,
-                provider_ready=self._deps.provider_ready,
-            ),
-            logger=self._logger,
-        )
-        notion_deps = self._deps.notion_route_deps or (
-            CompanyNotionAssistantRouteDeps(
-                answer_engine=self._deps.answer_engine,
-                synthesis_enabled=self._deps.synthesis_enabled,
-                provider_ready=self._deps.provider_ready,
-            )
-        )
+        composer = self._composer
+        knowledge = self._knowledge_routes
+        if self._knowledge_route_factory is not None:
+            knowledge += tuple(self._knowledge_route_factory(recordings, composer))
 
         # 설정값은 turn 시작 시 한 번만 읽어 동일 요청의 모든 route가
         # 같은 DB/S3 가용성 판단을 사용하게 한다.
-        groups: dict[
-            CompanyAssistantStage,
-            tuple[CompanyAssistantRoute, ...],
-        ] = {
-            "notion": (
-                CompanyNotionAssistantRoute(
-                    notion_deps,
-                    logger=self._logger,
-                ),
-            ),
+        return {
+            "notion": (self._notion,),
             "device": (
                 DeviceLedLogAssistantRoute(
                     self._deps.get_s3_client,
@@ -383,12 +347,8 @@ class CompanyAssistantRuntime:
                     composer,
                     s3_query_enabled=s3_query_enabled,
                     db_configured=db_configured,
-                    live_enrichment_enabled=(
-                        self._deps.log_analysis_live_enrichment_enabled
-                    ),
-                    explicit_date_required=(
-                        self._deps.log_analysis_explicit_date_required
-                    ),
+                    live_enrichment_enabled=(self._deps.log_analysis_live_enrichment_enabled),
+                    explicit_date_required=(self._deps.log_analysis_explicit_date_required),
                     timeout_message=self._deps.timeout_message,
                     logger=self._logger,
                 ),
@@ -400,23 +360,16 @@ class CompanyAssistantRuntime:
                     composer,
                     s3_query_enabled=lambda: s3_query_enabled,
                     db_configured=lambda: db_configured,
-                    live_enrichment_enabled=(
-                        self._deps.log_analysis_live_enrichment_enabled
-                    ),
-                    explicit_date_required=(
-                        self._deps.log_analysis_explicit_date_required
-                    ),
+                    live_enrichment_enabled=(self._deps.log_analysis_live_enrichment_enabled),
+                    explicit_date_required=(self._deps.log_analysis_explicit_date_required),
                     logger=self._logger,
                 ),
             ),
-            "structured": self._deps.structured_read_routes + (
+            "structured": self._deps.structured_read_routes
+            + (
                 StructuredAssistantRoute(
-                    device_filter_enabled=(
-                        self._deps.structured_device_filter_enabled
-                    ),
-                    device_live_enrichment_enabled=(
-                        self._deps.structured_device_live_enrichment_enabled
-                    ),
+                    device_filter_enabled=(self._deps.structured_device_filter_enabled),
+                    device_live_enrichment_enabled=(self._deps.structured_device_live_enrichment_enabled),
                     logger=self._logger,
                 ),
             ),
@@ -428,27 +381,10 @@ class CompanyAssistantRuntime:
                     logger=self._logger,
                 ),
             ),
-            "knowledge": (
-                self._knowledge_routes
-                + tuple(
-                    self._knowledge_route_factory(
-                        recordings,
-                        composer,
-                    )
-                    if self._knowledge_route_factory is not None
-                    else ()
-                )
-            ),
+            "knowledge": knowledge,
             "operations": self._deps.operation_routes,
             "freeform": self._deps.freeform_routes,
         }
-        _validate_route_groups(
-            groups,
-            structured_read_routes=self._deps.structured_read_routes,
-            operation_routes=self._deps.operation_routes,
-            freeform_routes=self._deps.freeform_routes,
-        )
-        return groups
 
 
 class CompanyAssistantTurn:
@@ -458,79 +394,27 @@ class CompanyAssistantTurn:
         self,
         *,
         request: CompanyAssistantRequest,
-        scope: CompanyAssistantTurnScope,
         recordings: RequestScopedRecordingsContext,
-        route_groups: Mapping[
-            CompanyAssistantStage,
-            Sequence[CompanyAssistantRoute],
-        ],
-        prefetch_enabled: bool,
+        route_groups: Mapping[CompanyAssistantStage, tuple[CompanyAssistantRoute, ...]],
         request_guard_result: CompanyAssistantResult | None,
         scope_mismatch_result: CompanyAssistantResult | None,
         logger: logging.Logger,
     ) -> None:
         self.request = request
-        self.scope = scope
         self.recordings = recordings
-        self._route_groups = {
-            stage: tuple(route_groups.get(stage, ()))
-            for stage in COMPANY_ASSISTANT_STAGE_ORDER
-        }
-        self._services = {
-            stage: CompanyAssistantService(routes)
-            for stage, routes in self._route_groups.items()
-        }
-        self._prefetch_enabled = prefetch_enabled
+        self._route_groups = route_groups
+        # 같은 이름의 실행기가 다른 단계를 덮어쓸 수 없도록 한 번만 검증한다.
+        # 명시적 작업은 기존 단계에만 남겨 질문 스킬에서 접근할 수 없게 한다.
+        self._read_routes = index_routes(route for routes in route_groups.values() for route in routes)
+        for operation in route_groups["operations"]:
+            del self._read_routes[operation.name]
         self._request_guard_result = request_guard_result
         self._scope_mismatch_result = scope_mismatch_result
         self._logger = logger
-        self._prefetch_attempted = False
-        self._prefetch_value: dict[str, Any] | None = None
-        self._prefetch_error_type: str | None = None
 
     @property
     def barcode(self) -> str | None:
-        return self.scope.barcode
-
-    @property
-    def hospital_name(self) -> str | None:
-        return self.scope.hospital_name
-
-    @property
-    def room_name(self) -> str | None:
-        return self.scope.room_name
-
-    @property
-    def has_requested_date(self) -> bool:
-        return self.scope.has_requested_date
-
-    @property
-    def is_scope_followup(self) -> bool:
-        return self.scope.is_scope_followup
-
-    @property
-    def thread_context(self) -> str:
-        return self.scope.thread_context
-
-    @property
-    def has_failure_context_hint(self) -> bool:
-        return self.scope.has_failure_context_hint
-
-    @property
-    def route_names(self) -> tuple[str, ...]:
-        return tuple(
-            route.name
-            for stage in COMPANY_ASSISTANT_STAGE_ORDER
-            for route in self._route_groups[stage]
-        )
-
-    @property
-    def prefetch_attempted(self) -> bool:
-        return self._prefetch_attempted
-
-    @property
-    def prefetch_error_type(self) -> str | None:
-        return self._prefetch_error_type
+        return self.recordings.barcode
 
     def routes_for_stage(
         self,
@@ -539,45 +423,13 @@ class CompanyAssistantTurn:
         _validate_stage(stage)
         return self._route_groups[stage]
 
-    def service_for_stage(
-        self,
-        stage: CompanyAssistantStage,
-    ) -> CompanyAssistantService:
-        """기존 Slack shim이 같은 turn route/cache를 재사용하게 한다."""
-        _validate_stage(stage)
-        return self._services[stage]
-
-    def prefetch_recordings(self) -> dict[str, Any] | None:
-        """선조회 실패는 route 실행을 막지 않고
-        요청 캐시에 한 번만 기록한다.
-        """
-        if self._prefetch_attempted:
-            return self._prefetch_value
-        self._prefetch_attempted = True
-        if not self._prefetch_enabled or not self.barcode:
-            return None
-
-        try:
-            self._prefetch_value = self.recordings.prefetch()
-        except Exception as exc:
-            # secret이 섞일 수 있는 예외 문자열은 남기지 않고
-            # 타입만 기록한다.
-            self._prefetch_error_type = type(exc).__name__
-            self._logger.warning(
-                "Company assistant recordings prefetch failed "
-                "request_id=%s error_type=%s",
-                self.request.request_id,
-                self._prefetch_error_type,
-            )
-        return self._prefetch_value
-
     def answer_stage(
         self,
         stage: CompanyAssistantStage,
         *,
         on_partial_result: PartialResultHandler | None = None,
     ) -> CompanyAssistantResult | None:
-        """Slack adapter가 기존 중간 legacy route 위치에서 호출하는 진입점이다."""
+        """명시한 단계만 실행한다. 일반 질문의 스킬 선택은 이 단계를 순회하지 않는다."""
         _validate_stage(stage)
         if self._request_guard_result is not None:
             # 프로세스 공통 read-only 경계는 route matcher나 조회보다 먼저 적용한다.
@@ -585,21 +437,18 @@ class CompanyAssistantTurn:
         if stage != "notion" and self._scope_mismatch_result is not None:
             # 질문과 adapter scope가 다르면 DB/S3 선조회 전에 막는다.
             return self._scope_mismatch_result
-        # recordings는 각 route가 matcher·권한·prompt 정책을 통과한 뒤
-        # 요청 cache에서 지연 조회한다.
-        service = self._services[stage]
-        if on_partial_result is None:
-            return service.answer(self.request)
-        return service.answer_with_progress(
-            self.request,
-            on_partial_result,
-        )
+        return answer_routes(self._route_groups[stage], self.request, on_partial_result)
 
     def answer_natural_language_read(
         self,
         original_request: CompanyAssistantRequest,
         engine: AnswerEngine | None,
         agent: ReadAgent | None = None,
+        *,
+        device_reads: DeviceReads | None = None,
+        conversation: Conversation | None = None,
+        stored_only: bool = False,
+        allow_operation_reads: bool = False,
     ) -> CompanyAssistantResult | None:
         guard_result = self._request_guard_result or self._scope_mismatch_result
         if guard_result is not None:
@@ -614,32 +463,66 @@ class CompanyAssistantTurn:
                 reason="provider_unavailable",
             )
         interpreter = NaturalLanguageReadInterpreter(engine)
-        if agent is not None:
-            summary = RecordingSummary(self.recordings)
+        if agent is None:
+            return self._answer_single_read(original_request, interpreter)
 
-            # 실제로 대상 복원이 필요한 후속 발화만 이전 집계 성공 여부를 확인한다.
-            def is_completed_followup(question: str) -> bool:
-                return not SUMMARY_TOOLS.isdisjoint(agent.history.previous(original_request, question))
+        # 새 질문 API에서만 전용 스킬을 연다. 구버전은 단일 본문만 처리할 수 있다.
+        handlers = question_handlers(
+            self._read_routes,
+            allow_operation_reads=allow_operation_reads,
+            allow_device_reads=device_reads is not None,
+        ) if conversation else {}
 
-            # 모델이 고르는 것은 이름뿐이다. 기존 원문, 작성자, 국가, 범위 검증을 유지한다.
-            def execute(tool: str) -> CompanyAssistantResult | None:
-                decision = interpreter.interpret(
-                    original_request, selected_intent=tool, is_completed_followup=is_completed_followup,
-                )
-                if decision is None:
-                    return None
-                if decision.intent in PLAYBOOK_TOPICS:
-                    return search_operating_knowledge(original_request.question, topic=decision.intent)
-                return self._answer_interpreted_read(decision, original_request, summary=summary)
+        # 저장 대화는 DB에서만 처리한다. 원문을 계획 모델이나 다른 도구에 넘기지 않는다.
+        if stored_only:
+            assert conversation is not None
+            return answer_selected_question(CONVERSATION, original_request, handlers, conversation)
 
-            return agent.run(original_request, execute)
+        summary = RecordingSummary(self.recordings)
+
+        def is_completed_followup(question: str) -> bool:
+            return not SUMMARY_TOOLS.isdisjoint(agent.history.previous(original_request, question))
+
+        def execute(tool: str) -> CompanyAssistantResult | None:
+            """모델은 이름만 정한다. 원문에서 검증한 대상과 날짜만 도구에 전달한다."""
+            if tool in DEVICE_TOOLS:
+                return device_reads.read(tool) if device_reads else None
+            decision = interpreter.interpret(
+                original_request,
+                selected_intent=tool,
+                is_completed_followup=is_completed_followup,
+            )
+            if decision is None:
+                return None
+            return self._answer_interpreted_read(decision, original_request, summary=summary)
+
+        def delegate(skill: Skill) -> CompanyAssistantResult:
+            assert conversation is not None
+            return answer_selected_question(skill, original_request, handlers, conversation)
+
+        return agent.run(
+            original_request,
+            execute,
+            device_context=device_reads.thread_context() if device_reads else None,
+            delegated_skills=tuple(handlers),
+            delegate=delegate if handlers else None,
+        )
+
+    def _answer_single_read(
+        self,
+        original_request: CompanyAssistantRequest,
+        interpreter: NaturalLanguageReadInterpreter,
+    ) -> CompanyAssistantResult | None:
+        """구버전 단일 의도 조회의 오류와 응답 형식을 보존한다."""
         try:
             decision = interpreter.interpret(original_request)
         except NaturalLanguageReadError as exc:
             # 저장과 운영 진단에는 서버 고정 코드만 남긴다. 모델 출력이나 질문 원문은 쓰지 않는다.
             self._logger.warning(
                 "Natural language read failed request_id=%s reason=%s detail=%s",
-                original_request.request_id, exc.reason, exc.detail,
+                original_request.request_id,
+                exc.reason,
+                exc.detail,
             )
             body = {
                 "timeout": "질문 분류 시간이 초과됐어. 같은 질문으로 다시 시도해줘",
@@ -650,7 +533,8 @@ class CompanyAssistantTurn:
                 ),
             }[exc.reason]
             return _natural_language_read_message(
-                body, reason=exc.reason,
+                body,
+                reason=exc.reason,
             )
         if decision is None:
             return None
@@ -679,14 +563,12 @@ class CompanyAssistantTurn:
                 outcome="needs_input",
             )
         if decision.intent in PLAYBOOK_TOPICS:
-            playbook = next(
-                (
-                    route for route in self._route_groups["knowledge"]
-                    if isinstance(route, NotionPlaybookQAAssistantRoute)
-                ),
-                None,
-            )
-            if playbook is None:
+            # 기존 단일 조회의 문서 응답은 출처 형식을 유지한다. 에이전트와 버전별
+            # 확정 정책은 등록된 주제만 사용하고 문서 검색에서 정책을 재선택하지 않는다.
+            if summary is not None or decision.intent in DEVICE_POLICIES:
+                return search_operating_knowledge(original_request.question, topic=decision.intent)
+            playbook = self._read_routes.get(NotionPlaybookQAAssistantRoute.name)
+            if not isinstance(playbook, NotionPlaybookQAAssistantRoute):
                 return _natural_language_read_message(
                     "지금은 운영 문서 조회를 사용할 수 없어",
                     reason="playbook_unavailable",
@@ -696,9 +578,9 @@ class CompanyAssistantTurn:
             )
         if decision.intent in STRUCTURED_READ_INTENTS:
             # 이전 영상 질문에서 복원한 바코드를 새 병원이나 장비 질문에 섞지 않는다.
-            structured = self._route_groups["structured"][-1]
+            structured = self._read_routes[StructuredAssistantRoute.name]
             assert isinstance(structured, StructuredAssistantRoute)
-            return answer_structured_read(original_request, decision.intent, structured)
+            return structured.answer_selected(original_request, decision.intent)
 
         # 해석 단계가 가리킨 번호는 원본과 기존 스코프 파서가 확정한 요청 캐시와
         # 일치해야 한다. 동의 표현이 조회 대상을 변경하는 통로가 되지 않게 한다.
@@ -709,28 +591,24 @@ class CompanyAssistantTurn:
                 reason="barcode_confirmation_required",
                 outcome="needs_input",
             )
+        # 로그 분석은 전용 범위 검사기가 장비나 병실까지 검증한다. 위치를
+        # 지정했더라도 앞의 바코드, 작성자, 날짜 검사와 요청 캐시를 공유한다.
+        skill = BUILTIN_SKILLS.get(decision.intent)
+        if skill and skill.group == "analysis":
+            # 같은 실행기를 공유해도 서버가 허용한 스킬 이름을 그대로 전달한다.
+            analyzer = self._read_routes[skill.route_name]
+            assert isinstance(analyzer, (BarcodeLogAssistantRoute, RecordingFailureAssistantRoute))
+            return analyzer.handle(
+                self.request, interpreted=InterpretedAnalysisScope(skill.name, barcode, decision.target_date)
+            )
         requested_scope = resolve_assistant_request_scope(self.request)
-        if (
-            requested_scope.hospital_name or requested_scope.room_name or requested_scope.device_name
-            or has_structured_location_filter(self.request.question)
-        ):
-            # 영상 조회 함수가 적용하지 않는 대상 조건을 조용히 버리지 않는다.
+        if error := barcode_scope_error(original_request.question, requested_scope):
             return _natural_language_read_message(
-                "이 조회는 바코드 기준이야. 병원, 병실이나 장비 조건을 빼고 다시 물어봐줘",
-                reason="unsupported_recordings_scope",
-                outcome="needs_input",
+                error, reason="unsupported_recordings_scope", outcome="needs_input",
             )
         if summary is not None and decision.intent in SUMMARY_TOOLS:
             return summary.read(decision)
-        if decision.intent == "recording_failure_analysis":
-            failure = self._route_groups["failure"][0]
-            assert isinstance(failure, RecordingFailureAssistantRoute)
-            return failure.answer_interpreted_analysis(self.request, barcode, decision.target_date)
-        if decision.intent == "barcode_log_analysis":
-            log = self._route_groups["log"][0]
-            assert isinstance(log, BarcodeLogAssistantRoute)
-            return log.answer_interpreted_analysis(self.request, barcode, decision.target_date)
-        barcode_route = self._route_groups["barcode"][0]
+        barcode_route = self._read_routes[BarcodeQueryAssistantRoute.name]
         assert isinstance(barcode_route, BarcodeQueryAssistantRoute)
         if decision.intent == "video_count":
             return barcode_route.answer_video_count(
@@ -740,9 +618,7 @@ class CompanyAssistantTurn:
             return barcode_route.answer_last_recorded_at(self.request, barcode, decision.target_date)
         if decision.intent == "recorded_on_date":
             if decision.target_date is not None:
-                return barcode_route.answer_recorded_on_date(
-                    self.request, barcode, decision.target_date
-                )
+                return barcode_route.answer_recorded_on_date(self.request, barcode, decision.target_date)
             return _natural_language_read_message(
                 "확인할 녹화 날짜를 하루로 지정해줘",
                 reason="date_confirmation_required",
@@ -759,7 +635,7 @@ class CompanyAssistantTurn:
         *,
         on_partial_result: PartialResultHandler | None = None,
     ) -> CompanyAssistantResult | None:
-        """API용으로 notion부터 knowledge까지 first-match 순서로 실행한다."""
+        """단계가 없는 기존 요청은 정해진 순서대로 첫 답변을 반환한다."""
         for stage in COMPANY_ASSISTANT_STAGE_ORDER:
             result = self.answer_stage(
                 stage,
@@ -812,105 +688,22 @@ def _extract_latest_context_barcode(
     *,
     context_max_chars: int,
 ) -> str | None:
-    entries = _window_actor_context_entries(
-        request,
-        context_max_chars=context_max_chars,
+    if not request.actor_id:
+        return None
+    # 길이 제한 전에 작성자를 확인해 다른 사람의 장비 작업이나 바코드를 복원하지 않는다.
+    entries = window_context_entries(
+        [
+            entry
+            for entry in request.context_entries
+            if str(entry.get("author_id") or "").strip() == request.actor_id
+        ],
+        max_chars=max(0, context_max_chars),
     )
     for entry in reversed(entries):
         barcode = _extract_barcode(str(entry.get("text") or ""))
         if barcode:
             return barcode
     return None
-
-
-def _window_actor_context_entries(
-    request: CompanyAssistantRequest,
-    *,
-    context_max_chars: int,
-) -> list[ContextEntry]:
-    if not request.actor_id:
-        return []
-    # 다른 thread 참여자의 지시가 현재 요청의 조회 범위나 route 의도로
-    # 승격되지 않도록 동일 actor 문맥만 먼저 고른 뒤 길이를 제한한다.
-    actor_entries = [
-        entry
-        for entry in request.context_entries
-        if str(entry.get("author_id") or "").strip()
-        == request.actor_id
-    ]
-    return window_context_entries(
-        actor_entries,
-        max_chars=max(0, context_max_chars),
-    )
-
-
-def needs_assistant_scope_context(question: str) -> bool:
-    """병원·병실과 날짜가 함께 온 2차 scope 후보만 문맥 복원이 필요하다."""
-    hospital_name, room_name = _extract_hospital_room_scope(question)
-    if not hospital_name or not room_name:
-        return False
-    try:
-        _, has_requested_date = _extract_log_date_with_presence(question)
-    except ValueError:
-        # 날짜 형식 오류도 이전 요청의 바코드를 복원한 뒤
-        # route가 안내해야 한다.
-        return True
-    return has_requested_date
-
-
-def _build_turn_scope(
-    request: CompanyAssistantRequest,
-    *,
-    barcode: str | None,
-    context_max_chars: int,
-    has_scope_mismatch: bool,
-) -> CompanyAssistantTurnScope:
-    thread_context = _render_context_text(
-        list(request.context_entries),
-        max_chars=max(0, context_max_chars),
-    )
-    actor_context = _render_context_text(
-        _window_actor_context_entries(
-            request,
-            context_max_chars=context_max_chars,
-        ),
-        max_chars=max(0, context_max_chars),
-    )
-    try:
-        _, has_requested_date = _extract_log_date_with_presence(
-            request.question
-        )
-    except ValueError:
-        # 기존 Slack 후속 처리와 동일하게
-        # 형식 오류도 날짜 입력 시도로 본다.
-        has_requested_date = True
-
-    if has_scope_mismatch:
-        hospital_name = None
-        room_name = None
-    else:
-        resolved_scope = resolve_assistant_request_scope(request)
-        barcode = resolved_scope.barcode or barcode
-        hospital_name = resolved_scope.hospital_name
-        room_name = resolved_scope.room_name
-
-    return CompanyAssistantTurnScope(
-        barcode=barcode,
-        hospital_name=hospital_name,
-        room_name=room_name,
-        has_requested_date=has_requested_date,
-        is_scope_followup=bool(
-            not has_scope_mismatch
-            and barcode
-            and hospital_name
-            and room_name
-            and has_requested_date
-        ),
-        thread_context=thread_context,
-        has_failure_context_hint=(
-            _has_recording_failure_analysis_hints(actor_context)
-        ),
-    )
 
 
 def _metadata_barcode(metadata: Mapping[str, Any]) -> str | None:
@@ -925,13 +718,8 @@ def _resolve_scope_mismatch_result(
     request: CompanyAssistantRequest,
 ) -> CompanyAssistantResult | None:
     metadata_barcode = _metadata_barcode(request.metadata)
-    if (
-        metadata_barcode
-        and not company_settings.BARCODE_PATTERN.fullmatch(metadata_barcode)
-    ):
-        return build_scope_mismatch_result(
-            AssistantRequestScopeMismatch("barcode")
-        )
+    if metadata_barcode and not company_settings.BARCODE_PATTERN.fullmatch(metadata_barcode):
+        return build_scope_mismatch_result(AssistantRequestScopeMismatch("barcode"))
     try:
         resolve_assistant_request_scope(request)
     except AssistantRequestScopeMismatch as mismatch:
@@ -970,18 +758,14 @@ def _run_request_guard(
     except Exception as exc:
         # 정책 구현 오류가 조회 허용으로 이어지지 않도록 fail closed한다.
         logger.warning(
-            "Company assistant request guard failed request_id=%s "
-            "error_type=%s",
+            "Company assistant request guard failed request_id=%s error_type=%s",
             request.request_id,
             type(exc).__name__,
         )
         return build_message_result(
             route="request_guard",
             outcome="denied",
-            body=(
-                "요청의 읽기 전용 정책을 확인하지 못했어. "
-                "잠시 후 다시 시도해줘"
-            ),
+            body=("요청의 읽기 전용 정책을 확인하지 못했어. 잠시 후 다시 시도해줘"),
             fallback_reason="request_guard_error",
         )
 
@@ -991,65 +775,12 @@ def _validate_stage(stage: str) -> None:
         raise ValueError(f"지원하지 않는 assistant stage야: {stage}")
 
 
-def _validate_route_names(routes: Sequence[CompanyAssistantRoute]) -> None:
-    names = [route.name for route in routes]
-    if len(names) != len(set(names)):
-        raise ValueError("Company assistant route names must be unique")
-
-
-def _validate_route_groups(
-    groups: Mapping[
-        CompanyAssistantStage,
-        Sequence[CompanyAssistantRoute],
-    ],
-    *,
-    structured_read_routes: Sequence[CompanyAssistantRoute] = (),
-    operation_routes: Sequence[CompanyAssistantRoute] = (),
-    freeform_routes: Sequence[CompanyAssistantRoute] = (),
-) -> None:
-    routes = [
-        route
-        for stage in COMPANY_ASSISTANT_STAGE_ORDER
-        for route in groups.get(stage, ())
-    ]
-    _validate_route_names(routes)
-
-    for stage, expected_names in COMPANY_ASSISTANT_MIGRATED_ROUTE_GROUPS.items():
-        if stage == "knowledge":
-            continue
-        if stage == "structured":
-            # API 전용 세부 read route는 범용 structured matcher보다 먼저
-            # 실행하되, Slack 기본 runtime의 표준 route 이름은 바꾸지 않는다.
-            expected_names = (
-                tuple(route.name for route in structured_read_routes)
-                + expected_names
-            )
-        if stage == "operations":
-            # operation route 목록은 프로세스 조립 시점의 주입 순서가
-            # 그대로 표준 순서다.
-            expected_names = tuple(
-                route.name for route in operation_routes
-            )
-        if stage == "freeform":
-            expected_names = tuple(
-                route.name for route in freeform_routes
-            )
-        actual_names = tuple(route.name for route in groups.get(stage, ()))
-        if actual_names != expected_names:
-            raise ValueError(
-                f"{stage} assistant route 순서가 표준과 달라: {actual_names}"
-            )
-
-
 __all__ = [
-    "COMPANY_ASSISTANT_MIGRATED_ROUTE_GROUPS",
     "COMPANY_ASSISTANT_STAGE_ORDER",
     "CompanyAssistantRuntime",
     "CompanyAssistantRuntimeDeps",
     "CompanyAssistantStage",
     "CompanyAssistantTurn",
-    "CompanyAssistantTurnScope",
     "KnowledgeRouteFactory",
     "RequestGuard",
-    "needs_assistant_scope_context",
 ]

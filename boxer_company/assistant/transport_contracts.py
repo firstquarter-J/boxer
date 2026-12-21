@@ -4,19 +4,19 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import datetime
 from enum import Enum
-from typing import Any, Literal, Mapping, Protocol
+from typing import Any, Literal, Mapping
 from urllib.parse import parse_qsl, urlsplit
 
 from boxer_company.assistant.routing.request_failure import (
     REQUEST_FAILURE_DIAGNOSIS_ROUTE,
 )
-from boxer_company.config.deployment import get_local_zone
 
 # Slack이 보낼 수 있는 요청과 API가 받을 수 있는 요청의 한도는 같다.
 # 검증과 권한 판정은 각 경계에서 독립적으로 실행한다.
 AssistantRouteGroup = Literal[
+    "question",
     "notion",
     "device",
     "device_detail",
@@ -71,6 +71,9 @@ DEVICE_DIAGNOSTIC_FOLLOWUP_PROBE_ACTION = (
     "device_diagnostic_followup_probe"
 )
 DEVICE_OPERATION_DELIVERY_ACTION = "device_operation_delivery"
+# 장비 명령과 전달 확인은 대상 이름을 같은 형식으로 주고받는다. 전달 확인에
+# 담을 수 없는 이름은 실제 장비에 명령을 보내기 전에 거절한다.
+DEVICE_OPERATION_TARGET_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,159}")
 DEVICE_SCANNER_ABI_PATCH_ROUTE = "device_scanner_abi_patch"
 
 DEVICE_HEALTH_ALERT_SMS_ACTION = "device_health_alert_contact_hospital"
@@ -249,11 +252,6 @@ def _contains_sensitive_source_parameter(raw_parameters: str) -> bool:
 
 _BARCODE_PATTERN = re.compile(r"(?<!\d)(\d{11})(?!\d)")
 _DEVICE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,}$")
-_EXPLICIT_DEVICE_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9]*-[A-Za-z0-9-]*\d[A-Za-z0-9-]*)"
-    r"(?![A-Za-z0-9])",
-    re.IGNORECASE,
-)
 _SEARCH_INTENT_TOKENS = (
     "노션",
     "워크보드",
@@ -277,26 +275,6 @@ _QUERY_REQUEST_WORDS = re.compile(
     r"답해\s*줘|답해줘|설명해\s*줘|설명해줘|내용(?:을|은|이)?|"
     r"뭐야|무엇(?:인지|이야)?|어떻게(?:\s*해|\s*해야\s*해)?|왜|좀"
 )
-_FILE_HINTS = (
-    "영상",
-    "파일",
-    "fileid",
-    "file id",
-    "다운로드",
-    "복구",
-)
-_LOG_ACTION_HINTS = ("로그", "log")
-_LOG_REQUEST_HINTS = ("업로드", "올려", "요청", "확인", "upload", "request")
-_HOSPITAL_HINTS = ("병원", "의원", "클리닉", "센터")
-_ROOM_HINTS = ("진료실", "병실", "초음파실", "분만실", "수술실", "상담실")
-
-
-class CompanyAssistantRequestContract(Protocol):
-    """Slack/API request가 matcher에 제공해야 하는 최소 provider-free shape다."""
-
-    question: str
-    metadata: Mapping[str, Any]
-    context_entries: tuple[Any, ...]
 
 
 class HpaChangePollState(str, Enum):
@@ -362,6 +340,19 @@ def _is_device_scanner_abi_patch_intent(question: str) -> bool:
     return has_scanner and has_patch
 
 
+def scanner_patch_target(question: str) -> str | None:
+    """슬랙과 API, 패치 실행부가 같은 형식으로 한 장비의 명시적 명령만 승인한다."""
+    # 슬랙에서 봇 멘션을 제거한 뒤다. 남은 다른 사용자 멘션이나 인용을 명령으로 해석하지 않는다.
+    match = re.fullmatch(
+        r"(MB2-[A-Z0-9]+)\s+스캐너\s+패치[.!]?",
+        question.strip(),
+        re.IGNORECASE,
+    )
+    if not match or not DEVICE_OPERATION_TARGET_PATTERN.fullmatch(match.group(1)):
+        return None
+    return match.group(1).upper()
+
+
 def build_trusted_mda_recovery_scope_metadata(
     *,
     barcode: str,
@@ -380,27 +371,6 @@ def build_trusted_mda_recovery_scope_metadata(
     if scope is None:
         raise ValueError("trusted MDA recovery scope is invalid")
     return {TRUSTED_MDA_RECOVERY_SCOPE_METADATA_KEY: scope}
-
-
-def resolve_device_file_operation_scope(
-    request: CompanyAssistantRequestContract,
-) -> tuple[str | None, str | None]:
-    """Slack root 검증에 필요한 explicit barcode/date만 해석한다."""
-
-    barcode = _single_request_barcode(request)
-    return barcode, _extract_explicit_log_date(request.question)
-
-
-def needs_device_file_operation_context(question: str) -> bool:
-    """현재 문장에 target이 없을 때만 bounded Slack thread를 요청한다."""
-
-    text = str(question or "")
-    if _looks_like_log_upload_request(text):
-        return not _has_explicit_device(text) and not _has_hospital_room(text)
-    if _BARCODE_PATTERN.search(text) is not None:
-        return False
-    lowered = text.lower()
-    return any(hint in text or hint in lowered for hint in _FILE_HINTS)
 
 
 def company_operation_route_names() -> frozenset[str]:
@@ -489,75 +459,6 @@ def _normalize_trusted_mda_recovery_scope(
     }
 
 
-def _single_request_barcode(
-    request: CompanyAssistantRequestContract,
-) -> str | None:
-    explicit = _BARCODE_PATTERN.search(request.question)
-    if explicit is not None:
-        return explicit.group(1)
-    metadata = str(request.metadata.get("barcode") or "").strip()
-    if _BARCODE_PATTERN.fullmatch(metadata):
-        return metadata
-    for entry in reversed(request.context_entries):
-        text = str(getattr(entry, "text", "") or "")
-        if isinstance(entry, Mapping):
-            text = str(entry.get("text") or "")
-        matched = _BARCODE_PATTERN.search(text)
-        if matched is not None:
-            return matched.group(1)
-    return None
-
-
-def _extract_explicit_log_date(question: str) -> str | None:
-    text = str(question or "")
-    matched = re.search(r"(?<!\d)(20\d{2})[-./](\d{1,2})[-./](\d{1,2})(?!\d)", text)
-    if matched is None:
-        matched = re.search(r"(?<!\d)(\d{2})[-./](\d{1,2})[-./](\d{1,2})(?!\d)", text)
-        if matched is not None:
-            year = 2000 + int(matched.group(1))
-            values = (year, int(matched.group(2)), int(matched.group(3)))
-        else:
-            korean = re.search(r"(?:(20\d{2})\s*년\s*)?(\d{1,2})\s*월\s*(\d{1,2})\s*일", text)
-            if korean is None:
-                relative = {"오늘": 0, "어제": -1}.get(text.strip())
-                if relative is None:
-                    return None
-                today = datetime.now(get_local_zone()).date()
-                return (today + timedelta(days=relative)).isoformat()
-            year = int(korean.group(1) or datetime.now(get_local_zone()).year)
-            values = (year, int(korean.group(2)), int(korean.group(3)))
-    else:
-        values = tuple(int(matched.group(index)) for index in (1, 2, 3))
-    try:
-        return date(*values).isoformat()
-    except ValueError as exc:
-        raise ValueError("날짜 형식을 확인해줘") from exc
-
-
-def _looks_like_log_upload_request(question: str) -> bool:
-    lowered = question.lower()
-    return (
-        any(hint in question or hint in lowered for hint in _LOG_ACTION_HINTS)
-        and any(hint in question or hint in lowered for hint in _LOG_REQUEST_HINTS)
-        and "로그인" not in question
-        and "s3 로그" not in lowered
-        and "로그 분석" not in question
-    )
-
-
-def _has_explicit_device(question: str) -> bool:
-    return any(
-        _DEVICE_NAME_PATTERN.fullmatch(match.group(1).strip())
-        for match in _EXPLICIT_DEVICE_PATTERN.finditer(question)
-    )
-
-
-def _has_hospital_room(question: str) -> bool:
-    return any(token in question for token in _HOSPITAL_HINTS) and any(
-        token in question for token in _ROOM_HINTS
-    )
-
-
 __all__ = [
     "AGENT_READ_ROUTE",
     "AGENT_ROUTE_GROUPS",
@@ -580,6 +481,7 @@ __all__ = [
     "DEVICE_HEALTH_ALERT_VOICE_ROUTE",
     "DEVICE_LOG_UPLOAD_ROUTE",
     "DEVICE_OPERATION_DELIVERY_ACTION",
+    "DEVICE_OPERATION_TARGET_PATTERN",
     "DEVICE_SCANNER_ABI_PATCH_ROUTE",
     "HPA_CHANGE_POLICY_ALLOWED_CHANNEL_IDS",
     "IDENTIFIER_PATTERN",
@@ -611,7 +513,6 @@ __all__ = [
     "is_safe_source_uri",
     "is_valid_context_timestamp",
     "is_valid_log_date",
-    "needs_device_file_operation_context",
-    "resolve_device_file_operation_scope",
+    "scanner_patch_target",
     "validate_slack_audit_permalink",
 ]

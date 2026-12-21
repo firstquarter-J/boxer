@@ -4,13 +4,28 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import Any
+from dataclasses import dataclass, replace
+from datetime import datetime
 
 from boxer_company.assistant.routing.common import (
-    CompanyOperationRequestContract as CompanyAssistantRequest,
+    _DEVICE_NAME_SCOPE_PATTERN,
+    _DEVICE_NAME_TOKEN_PATTERN,
+    _SCOPE_COUNT_QUERY_SUFFIX_PATTERN,
+    COMMAND_SUFFIX,
     _extract_hospital_room_scope,
+    _extract_log_date_with_presence,
     _is_log_date_field,
     _normalize_device_question,
+    is_ambiguous_device_name,
+    is_explicit_location,
+    remove_command_location,
+    request_metadata_scope,
+    same_actor_messages,
+)
+from boxer_company.assistant.routing.common import (
+    CompanyOperationRequestContract as CompanyAssistantRequest,
+)
+from boxer_company.assistant.routing.common import (
     company_settings as cs,
 )
 from boxer_company.assistant.transport_contracts import (
@@ -21,7 +36,7 @@ from boxer_company.assistant.transport_contracts import (
     DEVICE_FILE_RECOVERY_ROUTE,
     DEVICE_LOG_UPLOAD_ROUTE,
 )
-
+from boxer_company.config.deployment import get_local_zone
 
 _YEAR_MONTH_PATTERN = re.compile(
     r"(20\d{2})\s*(?:"
@@ -34,16 +49,14 @@ _YEAR_MONTH_PATTERN = re.compile(
 _COMPACT_YEAR_MONTH_PATTERN = re.compile(r"(?<!\d)(20\d{2})(0[1-9]|1[0-2])(?!\d)")
 
 
-_STREAMING_RESTORE_ACTION_PATTERN = re.compile(
-    r"(스트리밍\s*종료.*(?:복원|복구|해제|원복)|복원|복구|원복|"
-    r"블라인드(?:를|을)?\s*해제|숨김(?:을|를)?\s*해제|unblind|reveal|"
-    r"공개\s*(?:처리|전환|해줘|해|시켜)|노출\s*(?:처리|전환|해줘|해|시켜|가능))",
-    re.IGNORECASE,
-)
+_BARCODE_FIELD = re.compile(r"(?:바코드\s*[:=]?\s*)?" + cs.BARCODE_PATTERN.pattern)
 
-
-_RECORDING_MEDIA_PATTERN = re.compile(
-    r"(영상|동영상|녹화|recording|recordings|ultrasound)",
+# 일별 장비 파일 복구와 월별 스트리밍 복원은 같은 표현을 쓴다. 영상 종류,
+# 작업 하나와 월만 받을 수 있게 해 일자나 부정문 일부가 복원 요청이 되지 않도록 한다.
+_STREAMING_RESTORE_COMMAND = re.compile(
+    r"(?:스트리밍\s*종료\s*)?(?:(?:초음파\s*)?(?:동?영상|녹화)|recordings?|ultrasound)(?:을|를)?\s*"
+    r"(?:스트리밍\s*종료\s*)?(?:복원|복구|원복|블라인드(?:를|을)?\s*해제|숨김(?:을|를)?\s*해제|"
+    r"unblind|reveal|(?:공개|노출)\s*(?:처리|전환|시켜|해))" + COMMAND_SUFFIX + r"\Z",
     re.IGNORECASE,
 )
 
@@ -62,13 +75,12 @@ def is_recording_recovery_guide(question: str) -> bool:
 
 
 def _is_recording_streaming_restore_request(question: str, barcode: str | None) -> bool:
-    if not barcode or is_recording_recovery_guide(question):
+    text = question.strip()
+    if not barcode or barcode not in text or not (command := _STREAMING_RESTORE_COMMAND.search(text)):
         return False
-    normalized = question or ""
-    return bool(
-        _RECORDING_MEDIA_PATTERN.search(normalized)
-        and _STREAMING_RESTORE_ACTION_PATTERN.search(normalized)
-    )
+    # 월을 생략한 단독 명령은 기존 실행부에서 연월을 다시 묻는다.
+    period = _BARCODE_FIELD.sub(" ", text[:command.start()], count=1).strip()
+    return not period or bool(_YEAR_MONTH_PATTERN.fullmatch(period) or _COMPACT_YEAR_MONTH_PATTERN.fullmatch(period))
 
 
 def _extract_recording_streaming_restore_month(question: str) -> tuple[int, int]:
@@ -85,122 +97,20 @@ def _extract_recording_streaming_restore_month(question: str) -> tuple[int, int]
     raise ValueError("복원할 연도와 월을 같이 입력해줘. 예: `35033165423 2024년 4월 영상 복원`")
 
 
-_DEVICE_FILE_ID_HINTS = (
-    "fileid",
-    "file id",
-    "파일id",
-    "파일 id",
-    "파일 아이디",
-    "파일아이디",
-)
-
-
-_DEVICE_FILE_DOWNLOAD_HINTS = (
-    "다운로드",
-    "영상 다운",
-    "영상다운",
-    "파일 다운",
-    "파일다운",
-    "영상 꺼내",
-    "영상꺼내",
-    "파일 꺼내",
-    "파일꺼내",
-    "영상 받아",
-    "영상 받아줘",
-    "영상받아",
-    "영상받아줘",
-    "받아줘",
-    "받아 줘",
-    "내려받아",
-)
-
-
-_DEVICE_FILE_RECOVERY_HINTS = (
-    "영상 복구",
-    "영상복구",
-    "파일 복구",
-    "파일복구",
-    "복구",
-    "복구해",
-    "복구 해",
-    "복구해줘",
-    "복구 해줘",
-)
-
-
-_DEVICE_FILE_REMOTE_HINTS = (
-    "파일 있",
-    "파일있",
-    "파일 있어",
-    "파일있어",
-    "파일 있는지",
-    "파일있는지",
-    "파일 존재",
-    "영상 있",
-    "영상있",
-    "영상 있어",
-    "영상있어",
-    "영상 있는지",
-    "영상있는지",
-    "영상 존재",
-    "있는지",
-    "존재 확인",
-    "남은 영상",
-    "남은 파일",
-    "장비에 남은 영상",
-    "장비에 남은 파일",
-    "장비 영상",
-    "로컬 영상",
-    "장비 파일",
-    "장비에 파일",
-    "디바이스 파일",
-    "로컬 파일",
-    *_DEVICE_FILE_DOWNLOAD_HINTS,
-    *_DEVICE_FILE_RECOVERY_HINTS,
-)
-
-
-_DEVICE_FILE_PROBE_HINTS = _DEVICE_FILE_ID_HINTS + _DEVICE_FILE_REMOTE_HINTS
-
-
-def _is_barcode_device_file_probe_request(question: str, barcode: str | None) -> bool:
-    if not barcode or is_recording_recovery_guide(question):
-        return False
-    text = (question or "").strip()
-    lowered = text.lower()
-    return any(hint in text or hint in lowered for hint in _DEVICE_FILE_PROBE_HINTS)
-
-
-def _should_download_device_files(question: str) -> bool:
-    text = (question or "").strip()
-    lowered = text.lower()
-    return any(hint in text or hint in lowered for hint in _DEVICE_FILE_DOWNLOAD_HINTS)
-
-
-def _should_recover_device_files(question: str) -> bool:
-    text = (question or "").strip()
-    lowered = text.lower()
-    return any(hint in text or hint in lowered for hint in _DEVICE_FILE_RECOVERY_HINTS)
-
-
-_DEVICE_LOG_UPLOAD_CHECK_HINTS = (
-    "확인",
-    "확인해",
-    "확인해줘",
-    "있나",
-    "있는지",
-    "없나",
-    "없는지",
-    "해줘",
-    "해주세요",
-    "부탁",
-)
-
-
-_DEVICE_LOG_UPLOAD_ACTION_HINTS = (
-    "업로드",
-    "올려",
-    "요청",
+# 명령 끝까지 소비하고 앞부분은 별도로 대상과 날짜만 허용한다. "영상다운 방법",
+# "영상다운하지마", "복구 말고 영상다운" 중 어느 것도 파일 작업을 시작할 수 없다.
+_FILE_MEDIA = r"(?:(?:장비(?:에)?|디바이스|로컬)\s*)?(?:(?:이|초음파)\s*)?(?:동?영상(?:\s*파일)?|파일)(?:을|를)?"
+_FILE_COMMAND = re.compile(
+    rf"(?:(?P<download>{_FILE_MEDIA}\s*(?:다운(?:로드)?|꺼내|받아|내려받아)|다운로드|받아\s*줘|내려받아)"
+    rf"|(?P<recovery>(?:{_FILE_MEDIA}\s*)?복구)"
+    r"|(?P<file_id>(?:파일|file)\s*(?:id|아이디)(?:\s*(?:확인|조회|알려|보여))?)"
+    r"|(?P<log>(?:장비\s*)?로그(?:를)?\s*(?:업로드(?:\s*(?:확인|요청))?|올려|요청)"
+    r"|(?:check\s+)?log\s+(?:re)?upload|(?:re)?upload\s+log)"
+    r"|(?P<lookup>파일\s*확인|(?:(?:장비(?:에)?|디바이스|로컬)\s*)?남은\s*(?:영상|파일)(?:\s*목록)?"
+    r"|(?:장비(?:에)?|디바이스|로컬)\s*(?:영상|파일)(?:\s*(?:목록|조회|확인))?"
+    rf"|{_FILE_MEDIA}\s*(?:이|가)?\s*(?:있(?:나|어|는지)|존재(?:\s*여부)?)(?:\s*(?:확인|알려))?\??))"
+    + COMMAND_SUFFIX + r"\Z",
+    re.IGNORECASE,
 )
 
 
@@ -271,36 +181,7 @@ def _extract_hospital_room_scope_for_log_upload(question: str) -> tuple[str | No
     return None, None
 
 
-def _is_device_log_upload_check_request(question: str) -> bool:
-    text = _normalize_device_question(question)
-    lowered = text.lower()
-    if not text:
-        return False
-    if "로그인" in text:
-        return False
-    if "s3 로그" in text or re.search(r"\bs3\s+log\b", lowered):
-        return False
-    if "로그 분석" in text or "로그 에러" in text:
-        return False
-
-    has_log_hint = "로그" in text or bool(re.search(r"\blog\b", lowered))
-    if not has_log_hint:
-        return False
-
-    has_action_hint = any(token in text for token in _DEVICE_LOG_UPLOAD_ACTION_HINTS) or any(
-        token in lowered for token in ("upload", "reupload", "request")
-    )
-    if not has_action_hint:
-        return False
-
-    has_check_hint = any(token in text for token in _DEVICE_LOG_UPLOAD_CHECK_HINTS) or "check" in lowered
-    return has_check_hint or has_action_hint
-
-
 _OPERATIONS_ROUTE_GROUP = "operations"
-
-
-_BARCODE_PATTERN = re.compile(r"(?<!\d)(\d{11})(?!\d)")
 
 
 _FILE_ROOM_LABEL_PATTERN = re.compile(
@@ -309,246 +190,271 @@ _FILE_ROOM_LABEL_PATTERN = re.compile(
 )
 
 
-_DEVICE_NAME_LABEL_PATTERN = re.compile(
-    r"(?:장비명|devicename)\s*[:=]?\s*([A-Za-z0-9._-]+)",
-    re.IGNORECASE,
-)
-
-
-_DEVICE_NAME_TOKEN_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9])"
-    r"([A-Za-z][A-Za-z0-9]*-[A-Za-z0-9-]*\d[A-Za-z0-9-]*)"
-    r"(?![A-Za-z0-9])",
-    re.IGNORECASE,
-)
-
-
-def match_device_file_operation_route(
-    request: CompanyAssistantRequest,
-) -> str | None:
-    """외부 호출 없이 기존 Slack parser의 첫 작업 범위를 분류한다."""
-
-    if (
-        str(request.metadata.get("route_group") or "").strip()
-        != _OPERATIONS_ROUTE_GROUP
-    ):
-        return None
-    if is_device_file_download_delivery_receipt(request):
-        # DM 성공 뒤 같은 request ID로 들어오는 typed receipt는 자연어를
-        # 다시 실행하지 않고 URL 없는 delivery manifest만 확정한다.
-        return DEVICE_FILE_DOWNLOAD_ROUTE
-    question = request.question
-    if (
-        _single_request_barcode(request) is None
-        and _is_missing_barcode_device_download_request(question)
-    ):
-        # 기존 Slack의 바코드 선행 안내를 장비 음성/상태 mutation보다 먼저
-        # 확정해 복합 문장이 다른 작업으로 내려가지 않게 한다.
-        return DEVICE_FILE_DOWNLOAD_BARCODE_REQUIRED_ROUTE
-    explicit_devices = _explicit_device_names(question)
-    if _is_device_log_upload_check_request(question):
-        hospital_name, room_name = _request_log_hospital_room(request)
-        if explicit_devices or (hospital_name and room_name):
-            return DEVICE_LOG_UPLOAD_ROUTE
-        return None
-
-    barcode = _single_request_barcode(request)
-    if barcode is None:
-        return None
-    if _is_recording_streaming_restore_request(question, barcode):
-        try:
-            _extract_recording_streaming_restore_month(question)
-        except ValueError:
-            # 일자가 지정된 장비 파일 복구는 아래 파일 route가 소유한다.
-            pass
-        else:
-            # 월 단위 MDA recordings 복원은 기존 전용 operation이 소유한다.
-            return None
-    if not _is_barcode_device_file_probe_request(question, barcode):
-        return None
-    if _should_recover_device_files(question):
-        return DEVICE_FILE_RECOVERY_ROUTE
-    if _should_download_device_files(question):
-        return DEVICE_FILE_DOWNLOAD_ROUTE
-    return DEVICE_FILE_LOOKUP_ROUTE
-
-
-def is_device_file_download_delivery_receipt(
-    request: CompanyAssistantRequest,
-) -> bool:
-    """고정된 delivered action만 다운로드 전달 receipt로 인정한다."""
-
-    if (
-        str(request.metadata.get("route_group") or "").strip()
-        != _OPERATIONS_ROUTE_GROUP
-    ):
+def _is_file_location(hospital: str | None, room: str | None, *, structured: bool) -> bool:
+    """파일 2차 입력에서 필드가 분리된 경우에만 복합 명칭과 MDA의 사내 장소명을 받는다."""
+    if not hospital or not room or cs.BARCODE_PATTERN.search(hospital) or cs.BARCODE_PATTERN.search(room):
         return False
-    action = request.metadata.get("operation_action")
+    if is_explicit_location(hospital, room):
+        return True
+    if not structured:
+        return False
+    # '서울 예시병원'의 앞 단어가 다른 병원, 병실이나 장비라면 두 대상을 합치지 않는다.
+    # 검증에만 뒷부분을 쓰고 DB에는 입력한 전체 이름으로 정확히 일치하는 장소를 요청한다.
+    prefix, _, name = hospital.partition(" ")
+    if name and not name.startswith("("):
+        if (
+            not re.fullmatch(r"[가-힣A-Za-z]+", prefix)
+            or is_explicit_location(prefix, None)
+            or prefix.endswith(("실", "말고", "취소", "제외"))
+        ):
+            return False
+        return is_explicit_location(name, room)
     return bool(
-        isinstance(action, Mapping)
-        and frozenset(action) == {"name", "phase", "delivery"}
-        and str(action.get("name") or "").strip()
-        == DEVICE_FILE_DOWNLOAD_DELIVERY_ACTION
-        and str(action.get("phase") or "").strip() == "delivered"
+        re.fullmatch(r"[가-힣A-Za-z]+(?:실|재단)(?:\s*\([가-힣A-Za-z]+\))?", hospital)
+        and is_explicit_location(None, room)
     )
 
 
-def _is_missing_barcode_device_download_request(question: str) -> bool:
-    from boxer_company.recordings.reports.trend_query import (
-        has_recordings_trend_intent,
-        strip_recordings_export_words,
-    )
+@dataclass(frozen=True, slots=True)
+class DeviceFileCommand:
+    """파일 명령에서 분리한 대상과 날짜다. 실행 시 장비명이나 병실에서 날짜를 다시 찾지 않는다."""
 
-    # 추이 엑셀 내보내기는 DB 보고서 경로가 소유하며 장비 다운로드로 선점하지 않는다.
-    if has_recordings_trend_intent(question):
-        question = strip_recordings_export_words(question)
-    if _single_explicit_barcode(question) is not None:
+    route: str
+    date_field: str = ""
+    device_name: str | None = None
+    hospital_name: str | None = None
+    room_name: str | None = None
+    barcode: str | None = None
+    probe_remote: bool = True
+    is_receipt: bool = False
+
+    def resolve_day(self, request: CompanyAssistantRequest) -> tuple[str, bool]:
+        """슬랙 알림 대조, 실제 작업과 전달 확인 모두 원래 요청일 기준으로 날짜를 계산한다."""
+        timestamp = str(request.metadata.get("message_id") or "")
+        reference = None
+        if request.channel == "slack" and re.fullmatch(r"\d{10}(?:\.\d+)?", timestamp):
+            reference = datetime.fromtimestamp(int(timestamp.partition(".")[0]), get_local_zone()).date()
+        return _extract_log_date_with_presence(self.date_field, reference_date=reference)
+
+    def matches_scope(self, request: CompanyAssistantRequest) -> bool:
+        """전송된 범위는 원문의 대상을 제한하는 데만 쓴다. 다른 대상이나 미확정 대상은 거부한다."""
+        scope = request_metadata_scope(request)
+        return all(
+            not supplied or (target or "").casefold() == supplied.casefold()
+            for supplied, target in (
+                (scope.barcode, self.barcode),
+                (scope.device_name, self.device_name),
+                (scope.hospital_name, self.hospital_name),
+                (scope.room_name, self.room_name),
+            )
+        )
+
+
+_FILE_ROUTES = {
+    "download": DEVICE_FILE_DOWNLOAD_ROUTE,
+    "recovery": DEVICE_FILE_RECOVERY_ROUTE,
+    "log": DEVICE_LOG_UPLOAD_ROUTE,
+    "lookup": DEVICE_FILE_LOOKUP_ROUTE,
+    "file_id": DEVICE_FILE_LOOKUP_ROUTE,
+}
+
+
+def is_bare_download_request(question: str) -> bool:
+    """검증된 알림의 대상을 보완할 때만 대상 없는 단독 다운로드 명령을 허용한다."""
+    command = _FILE_COMMAND.fullmatch(question.strip())
+    return bool(command and command.lastgroup == "download")
+
+
+def parse_file_command(question: str) -> DeviceFileCommand | None:
+    """명령 하나와 대상 필드만 소비한다. 다른 지시나 두 번째 대상이 남으면 실행하지 않는다."""
+    text = question.strip()
+    match = _FILE_COMMAND.search(text)
+    if not match or not match.lastgroup:
+        return None
+    action = match.lastgroup
+    command = DeviceFileCommand(_FILE_ROUTES[action], probe_remote=action != "file_id")
+    fields = text[:match.start()]
+    # 202504는 월별 스트리밍 복원과 일자별 장비 복구가 겹치므로 두 경로로 보내지 않는다.
+    if action == "recovery" and _COMPACT_YEAR_MONTH_PATTERN.search(fields) and _STREAMING_RESTORE_COMMAND.search(text):
+        return None
+    return _parse_file_fields(command, fields)
+
+
+def _parse_file_fields(command: DeviceFileCommand, fields: str) -> DeviceFileCommand | None:
+    """현재 명령과 직전 대상 입력 모두 같은 문법으로 전체 필드를 검증한다."""
+    scope = " ".join(fields.split())
+    is_log = command.route == DEVICE_LOG_UPLOAD_ROUTE
+    # 바코드 한 건만 소비한다. 추가 바코드가 남으면 아래 날짜 필드 검사에서 거부된다.
+    if not is_log and (barcode := _BARCODE_FIELD.search(scope)):
+        command = replace(command, barcode=barcode[1])
+        # 5줄 양식의 'A-2'는 병실명이다. 장비로 판정하기 전에 위치를 먼저 확정한다.
+        if location := _extract_multiline_file_location(fields):
+            hospital, room, day = location
+            return replace(command, hospital_name=hospital, room_name=room, date_field=day)
+        scope = (scope[:barcode.start()] + " " + scope[barcode.end():]).strip()
+
+    # 날짜가 위치 앞에 올 때 '어제 테스트병원' 전체를 병원명으로 사용하지 않는다.
+    # 위치는 한 쌍만 제거해 추가 병실, 지시, 날짜가 섞인 문장을 거부한다.
+    hospital = room = None
+    room_label = _FILE_ROOM_LABEL_PATTERN.search(scope)
+    if room_label or any(token in scope for token in _ROOM_HINT_TOKENS):
+        first, _, rest = scope.partition(" ")
+        address = rest if _is_log_date_field(first) else scope
+        hospital, room = (
+            _extract_hospital_room_scope_for_log_upload(address)
+            if is_log else _extract_hospital_room_scope(address)
+        )
+        labeled = bool(not is_log and room_label and re.match(r"병원명(?:\s|[:=])", address))
+        if not _is_file_location(hospital, room, structured=labeled):
+            return None
+        scope = remove_command_location(scope, hospital, room)
+
+    devices = _explicit_device_names(scope)
+    # 로그 업로드는 장비명과 병실이 일치하는지 대조할 수 없어 둘을 함께 받지 않는다.
+    if len(devices) > 1 or (is_log and devices and hospital):
+        return None
+    device = next(iter(devices.values()), None)
+    if device:
+        if is_ambiguous_device_name(device):
+            return None
+        scope = re.sub(
+            rf"(?:(?:장비명|devicename)\s*[:=]?\s*)?{re.escape(device)}",
+            " ", scope, count=1, flags=re.IGNORECASE,
+        ).strip()
+    date_field = re.sub(r"^(?:날짜|일자)\s*[:=]?\s*", "", scope)
+    # 날짜를 생략한 로그 확인은 오늘이지만, '날짜:'만 남은 불완전한 명령은 실행하지 않는다.
+    if scope and not _is_log_date_field(date_field):
+        return None
+    return replace(command, date_field=date_field, device_name=device, hospital_name=hospital, room_name=room)
+
+
+def needs_device_file_operation_context(question: str) -> bool:
+    """현재 명령에 대상이 없을 때만 요청자 본인의 스레드 발화를 확인한다."""
+    command = parse_file_command(question)
+    if command is None or command.barcode:
         return False
-    if not _should_download_device_files(question):
-        return False
-    normalized = str(question or "").strip()
-    availability_hints = (
-        "다운로드 가능 상태",
-        "다운로드 가능 여부",
-        "다운로드 가능한지",
-        "다운 가능 상태",
-        "다운 가능 여부",
-        "다운 가능한지",
-    )
-    return not any(hint in normalized for hint in availability_hints)
+    return command.route != DEVICE_LOG_UPLOAD_ROUTE or not (command.device_name or command.hospital_name)
 
 
-def _single_explicit_barcode(question: str) -> str | None:
-    matched = _BARCODE_PATTERN.search(str(question or ""))
-    return matched.group(1) if matched is not None else None
-
-
-def _single_request_barcode(
-    request: CompanyAssistantRequest,
-) -> str | None:
-    explicit = _single_explicit_barcode(request.question)
-    if explicit is not None:
-        return explicit
-    metadata_barcode = str(request.metadata.get("barcode") or "").strip()
-    if _BARCODE_PATTERN.fullmatch(metadata_barcode):
-        return metadata_barcode
-    # 기존 turn scope처럼 같은 요청자의 최신 thread 메시지부터 보고,
-    # 한 thread에 과거 바코드가 여러 개 있어도 가장 최근 대상을 쓴다.
-    for entry in reversed(_request_context_entries(request)):
-        matched = _BARCODE_PATTERN.search(str(entry.get("text") or ""))
-        if matched is not None:
-            return matched.group(1)
+def resolve_file_command(request: CompanyAssistantRequest) -> DeviceFileCommand | None:
+    """원문에 생략한 대상만 같은 작성자의 이전 발화로 보완한다."""
+    command = parse_file_command(request.question)
+    if command is None:
+        return None
+    if command.route == DEVICE_LOG_UPLOAD_ROUTE:
+        if command.device_name or command.hospital_name:
+            return command
+        # 로그 업로드는 장비에 명령을 보낼 수 있다. 직전 발화가 온전한 위치 한 쌍일
+        # 때만 이어받고, 새 장비명이나 불완전한 위치를 건너뛰어 과거 병실을 쓰지 않는다.
+        previous = next(same_actor_messages(request), None)
+        if not previous:
+            return None
+        text = previous["text"].strip()
+        hospital, room = _extract_hospital_room_scope_for_log_upload(text)
+        if not is_explicit_location(hospital, room) or remove_command_location(text, hospital, room):
+            return None
+        return replace(command, hospital_name=hospital, room_name=room)
+    if command.barcode:
+        return command
+    # 검증된 알림은 이미 현재 명령에 바코드가 있다. 일반 후속은 취소, 정정이나
+    # 화제 전환을 건너뛰어 과거 바코드를 재사용하지 않도록 직전 발화만 확인한다.
+    previous = next(same_actor_messages(request), None)
+    if previous:
+        text = re.sub(r"^<@[^>]+>\s*", "", previous["text"].strip())
+        # '바코드 영상 몇 개야?'의 대상도 유지한다. 집계 문구를 제외한 나머지는
+        # 동일한 필드 검사를 거치므로 부정 표현이나 복수 대상은 이어받지 않는다.
+        if count := _SCOPE_COUNT_QUERY_SUFFIX_PATTERN.search(text):
+            fields = re.sub(_FILE_MEDIA + r"$", "", text[:count.start()].rstrip())
+            target = _parse_file_fields(command, fields)
+        else:
+            target = parse_file_command(text) or _parse_file_fields(command, text)
+        # 날짜와 작업 종류는 현재 지시만 사용한다. 장비나 병실을 버리면 다른
+        # 병원까지 검색할 수 있으므로 이전 범위도 유지하고 충돌하면 다시 묻는다.
+        if target and target.barcode and all(
+            not current or not prior or current.casefold() == prior.casefold()
+            for current, prior in (
+                (command.device_name, target.device_name),
+                (command.hospital_name, target.hospital_name),
+                (command.room_name, target.room_name),
+            )
+        ):
+            return replace(
+                command, barcode=target.barcode,
+                device_name=command.device_name or target.device_name,
+                hospital_name=command.hospital_name or target.hospital_name,
+                room_name=command.room_name or target.room_name,
+            )
+    if command.route == DEVICE_FILE_DOWNLOAD_ROUTE:
+        return replace(command, route=DEVICE_FILE_DOWNLOAD_BARCODE_REQUIRED_ROUTE)
+    if command.route == DEVICE_FILE_RECOVERY_ROUTE:
+        # 불완전한 복구 명령도 전용 작업 권한을 확인하고 실행부에서 대상을 다시 묻는다.
+        return command
     return None
 
 
+def resolve_device_file_operation_scope(
+    request: CompanyAssistantRequest,
+) -> tuple[str | None, str | None]:
+    """슬랙의 MDA 알림 대조와 실제 파일 작업이 같은 대상과 날짜를 사용한다."""
+    command = resolve_file_command(request)
+    if not command or not command.matches_scope(request):
+        return None, None
+    try:
+        day, explicit = command.resolve_day(request)
+    except ValueError:
+        return command.barcode, None
+    return command.barcode, day if explicit else None
+
+
+def resolve_file_operation(request: CompanyAssistantRequest) -> DeviceFileCommand | None:
+    """분류와 실행에서 같은 작업을 확정한다. DM 전달 영수증은 원문을 다시 실행하지 않는다."""
+    if str(request.metadata.get("route_group") or "").strip() != _OPERATIONS_ROUTE_GROUP:
+        return None
+    action = request.metadata.get("operation_action")
+    if action is not None:
+        if (
+            isinstance(action, Mapping)
+            and action.keys() == {"name", "phase", "delivery"}
+            and action.get("name") == DEVICE_FILE_DOWNLOAD_DELIVERY_ACTION
+            and action.get("phase") == "delivered"
+        ):
+            return DeviceFileCommand(DEVICE_FILE_DOWNLOAD_ROUTE, probe_remote=False, is_receipt=True)
+        # 다른 작업이나 잘못된 영수증에 포함된 원문으로 장비 작업을 새로 시작하지 않는다.
+        return None
+    return resolve_file_command(request)
+
+
+def match_device_file_operation_route(request: CompanyAssistantRequest) -> str | None:
+    command = resolve_file_operation(request)
+    return command.route if command else None
+
+
 def _extract_multiline_file_location(question: str) -> tuple[str, str, str] | None:
-    """바코드, 병원, 병실, 날짜, 작업이 각각 한 줄씩 입력된 경우의 범위다."""
+    """작업을 제외한 바코드, 병원, 병실, 날짜가 각각 한 줄씩 입력된 경우의 범위다."""
 
     fields = [line.strip().strip("`'\"“”‘’").strip() for line in question.splitlines()]
     lines = [field for field in fields if field]
-    if len(lines) != 5:
+    if len(lines) != 4:
         return None
-    barcode, hospital, room, date_field, action = lines
+    barcode, hospital, room, date_field = lines
     date_field = re.sub(r"^(?:날짜|일자)\s*(?:[:=]\s*)?", "", date_field)
-    if not (
-        _BARCODE_PATTERN.fullmatch(barcode)
-        and _is_log_date_field(date_field)
-        and _is_barcode_device_file_probe_request(action, barcode)
-    ):
+    if not cs.BARCODE_PATTERN.fullmatch(barcode) or not _is_log_date_field(date_field):
         return None
 
-    # 병실 이름에는 '진료실' 같은 접미사가 없어도 되고, A-2처럼
-    # 장비명으로 오인될 수 있는 토큰도 위치 입력에 그대로 보존한다.
+    # 병실명을 장비명으로 오인하지 않도록 A-2 같은 위치 식별자도 필드로 검증한다.
     hospital = re.sub(r"^병원(?:명)?(?:\s*[:=]\s*|\s+|$)", "", hospital)
     room_label = _FILE_ROOM_LABEL_PATTERN.match(room)
     if room_label is not None:
         room = room[room_label.end():]
+    if not _is_file_location(hospital, room, structured=True):
+        return None
     return hospital, room, date_field
-
-
-def _has_explicit_file_room_label(question: str) -> bool:
-    return _FILE_ROOM_LABEL_PATTERN.search(question) is not None
-
-
-def _request_file_hospital_room(
-    request: CompanyAssistantRequest,
-) -> tuple[str | None, str | None]:
-    """현재 질문을 우선하고 adapter의 phase2 scope는 fallback으로 쓴다."""
-
-    question_hospital, question_room = _extract_hospital_room_scope(
-        request.question
-    )
-    metadata_hospital = _first_metadata_text(
-        request,
-        "hospital_name",
-        "hospitalName",
-        "phase2_hospital_name",
-        "phase2HospitalName",
-    )
-    metadata_room = _first_metadata_text(
-        request,
-        "room_name",
-        "roomName",
-        "phase2_room_name",
-        "phase2RoomName",
-    )
-    return (
-        question_hospital or metadata_hospital,
-        question_room or metadata_room,
-    )
-
-
-def _request_log_hospital_room(
-    request: CompanyAssistantRequest,
-) -> tuple[str | None, str | None]:
-    hospital_name, room_name = _extract_hospital_room_scope_for_log_upload(
-        request.question
-    )
-    if hospital_name and room_name:
-        return hospital_name, room_name
-    metadata_hospital, metadata_room = _request_file_hospital_room(request)
-    if metadata_hospital and metadata_room:
-        return metadata_hospital, metadata_room
-    for entry in reversed(_request_context_entries(request)):
-        hospital_name, room_name = (
-            _extract_hospital_room_scope_for_log_upload(
-                str(entry.get("text") or "")
-            )
-        )
-        if hospital_name and room_name:
-            return hospital_name, room_name
-    return None, None
-
-
-def _first_metadata_text(
-    request: CompanyAssistantRequest,
-    *keys: str,
-) -> str | None:
-    for key in keys:
-        value = request.metadata.get(key)
-        if isinstance(value, str):
-            normalized = " ".join(value.split()).strip()
-            if normalized:
-                return normalized
-    return None
-
-
-def _request_context_entries(
-    request: CompanyAssistantRequest,
-) -> tuple[dict[str, Any], ...]:
-    """Slack thread 전체를 원래 순서대로 보존한다."""
-
-    return tuple(
-        entry
-        for entry in request.context_entries
-        if isinstance(entry, dict)
-    )
 
 
 def _explicit_device_names(question: str) -> dict[str, str]:
     normalized = re.sub(r"<@[^>]+>", " ", str(question or ""))
     candidates = [
-        *(match.group(1) for match in _DEVICE_NAME_LABEL_PATTERN.finditer(normalized)),
+        *(match.group(1) for match in _DEVICE_NAME_SCOPE_PATTERN.finditer(normalized)),
         *(match.group(1) for match in _DEVICE_NAME_TOKEN_PATTERN.finditer(normalized)),
     ]
     exact: dict[str, str] = {}

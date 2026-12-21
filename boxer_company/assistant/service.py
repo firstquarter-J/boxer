@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Callable, Protocol, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from typing import Protocol
 
 from boxer_company.assistant.contracts import (
     CompanyAssistantRequest,
@@ -24,50 +25,47 @@ class CompanyAssistantRoute(Protocol):
     ) -> CompanyAssistantResult | None: ...
 
 
+def index_routes(routes: Iterable[CompanyAssistantRoute]) -> dict[str, CompanyAssistantRoute]:
+    """이름으로 실행기를 선택할 때 다른 기능이 같은 이름을 덮어쓰지 못하게 한다."""
+    by_name = {}
+    for route in routes:
+        if route.name in by_name:
+            raise ValueError("Company assistant route names must be unique")
+        by_name[route.name] = route
+    return by_name
+
+
 class CompanyAssistantService:
     def __init__(self, routes: Sequence[CompanyAssistantRoute]) -> None:
-        self._routes = tuple(routes)
-        names = [route.name for route in self._routes]
-        if len(names) != len(set(names)):
-            raise ValueError("Company assistant route names must be unique")
+        self._routes = index_routes(routes)
 
     @property
     def route_names(self) -> tuple[str, ...]:
-        return tuple(route.name for route in self._routes)
+        return tuple(self._routes)
 
-    def answer(
-        self,
-        request: CompanyAssistantRequest,
-    ) -> CompanyAssistantResult | None:
-        # 첫 match에서 종료하는 규칙을 service 한 곳에 둬 adapter마다 우선순위가 갈리지 않게 한다.
-        for route in self._routes:
-            result = route.handle(request)
-            if result is not None:
-                return result
-        return None
+    def answer(self, request: CompanyAssistantRequest) -> CompanyAssistantResult | None:
+        return answer_routes(self._routes.values(), request)
 
     def answer_with_progress(
         self,
         request: CompanyAssistantRequest,
         on_partial_result: Callable[[CompanyAssistantResult], None],
     ) -> CompanyAssistantResult | None:
-        """부분 결과를 지원하는 route만 callback으로 먼저 내보내고 최종 결과를 반환한다."""
-        for route in self._routes:
-            progressive_handler = getattr(
-                route,
-                "handle_with_progress",
-                None,
-            )
-            if callable(progressive_handler):
-                result = progressive_handler(
-                    request,
-                    on_partial_result,
-                )
-            else:
-                result = route.handle(request)
-            if result is not None:
-                return result
-        return None
+        return answer_routes(self._routes.values(), request, on_partial_result)
+
+
+def answer_routes(
+    routes: Iterable[CompanyAssistantRoute],
+    request: CompanyAssistantRequest,
+    on_partial_result: Callable[[CompanyAssistantResult], None] | None = None,
+) -> CompanyAssistantResult | None:
+    """검증된 순서대로 실행한다. 부분 응답을 요청한 경우만 진행 상황을 전달한다."""
+    for route in routes:
+        progressive = getattr(route, "handle_with_progress", None) if on_partial_result is not None else None
+        result = progressive(request, on_partial_result) if callable(progressive) else route.handle(request)
+        if result is not None:
+            return result
+    return None
 
 
 __all__ = [
@@ -75,4 +73,6 @@ __all__ = [
     "CompanyAssistantService",
     "RecordingsContextBarcodeMismatch",
     "RequestScopedRecordingsContext",
+    "answer_routes",
+    "index_routes",
 ]

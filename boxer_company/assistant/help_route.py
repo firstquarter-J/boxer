@@ -22,6 +22,10 @@ class UsageHelpAssistantRoute:
         if match_usage_help_route(request) != self.name:
             return None
 
+        return self.answer_selected(request, self.name)
+
+    def answer_selected(self, request: CompanyAssistantRequest, skill: str) -> CompanyAssistantResult:
+        """서버가 승인한 안내 본문을 옛 사용법 명령과 에이전트가 함께 사용한다."""
         # 기존 Slack mrkdwn 문구를 공통 API 계약의 CommonMark로
         # 바꾸고, adapter가 최종 채널 표현으로 다시 렌더링하게 한다.
         return CompanyAssistantResult(

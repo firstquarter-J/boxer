@@ -1,6 +1,6 @@
 from boxer_company.assistant.routing.common import _normalize_device_question
 from boxer_company.assistant.routing.devices import (
-    _LEADING_DEVICE_UPDATE_SCOPE_PATTERN,
+    _LEADING_DEVICE_COMMAND_PATTERN,
     _extract_device_name_for_update,
 )
 import json
@@ -155,7 +155,7 @@ def _extract_requested_update_version(question: str) -> str | None:
 
 def _resolve_update_device_name(question: str, device_name: str | None = None) -> str:
     normalized_question = _normalize_device_question(question)
-    matched = _LEADING_DEVICE_UPDATE_SCOPE_PATTERN.search(normalized_question)
+    matched = _LEADING_DEVICE_COMMAND_PATTERN.search(normalized_question)
     leading_device_name = " ".join(str(matched.group(1) or "").split()).strip() if matched else ""
     resolved = str(
         device_name

@@ -930,11 +930,16 @@ def _load_recordings_rows_on_date_by_barcode(
     target_date: str,
     *,
     device_seq: int | None = None,
+    device_name: str | None = None,
 ) -> list[dict[str, Any]]:
+    """지정일의 녹화를 조회한다. 장비 번호와 이름을 함께 받으면 둘 다 일치해야 한다."""
     if not s.DB_HOST or not s.DB_USERNAME or not s.DB_PASSWORD or not s.DB_DATABASE:
         raise RuntimeError("DB 접속 정보(DB_*)가 비어 있어")
 
     utc_start, utc_end = _local_date_to_utc_range(target_date)
+    # 장비명만 지정해도 다른 장비의 같은 날 녹화를 세지 않는다. 이름을 생략한
+    # 바코드 조회는 장비 매핑이 없는 녹화도 포함하도록 기존 조인을 유지한다.
+    device_join = "JOIN devices d ON d.seq = r.deviceSeq " if device_name is not None else ""
     connection = _create_db_connection(s.DB_QUERY_TIMEOUT_SEC)
     try:
         with connection.cursor() as cursor:
@@ -952,6 +957,7 @@ def _load_recordings_rows_on_date_by_barcode(
                 "r.recordedAt, "
                 "r.createdAt "
                 "FROM recordings r "
+                f"{device_join}"
                 "LEFT JOIN hospitals h ON r.hospitalSeq = h.seq "
                 "LEFT JOIN hospital_rooms hr ON r.hospitalRoomSeq = hr.seq "
                 "WHERE r.fullBarcode = %s "
@@ -962,6 +968,9 @@ def _load_recordings_rows_on_date_by_barcode(
             if device_seq is not None:
                 sql += "AND r.deviceSeq = %s "
                 params.append(device_seq)
+            if device_name is not None:
+                sql += "AND d.deviceName = %s "
+                params.append(device_name)
             sql += "ORDER BY COALESCE(r.recordedAt, r.createdAt) DESC, r.seq DESC"
             cursor.execute(sql, tuple(params))
             return cursor.fetchall() or []

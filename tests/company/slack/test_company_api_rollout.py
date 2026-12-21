@@ -1,135 +1,76 @@
-from __future__ import annotations
+"""슬랙에 전달할 수 있는 응답과 추가 호출이 허용되는 구버전 예외를 검증한다."""
 
 import logging
-import unittest
 from dataclasses import replace
 from unittest.mock import Mock
 
-from boxer_company.assistant import (
+from boxer_company.assistant.contracts import (
+    AssistantFile,
     AssistantMessage,
     CompanyAssistantRequest,
-    CompanyAssistantResult,
     SourceReference,
+    build_message_result,
 )
-from boxer_company_adapter_slack.api.client import (
-    CompanyApiAvailabilityError,
+from boxer_company_adapter_slack.api.client import CompanyApiAvailabilityError
+from boxer_company_adapter_slack.api.routes import SlackAssistantTurns
+from tests.company.slack import agent_fixtures
+
+send = agent_fixtures.send
+_NO_MATCH = build_message_result(
+    route="unhandled", outcome="no_evidence", fallback_reason="no_matching_route", body="대상 없음",
 )
-from boxer_company_adapter_slack.api.routes import (
-    CompanyFreeformApiRolloutService,
-    CompanyNaturalLanguageReadApiRolloutService,
-    CompanyNotionApiRolloutService,
-)
+_CHAT = build_message_result(route="company_freeform", outcome="answered", body="답변")
 
 
-def _request(question: str) -> CompanyAssistantRequest:
-    return CompanyAssistantRequest(
-        request_id="slack:T1:C1:1.0",
-        tenant_id="T1",
-        actor_id="U1",
-        channel="slack",
-        conversation_id="1.0",
-        question=question,
-        locale="ko",
-    )
+def test_only_legacy_no_match_can_continue_to_freeform():
+    request = CompanyAssistantRequest("R1", "T1", "U1", "slack", "1.0", "올라온 컷이 도합 얼마야?", "ko")
+    api = Mock()
+    turns = SlackAssistantTurns(api, logging.getLogger(__name__))
+    api.answer.side_effect = [_NO_MATCH, _CHAT]
+    assert turns.read(request, "knowledge", natural_language_read=True) == _CHAT
+
+    # 조회 결과가 비어도 정상적으로 처리된 질문은 자유 대화로 보내지 않는다.
+    empty = build_message_result(route="notion_playbook_qa", outcome="no_evidence", body="근거 없음")
+    api.answer.side_effect = [empty]
+    assert turns.read(request, "knowledge", natural_language_read=True) == empty
+    assert [call.kwargs["route_group"] for call in api.answer.call_args_list] == [
+        "natural_language_read", "freeform", "natural_language_read",
+    ]
 
 
-def _result(
-    route: str,
-    *,
-    used_llm: bool = False,
-    delivery_scope: str = "conversation",
-    sources: tuple[SourceReference, ...] = (),
-) -> CompanyAssistantResult:
-    return CompanyAssistantResult(
-        route=route,
-        outcome="answered",
-        messages=(
-            AssistantMessage(
-                body=f"{route} 답변",
-                delivery_scope=delivery_scope,  # type: ignore[arg-type]
-            ),
-        ),
-        sources=sources,
-        used_llm=used_llm,
-    )
+def test_question_stops_on_no_match_or_api_failure(send):
+    for response, reason in (
+        (_NO_MATCH, "company_api_unexpected_route"),
+        (CompanyApiAvailabilityError("unavailable"), "company_api_availability"),
+    ):
+        (call,), answer = send("81000000000 어제 영상 몇 개야?", response)
+        assert call.kwargs["route_group"] == "question"
+        assert answer.outcome == "failed" and answer.fallback_reason == reason
 
 
-def _memory_source(
-    uri: str = "https://unit.slack.com/archives/C1/p1792100000000001",
-    *,
-    source_id: str = "src_" + "a" * 64,
-) -> SourceReference:
-    return SourceReference(source_id=source_id, title="이전 대화 근거", uri=uri)
+def test_freeform_rejects_unsafe_or_malformed_memory_permalink(send):
+    for uri in (
+        "https://unit.slack.com.evil.invalid/archives/C1/p1792100000000001",
+        "https://user:pass@unit.slack.com/archives/C1/p1792100000000001",
+        "https://unit.slack.com/archives/C1/p1792100000000001?cid=C_OTHER",
+        "https://unit.slack.com/archives/C1/p1792100000000001?token=synthetic-value",
+    ):
+        source = SourceReference(source_id="src_" + "a" * 64, title="이전 대화 근거", uri=uri)
+        _, answer = send("디디가 최근 한 말", replace(_CHAT, sources=(source,)))
+        assert answer.fallback_reason == "company_api_unsafe_memory_sources"
 
 
-class CompanyApiRemoteRolloutTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.logger = logging.getLogger(
-            f"{__name__}.{self._testMethodName}"
-        )
-        self.logger.disabled = True
-
-    def test_natural_language_read_falls_through_only_on_exact_no_match(self) -> None:
-        request = replace(
-            _request("올라온 컷이 도합 얼마야?"), metadata={"natural_language_read_eligible": True},
-        )
-        no_match = replace(_result("unhandled"), outcome="no_evidence", fallback_reason="no_matching_route")
-        freeform = _result("company_freeform", used_llm=True)
-        freeform_client = Mock(answer=Mock(return_value=freeform))
-        for result, expected in (
-            (no_match, freeform),
-            (replace(_result("natural_language_read"), outcome="needs_input"), None),
-            (replace(_result("notion_playbook_qa"), outcome="no_evidence"), None),
-            (replace(_result("natural_language_read"), outcome="denied"), None),
-        ):
-            with self.subTest(route=result.route, outcome=result.outcome):
-                read_client = Mock(answer=Mock(return_value=result))
-                natural_read = CompanyNaturalLanguageReadApiRolloutService(
-                    api_client=read_client, logger=self.logger,
-                )
-                service = CompanyFreeformApiRolloutService(
-                    natural_read, api_client=freeform_client, logger=self.logger,
-                )
-                self.assertIs(service.answer(request), expected or result)
-                read_client.answer.assert_called_once_with(request, route_group="natural_language_read")
-        freeform_client.answer.assert_called_once_with(request, route_group="freeform")
-
-    def test_freeform_rejects_unsafe_or_malformed_memory_permalink(self) -> None:
-        invalid_urls = (
-            "https://unit.slack.com.evil.invalid/archives/C1/p1792100000000001",
-            "https://user:pass@unit.slack.com/archives/C1/p1792100000000001",
-            "https://unit.slack.com/archives/C1/p1792100000000001?cid=C_OTHER",
-            "https://unit.slack.com/archives/C1/p1792100000000001?token=synthetic-value",
-        )
-        for uri in invalid_urls:
-            with self.subTest(uri=uri):
-                remote = _result("company_freeform", sources=(_memory_source(uri),))
-                service = CompanyFreeformApiRolloutService(None, api_client=Mock(answer=Mock(return_value=remote)), logger=self.logger)  # type: ignore[arg-type]
-                result = service.answer(_request("디디가 최근 한 말"))
-                self.assertEqual(result.outcome, "failed")
-                self.assertEqual(result.fallback_reason, "company_api_unsafe_memory_sources")
-
-    def test_api_failure_never_calls_next_service(self) -> None:
-        next_service = Mock()
-        api = Mock()
-        api.answer.side_effect = CompanyApiAvailabilityError("unavailable")
-        service = CompanyNotionApiRolloutService(
-            next_service,
-            api_client=api,  # type: ignore[arg-type]
-            logger=self.logger,
-        )
-
-        result = service.answer(
-            _request("회사 노션에서 Commerce 찾아줘")
-        )
-
-        assert result is not None
-        self.assertEqual(result.outcome, "failed")
-        self.assertEqual(
-            result.fallback_reason,
-            "company_api_availability",
-        )
-        next_service.answer.assert_not_called()
-
-if __name__ == "__main__":
-    unittest.main()
+def test_question_limits_delivery_to_public_messages_and_report_attachment(send):
+    question = "지난주 녹화 통계 엑셀로 줘"
+    file = AssistantFile(filename="recordings-trend-2026-12-07_2026-12-13.xlsx", content=b"PK\x03\x04")
+    report = replace(_CHAT, route="weekly_recordings_summary", files=(file,))
+    (call,), answer = send(question, report)
+    assert call.kwargs["route_group"] == "question" and answer == report
+    for unsafe in (
+        replace(_CHAT, files=(file,)),
+        replace(_CHAT, messages=(AssistantMessage(body="링크", delivery_scope="requester"),)),
+        replace(_CHAT, operation_result={"kind": "activity"}),
+        replace(_CHAT, route="device_detail"),
+    ):
+        _, answer = send(question, unsafe)
+        assert answer.outcome == "failed"

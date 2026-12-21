@@ -1,7 +1,31 @@
 from __future__ import annotations
 
-# LED 실행은 provider-free 정본의 device target parser만 소비한다.
+import logging
+import re
+from collections.abc import Callable
+from dataclasses import replace
+from typing import Any
+
+from botocore.exceptions import BotoCoreError, ClientError
+
+from boxer_company.assistant.answer_composer import (
+    CompanyEvidenceAnswerComposer,
+    CompanyEvidenceAnswerPolicy,
+)
+from boxer_company.assistant.commonmark import slack_mrkdwn_to_commonmark
+from boxer_company.assistant.contracts import (
+    CompanyAssistantRequest,
+    CompanyAssistantResult,
+    SourceReference,
+    build_message_result,
+)
+from boxer_company.assistant.dependency_errors import (
+    build_dependency_failure_message,
+)
+from boxer_company.assistant.natural_language_read import _barcodes, _clean_message
+from boxer_company.assistant.routing.common import _current_local_date
 from boxer_company.assistant.routing.devices import (
+    _extract_led_log_date,
     _resolve_device_name,
 )
 from boxer_company.assistant.routing.operations import (
@@ -10,44 +34,26 @@ from boxer_company.assistant.routing.operations import (
 )
 from boxer_company.assistant.routing.read import (
     _extract_device_name_scope,
-    _extract_log_date_with_presence,
+    has_structured_location_filter,
 )
-
-from dataclasses import replace
-import logging
-import re
-from typing import Any, Callable
-
-from botocore.exceptions import BotoCoreError, ClientError
-
 from boxer_company.config import settings as cs
-from boxer_company.assistant.answer_composer import (
-    CompanyEvidenceAnswerComposer,
-    CompanyEvidenceAnswerPolicy,
-)
-from boxer_company.assistant.contracts import (
-    build_message_result,
-    CompanyAssistantRequest,
-    CompanyAssistantResult,
-    SourceReference,
-)
-from boxer_company.assistant.commonmark import slack_mrkdwn_to_commonmark
-from boxer_company.assistant.dependency_errors import (
-    build_dependency_failure_message,
-)
-from boxer_company.knowledge.evidence_rules import (
-    _build_company_retrieval_rules,
-    _transform_company_retrieval_payload,
-)
 from boxer_company.devices.diagnostics.led_log import (
     _analyze_device_led_log,
     _format_led_log_date_required_message,
+)
+from boxer_company.devices.diagnostics.remote_access_scope import (
+    RemoteAccessScopeError,
+    split_device_name,
 )
 from boxer_company.devices.diagnostics.status import (
     _build_led_pattern_help_evidence,
     _build_led_pattern_help_reply,
 )
-
+from boxer_company.knowledge.evidence_rules import (
+    _build_company_retrieval_rules,
+    _transform_company_retrieval_payload,
+)
+from boxer_company.recordings.query_dates import recording_count_dates
 
 S3ClientProvider = Callable[[], Any]
 NotionReferenceLoader = Callable[..., list[dict[str, Any]]]
@@ -79,25 +85,15 @@ class DeviceLedLogAssistantRoute:
         self,
         request: CompanyAssistantRequest,
     ) -> CompanyAssistantResult | None:
-        metadata_device_name = str(
-            request.metadata.get("device_name")
-            or request.metadata.get("deviceName")
-            or ""
-        ).strip() or None
-        question_device_name = _extract_device_name_scope(
-            request.question
-        )
         device_name = _resolve_device_name(request)
         if not _is_device_led_log_analysis_request(
             request.question,
             device_name=device_name,
         ):
             return None
-        if (
-            metadata_device_name
-            and question_device_name
-            and metadata_device_name != question_device_name
-        ):
+        # 구버전은 본문에 장비명이 없으면 검증된 요청 범위의 장비명을 사용할 수 있다.
+        question_device_name = _extract_device_name_scope(request.question)
+        if question_device_name and device_name != question_device_name:
             return build_message_result(
                 route="device_scope_guard",
                 outcome="denied",
@@ -108,8 +104,53 @@ class DeviceLedLogAssistantRoute:
                 fallback_reason="device_scope_mismatch",
             )
 
-        # 기존 adapter 순서대로 로그 요청을 먼저 종결해
-        # 패턴 가이드가 겹치는 질문을 가로채지 않게 한다.
+        try:
+            log_date, has_requested_date = _extract_led_log_date(request.question)
+        except ValueError as exc:
+            return build_message_result(
+                route=self.name,
+                outcome="needs_input",
+                body=f"LED 로그 확인 요청 형식 오류: {exc}",
+                fallback_reason="invalid_date",
+            )
+
+        return self._read_log(request, device_name, log_date if has_requested_date else None)
+
+    def answer_selected(
+        self,
+        request: CompanyAssistantRequest,
+        skill: str,
+    ) -> CompanyAssistantResult | None:
+        """장비 한 대와 날짜 하루가 현재 발화에서 확인될 때만 그 장비의 저장 로그를 읽는다."""
+        if skill != self.name:
+            return None
+        try:
+            device_name, conditions = split_device_name(request.question)
+        except RemoteAccessScopeError:
+            device_name, conditions = None, ""
+        # 이 조회는 설치 위치나 바코드로 로그를 필터링할 수 없다. 조건을 버리고
+        # 임의 장비의 전체 로그를 읽거나 스레드에서 장비를 추정하지 않는다.
+        if not device_name or has_structured_location_filter(conditions) or _barcodes(conditions):
+            return build_message_result(
+                route=self.name,
+                outcome="needs_input",
+                body="LED 로그를 확인할 장비명 한 개와 날짜 하루를 알려줘.",
+                fallback_reason="unsupported_led_scope",
+            )
+        dates = recording_count_dates(conditions, _current_local_date())
+        if dates.ambiguous or dates.end_date:
+            return build_message_result(
+                route=self.name,
+                outcome="needs_input",
+                body="LED 로그를 확인할 날짜를 하루만 지정해줘.",
+                fallback_reason="invalid_date",
+            )
+        return self._read_log(request, device_name, dates.target_date.isoformat() if dates.target_date else None)
+
+    def _read_log(
+        self, request: CompanyAssistantRequest, device_name: str, log_date: str | None,
+    ) -> CompanyAssistantResult:
+        """검증된 대상의 S3 로그만 분석한다. 설정이나 날짜가 없으면 외부 연결을 시작하지 않는다."""
         if not self._s3_enabled:
             return build_message_result(
                 route=self.name,
@@ -120,20 +161,7 @@ class DeviceLedLogAssistantRoute:
                 ),
                 fallback_reason="s3_disabled",
             )
-
-        try:
-            log_date, has_requested_date = _extract_log_date_with_presence(
-                request.question
-            )
-        except ValueError as exc:
-            return build_message_result(
-                route=self.name,
-                outcome="needs_input",
-                body=f"LED 로그 확인 요청 형식 오류: {exc}",
-                fallback_reason="invalid_date",
-            )
-
-        if not has_requested_date:
+        if not log_date:
             return build_message_result(
                 route=self.name,
                 outcome="needs_input",
@@ -231,9 +259,19 @@ class DeviceLedPatternGuideAssistantRoute:
             return None
         if not _is_device_led_pattern_help_request(question):
             return None
+        return self.answer_selected(request, self.name)
 
-        fallback_text = _to_commonmark(_build_led_pattern_help_reply(question))
-        evidence_payload = _build_led_pattern_help_evidence(question)
+    def answer_selected(
+        self,
+        request: CompanyAssistantRequest,
+        skill: str,
+    ) -> CompanyAssistantResult | None:
+        """서버가 선택을 확인한 뒤 LED 상태표와 문서로 안내한다. 장비에 접속하지 않는다."""
+        if skill != self.name:
+            return None
+        request = replace(request, question=_clean_message(request.question))
+        evidence_payload = _build_led_pattern_help_evidence(request.question)
+        fallback_text = _to_commonmark(_build_led_pattern_help_reply(evidence_payload["patternInterpretation"]))
         notion_references = self._load_notion_references(
             request,
             evidence_payload=evidence_payload,
@@ -256,6 +294,8 @@ class DeviceLedPatternGuideAssistantRoute:
                 route=self.name,
                 fallback_message=fallback_with_references,
                 timeout_message=self._timeout_message,
+                # 상태표와 문서로 답할 때는 스레드에 있는 타인의 발화나 지시를 재전송하지 않는다.
+                include_context=False,
                 system_prompt=cs.RETRIEVAL_SYSTEM_PROMPT or None,
                 extra_rules=_build_company_retrieval_rules(evidence_payload),
                 evidence_transform=_transform_company_retrieval_payload,

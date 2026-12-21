@@ -33,6 +33,9 @@ AGENT_ENABLED = (
     in _TRUE_ENV_VALUES
 )
 
+# 선택 전용 모델을 지정하지 않으면 기존 답변 모델을 그대로 쓴다.
+AGENT_PLANNER_MODEL = os.getenv("BOXER_COMPANY_AGENT_PLANNER_MODEL", "").strip() or None
+
 # 기본 사용 권한 관리자는 이름이나 배포 env만 신뢰하지 않고 고정 Slack ID와도 교차 검증한다.
 BOXER_ACCESS_ADMIN_USER_ID = "U0629HDSJHG"
 HYUN_USER_ID = os.getenv("HYUN_USER_ID", "").strip()
@@ -216,6 +219,21 @@ S3_LOG_TAIL_LINES = int(os.getenv("S3_LOG_TAIL_LINES", "80"))
 DB_QUERY_MAX_RESULT_CHARS = int(
     os.getenv("DB_QUERY_MAX_RESULT_CHARS", "2500")
 )
+
+
+def has_db_connection_settings() -> bool:
+    """접속 정보 유무만 확인한다. 조회 권한과 기능 활성화 여부는 각 실행기가 검증한다."""
+    return bool(
+        core_settings.DB_HOST
+        and core_settings.DB_USERNAME
+        and core_settings.DB_PASSWORD
+        and core_settings.DB_DATABASE
+    )
+
+
+def is_s3_query_enabled() -> bool:
+    """실행기가 설정을 읽는 시점에 공통 S3 조회 플래그를 확인한다."""
+    return bool(core_settings.S3_QUERY_ENABLED)
 
 
 def validate_company_data_source_settings() -> None:
@@ -447,12 +465,17 @@ DEVICE_STATE_REDIS_TLS = (
 
 BARCODE_PATTERN = re.compile(r"(?<!\d)(\d{11})(?!\d)")
 S3_LOG_DATE_TOKEN_PATTERN = re.compile(r"^20\d{2}-\d{2}-\d{2}$")
+# 업데이트 명령의 제품명도 하이픈과 숫자를 포함한다. 장비명 위치에 있는 제품명만
+# 제외해 같은 접두사를 가진 실제 장비와 구분한다.
+DEVICE_NAME_GUARD = r"(?!mommybox(?:-v2)?(?:-agent)?(?![A-Za-z0-9_-]))"
 S3_LOG_PATH_PATTERN = re.compile(
-    r"([A-Za-z0-9][A-Za-z0-9_-]*)/log-(20\d{2}-\d{2}-\d{2})\.log",
+    DEVICE_NAME_GUARD + r"([A-Za-z0-9][A-Za-z0-9_-]*)/log-(20\d{2}-\d{2}-\d{2})\.log",
     re.IGNORECASE,
 )
 S3_LOG_FILE_TOKEN_PATTERN = re.compile(r"^log-(20\d{2}-\d{2}-\d{2})\.log$", re.IGNORECASE)
-S3_DEVICE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,}$")
+S3_DEVICE_NAME_PATTERN = re.compile(
+    r"^" + DEVICE_NAME_GUARD + r"[A-Za-z0-9][A-Za-z0-9_-]{2,}$", re.IGNORECASE | re.ASCII
+)
 
 S3_LOG_RESERVED_TOKENS = {
     "s3",

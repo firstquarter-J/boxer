@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-from boxer_company.config.deployment import get_local_zone
-
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Protocol
@@ -14,6 +12,7 @@ from boxer.context.entries import ContextEntry
 from boxer.context.windowing import window_context_entries
 from boxer.core import settings as core_settings
 from boxer_company.config import settings as company_settings
+from boxer_company.config.deployment import get_local_zone
 
 
 class CompanyOperationRequestContract(Protocol):
@@ -23,6 +22,7 @@ class CompanyOperationRequestContract(Protocol):
     metadata: Mapping[str, Any]
     context_entries: tuple[Mapping[str, Any], ...]
     actor_id: str | None
+    conversation_id: str
     channel: str
 
 
@@ -33,6 +33,39 @@ CompanyAssistantRequest = CompanyOperationRequestContract
 # 이동 전 모듈들이 사용하던 settings alias를 같은 정본 객체에 묶는다.
 cs = company_settings
 s = core_settings
+
+# 대상과 작업을 확인한 뒤 명령 끝에만 허용하는 요청 표현이다. 전체 문장을
+# fullmatch해야 인용, 부정, 설명 요청의 일부가 독립된 명령으로 실행되지 않는다.
+COMMAND_SUFFIX = r"(?:\s*(?:해(?:\s*줘|\s*주세요)?|줘|주세요|부탁(?:해(?:요)?|드립니다)?))?[.!]?"
+
+
+def is_explicit_location(hospital: str | None, room: str | None) -> bool:
+    """실행 명령의 위치 필드에 설명이나 다른 대상까지 포함된 경우를 거부한다."""
+    # 조회용 추출기는 주변 단어도 병원명에 포함할 수 있다. 장비 접속 전에는
+    # 단일 기관명과 지점, 층과 병실 표기만 받는다. 필수 필드는 각 작업에서 결정한다.
+    if hospital and not re.fullmatch(
+        r"[\w.&-]+(?:\s*(?:병원|의원|산부인과|클리닉|센터|hospital|clinic|center))"
+        r"(?:\s*\([\w .-]+\))?", hospital, re.IGNORECASE,
+    ):
+        return False
+    if room and not re.fullmatch(
+        r"(?:(?:지하\s*)?\d+층\s*)?(?:[\w-]+(?:실|과|호)(?:\s*\d+)?|[A-Za-z]+-\d+|\d+)",
+        room,
+    ):
+        return False
+    return bool(hospital or room)
+
+
+def remove_command_location(text: str, hospital: str | None, room: str | None) -> str:
+    """위치 한 쌍만 지운다. 나머지 조건은 호출자가 검증해 다른 병실이나 지시를 버리지 않는다."""
+    if hospital:
+        text = re.sub(rf"(?:병원(?:명)?\s*[:=]?\s*)?{re.escape(hospital)}", " ", text, count=1)
+    if room:
+        # '2026-12-18 ... 병실명 12'에서 날짜의 월을 지우지 않도록 라벨과 값을 먼저 찾는다.
+        text, removed = re.subn(rf"(?:병실(?:명)?|진료실명)\s*[:=]?\s*{re.escape(room)}", " ", text, count=1)
+        if not removed:
+            text = text.replace(room, " ", 1)
+    return text.strip(" /")
 
 
 def _extract_barcode(text: str) -> str | None:
@@ -141,14 +174,19 @@ _LOG_DATE_PATTERNS = (
 _YEAR_ONLY_PATTERN = re.compile(r"(?<!\d)(20\d{2}|\d{2})\s*년(?:도)?(?!\d)")
 
 
+# 병원명과 병실명 안의 '수원', '수술실', '영상의학과'는 조회 조건이다.
+# 다음 필드 라벨이나 완결된 요청 단어 앞에서만 값을 끊어 '수', '영상'으로 오인하지 않는다.
+_LOCATION_FIELD_END = (
+    r"장비명|devicename|날짜|"
+    r"(?:로그|분석|(?:초음파\s*)?영상|비디오|동영상|녹화|캡처|스냅샷|개수|갯수|수|몇\s*개|"
+    r"있나|있는지|있어|유무|존재|조회|목록|다운로드|다운)(?!\w)"
+)
 _HOSPITAL_SCOPE_PATTERN = re.compile(
-    r"(?:^|\s)병원(?:명)?\s*[:=]?\s*(.*?)(?=\s*(?:병실(?:명)?|진료실명|장비명|devicename|날짜|로그|분석|(?:초음파\s*)?영상|비디오|동영상|녹화|캡처|스냅샷|개수|갯수|수|몇\s*개|있나|있는지|있어|유무|존재|조회|목록|다운로드|다운)\s*[:=]?|$)",
+    rf"(?:^|\s)병원(?:명)?\s*[:=]?\s*(.*?)(?=\s*(?:병실(?:명)?|진료실명|{_LOCATION_FIELD_END})|$)",
     re.IGNORECASE,
 )
-
-
 _ROOM_SCOPE_PATTERN = re.compile(
-    r"(?:^|[\s)])(?:병실(?:명)?|진료실명)\s*[:=]?\s*(.*?)(?=\s*(?:장비명|devicename|날짜|로그|분석|(?:초음파\s*)?영상|비디오|동영상|녹화|캡처|스냅샷|개수|갯수|수|몇\s*개|있나|있는지|있어|유무|존재|조회|목록|파일|file|download|다운로드|다운)\s*[:=]?|$)",
+    rf"(?:^|[\s)])(?:병실(?:명)?|진료실명)\s*[:=]?\s*(.*?)(?=\s*(?:{_LOCATION_FIELD_END}|(?:파일|file|download)(?!\w))|$)",
     re.IGNORECASE,
 )
 
@@ -163,6 +201,13 @@ _ROOM_TOKEN_PATTERN = re.compile(
 
 
 _ROOM_PREFIX_PATTERN = re.compile(r"((?:(?:\d+\s*층|[A-Za-z0-9가-힣]+동|\d+\s*-\s*\d+)\s*)+)$")
+
+
+# 날짜 뒤의 쉼표와 '1-2진료실' 같은 병실 이름은 번호 열거에서 제외한다.
+_ROOM_NUMBER_LIST_PATTERN = re.compile(
+    r"(?<![\d./-])\d{1,4}\s*(?:[,，、/\u00b7]|과|와|및)\s*\d{1,4}\s*"
+    r"(?:진료실|초음파실|병실|분만실|수술실|원장실|상담실|호(?!출))"
+)
 
 
 _LEADING_HOSPITAL_KEYWORD_SCOPE_PATTERN = re.compile(
@@ -186,21 +231,25 @@ _SCOPE_COUNT_GRAMMAR_RESIDUES = frozenset(
 )
 
 
+_DEVICE_NAME_LABEL = r"(?:장비명|devicename)"
+_LABELED_DEVICE_NAME = rf"{_DEVICE_NAME_LABEL}\s*[:=]?\s*{cs.DEVICE_NAME_GUARD}([A-Za-z0-9._-]+)"
+_DEVICE_NAME_TOKEN = rf"{cs.DEVICE_NAME_GUARD}([A-Za-z][A-Za-z0-9]*-[A-Za-z0-9-]*\d[A-Za-z0-9-]*)"
+_LEADING_DEVICE_NAME = rf"^\s*{cs.DEVICE_NAME_GUARD}([A-Za-z0-9]+-[A-Za-z0-9-]+)\s+"
+
 _DEVICE_NAME_SCOPE_PATTERN = re.compile(
-    r"(?:^|[\s)])(?:장비명|devicename)\s*[:=]?\s*([A-Za-z0-9._-]+)",
+    rf"(?:^|[\s)]){_LABELED_DEVICE_NAME}",
     re.IGNORECASE,
 )
 
 
 _DEVICE_NAME_TOKEN_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9]*-[A-Za-z0-9-]*\d[A-Za-z0-9-]*)(?![A-Za-z0-9])",
+    rf"(?<![A-Za-z0-9]){_DEVICE_NAME_TOKEN}(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 
 
 _LEADING_DEVICE_NAME_SCOPE_PATTERN = re.compile(
-    r"^\s*([A-Za-z0-9]+-[A-Za-z0-9-]+)\s+"
-    r"(?:장비(?:상태|정보|상세|세부)?|devices?|device|정보|상태|온라인|ssh)\b",
+    _LEADING_DEVICE_NAME + r"(?:장비(?:상태|정보|상세|세부)?|devices?|device|정보|상태|온라인|ssh)\b",
     re.IGNORECASE,
 )
 
@@ -289,8 +338,12 @@ def _parse_explicit_date_expression(
     if not candidates:
         return False, None
 
-    invalid_date_seen = False
-    for _, kind, matched in sorted(candidates, key=lambda item: item[0]):
+    # 같은 위치에서는 연월일 전체를 먼저 검증한다. 잘못된 날짜 안의 월일을
+    # 올해 날짜로 다시 쓰지 않고, 문장 뒤에 별도로 적은 날짜만 계속 검사한다.
+    invalid_end = 0
+    for start, kind, matched in sorted(candidates, key=lambda item: (item[0], -item[2].end())):
+        if start < invalid_end:
+            continue
         if kind in {"korean_ymd", "numeric_ymd"}:
             year = _normalize_year(int(matched.group(1)))
             month = int(matched.group(2))
@@ -315,9 +368,9 @@ def _parse_explicit_date_expression(
 
         if parsed is not None:
             return True, parsed
-        invalid_date_seen = True
+        invalid_end = matched.end()
 
-    return invalid_date_seen, None
+    return True, None
 
 
 def _looks_like_unparsed_date_token(text: str) -> bool:
@@ -351,13 +404,18 @@ def _extract_relative_day_offset(text: str, lowered: str) -> int | None:
 def _is_log_date_field(text: str) -> bool:
     """날짜만 들어 있는 필드를 확인하고 날짜의 유효성은 기존 파서에 맡긴다."""
 
-    return any(pattern.fullmatch(text) for _, pattern in _LOG_DATE_PATTERNS) or (
-        text.lower() in (
-            *_DAY_BEFORE_YESTERDAY_HINTS,
-            *cs.YESTERDAY_HINTS,
-            *_TOMORROW_HINTS,
-            *_TODAY_HINTS,
-        )
+    # 일반 질문에서는 날짜 후보를 찾지만, 장비 명령은 필드 전체가 한 날짜여야 한다.
+    # 3자리 연도와 '12/1-3' 같은 기간 표기를 과거의 특정 일자로 실행하지 않는다.
+    for kind, pattern in _LOG_DATE_PATTERNS:
+        if match := pattern.fullmatch(text):
+            if kind in {"numeric_ymd", "korean_ymd"} and not re.fullmatch(r"(?:19|20)?\d{2}", match[1]):
+                return False
+            return kind != "numeric_ymd" or len(set(re.findall(r"[-./]", text))) == 1
+    return text.lower() in (
+        *_DAY_BEFORE_YESTERDAY_HINTS,
+        *cs.YESTERDAY_HINTS,
+        *_TOMORROW_HINTS,
+        *_TODAY_HINTS,
     )
 
 
@@ -397,6 +455,12 @@ def _normalize_device_question(question: str) -> str:
     return re.sub(r"[`'\"“”‘’]+", "", text)
 
 
+def is_ambiguous_device_name(name: str) -> bool:
+    """장비명 라벨 뒤에 날짜나 바코드만 남은 경우 파일 작업과 후속 진단 모두 거부한다."""
+    # 식별자 전체만 검사해 MB2-1218처럼 숫자가 붙은 정상 장비명은 보존한다.
+    return _is_log_date_field(name) or bool(cs.BARCODE_PATTERN.fullmatch(name))
+
+
 def _extract_device_name_scope(question: str) -> str | None:
     sanitized_text = _normalize_device_question(question)
     matched = _DEVICE_NAME_SCOPE_PATTERN.search(sanitized_text)
@@ -409,11 +473,16 @@ def _extract_device_name_scope(question: str) -> str | None:
         return None
 
     candidate = " ".join(str(matched.group(1) or "").split()).strip().strip("`'\"")
-    if not candidate:
+    if not candidate or is_ambiguous_device_name(candidate):
         return None
     if re.fullmatch(r"(?:조회|목록|개수|수|정보|상태)", candidate, flags=re.IGNORECASE):
         return None
     return candidate
+
+
+def has_room_number_list(question: str) -> bool:
+    """'1, 2진료실'처럼 끝에만 병실 단위를 붙인 열거를 단일 위치로 해석하지 않는다."""
+    return _ROOM_NUMBER_LIST_PATTERN.search(question) is not None
 
 
 def _extract_hospital_room_scope(question: str) -> tuple[str | None, str | None]:
@@ -442,15 +511,16 @@ def _extract_hospital_room_scope(question: str) -> tuple[str | None, str | None]
         normalized = re.sub(r"^\s*(?:병실(?:명)?|진료실명)\s*[:=]?\s*", "", normalized)
         normalized = re.sub(r"^\s*날짜\s*[:=]?\s*", "", normalized)
         normalized = re.sub(
-            r"\s+(?:장비명|devicename)\s*[:=]?\s*[A-Za-z0-9._-]+\s*$",
+            rf"\s+{_LABELED_DEVICE_NAME}\s*$",
             "",
             normalized,
             flags=re.IGNORECASE,
         )
         normalized = re.sub(
-            r"\s+[A-Za-z][A-Za-z0-9]*-[A-Za-z0-9-]*\d[A-Za-z0-9-]*\s*$",
+            rf"\s+{_DEVICE_NAME_TOKEN}\s*$",
             "",
             normalized,
+            flags=re.IGNORECASE,
         )
         # 병실 라벨 뒤에 액션 단어가 연달아 붙어도 병실값에 섞이지 않게 끝에서 반복 제거한다.
         while True:
@@ -523,9 +593,9 @@ def _extract_hospital_room_scope(question: str) -> tuple[str | None, str | None]
             room_prefix = _clean(room_prefix_match.group(1))
             hospital_source = hospital_source[: room_prefix_match.start()].rstrip()
 
-        derived_room_name = _clean(
-            " ".join(part for part in (room_prefix, room_token_match.group(1)) if part)
-        )
+        # 자연어 위치의 조사를 제거한다. 명시적으로 지정한 병실명은 그대로 둔다.
+        room_token = re.sub(r"(실)에서$", r"\1", room_token_match.group(1))
+        derived_room_name = _clean(" ".join(part for part in (room_prefix, room_token) if part))
         if not room_name:
             room_name = derived_room_name
 
@@ -541,6 +611,11 @@ def _extract_hospital_room_scope(question: str) -> tuple[str | None, str | None]
         cleaned_fallback = _clean(fallback_text)
         if any(token in cleaned_fallback for token in ("병원", "의원", "클리닉", "센터")):
             hospital_name = cleaned_fallback
+
+    # CRM의 '병원 / 2진료실'에서 구분자는 병원명에 포함되지 않는다.
+    # 검증과 파일, 로그 조회 모두 같은 병원 표시 이름을 사용한다.
+    if hospital_name and room_name:
+        hospital_name = hospital_name.rstrip(" /")
 
     # fallback에서 날짜나 질의어만 다시 scope로 유도될 수 있어 최종 후보에도
     # 동일한 noise 판정을 적용한다.
@@ -566,6 +641,18 @@ class AssistantRequestScope:
     device_name: str | None
 
 
+def request_metadata_scope(request: CompanyAssistantRequest) -> AssistantRequestScope:
+    """일반 조회와 명시적 작업에 전달된 대상 필드를 같은 키로 읽는다."""
+    return AssistantRequestScope(
+        barcode=_metadata_text(request, "barcode"),
+        hospital_name=_metadata_text(
+            request, "hospital_name", "hospitalName", "phase2_hospital_name", "phase2HospitalName",
+        ),
+        room_name=_metadata_text(request, "room_name", "roomName", "phase2_room_name", "phase2RoomName"),
+        device_name=_metadata_text(request, "device_name", "deviceName"),
+    )
+
+
 def resolve_assistant_request_scope(
     request: CompanyAssistantRequest,
 ) -> AssistantRequestScope:
@@ -576,41 +663,36 @@ def resolve_assistant_request_scope(
     )
     question_device = _extract_device_name_scope(request.question)
 
-    metadata_barcode = _metadata_text(request, "barcode")
-    metadata_hospital = _metadata_text(
-        request,
-        "hospital_name",
-        "hospitalName",
-        "phase2_hospital_name",
-        "phase2HospitalName",
-    )
-    metadata_room = _metadata_text(
-        request,
-        "room_name",
-        "roomName",
-        "phase2_room_name",
-        "phase2RoomName",
-    )
-    metadata_device = _metadata_text(
-        request,
-        "device_name",
-        "deviceName",
+    scope = request_metadata_scope(request)
+    _raise_if_mismatch("barcode", scope.barcode, question_barcode)
+    _raise_if_mismatch("hospital_room", scope.hospital_name, question_hospital)
+    _raise_if_mismatch("hospital_room", scope.room_name, question_room)
+    _raise_if_mismatch("device", scope.device_name, question_device)
+    return AssistantRequestScope(
+        barcode=scope.barcode or question_barcode,
+        hospital_name=scope.hospital_name or question_hospital,
+        room_name=scope.room_name or question_room,
+        device_name=scope.device_name or question_device,
     )
 
-    _raise_if_mismatch("barcode", metadata_barcode, question_barcode)
-    _raise_if_mismatch(
-        "hospital_room",
-        metadata_hospital,
-        question_hospital,
-    )
-    _raise_if_mismatch("hospital_room", metadata_room, question_room)
-    _raise_if_mismatch("device", metadata_device, question_device)
-    return AssistantRequestScope(
-        barcode=metadata_barcode or question_barcode,
-        hospital_name=metadata_hospital or question_hospital,
-        room_name=metadata_room or question_room,
-        device_name=metadata_device or question_device,
-    )
+
+_MAX_CONTEXT_MESSAGES = 8
+
+
+def same_actor_messages(request: CompanyAssistantRequest) -> Iterator[ContextEntry]:
+    """이번 발화는 제외하고 슬랙이 전달한 최근 스레드에서 같은 작성자의 발화만 읽는다."""
+    if not request.actor_id or request.channel != "slack" or not request.conversation_id:
+        return
+    message_id = request.metadata.get("message_id")
+    for entry in reversed(request.context_entries[-_MAX_CONTEXT_MESSAGES:]):
+        if (
+            entry.get("kind", "message") != "message"
+            or entry.get("source") != "slack"
+            or entry.get("author_id") != request.actor_id
+            or (message_id and entry.get("created_at") == message_id)
+        ):
+            continue
+        yield entry
 
 
 def window_assistant_context_entries(

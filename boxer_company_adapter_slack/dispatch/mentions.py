@@ -7,6 +7,7 @@ import logging
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -22,33 +23,34 @@ from boxer_adapter_slack.events.request_log import (
     _set_request_log_skip_persist,
     _set_request_log_status,
 )
-from boxer_company.assistant.contracts import CompanyAssistantRequest
-from boxer_company.assistant.routing.read import (
-    is_usage_help_question,
-    match_device_detail_route,
-    match_weekly_recordings_summary_route,
-    needs_scoped_recording_analysis,
+from boxer_company.assistant.contracts import (
+    CompanyAssistantRequest,
+    CompanyAssistantResult,
 )
+from boxer_company.assistant.routing.common import same_actor_messages
+from boxer_company.assistant.routing.files import (
+    is_bare_download_request,
+    resolve_device_file_operation_scope,
+)
+from boxer_company.assistant.routing.read import requires_dedicated_turn
 from boxer_company.assistant.routing.request_failure import (
     REQUEST_FAILURE_DIAGNOSIS_ROUTE,
 )
 from boxer_company.assistant.transport_contracts import (
-    AGENT_READ_ROUTE,
     BARCODE_RECORDING_INVESTIGATION_ROUTE,
     DEVICE_DIAGNOSTIC_FOLLOWUP_PROBE_ACTION,
     DEVICE_FILE_DOWNLOAD_ROUTE,
     DEVICE_FILE_LOOKUP_ROUTE,
     DEVICE_FILE_RECOVERY_ROUTE,
-    _looks_like_company_notion_search,
+    MAX_OPERATION_CONTEXT_CHARS,
     build_trusted_mda_recovery_scope_metadata,
-    resolve_device_file_operation_scope,
+    context_limits,
 )
+from boxer_company.config import settings as cs
+from boxer_company.memory.questions import is_stored_conversation_question
 from boxer_company.recordings.media.scope import needs_recording_media_diagnosis_context
-from boxer_company_adapter_slack.api.client import (
-    CompanyApiContractError,
-    CompanyAssistantApiClient,
-)
-from boxer_company_adapter_slack.api.routes import CompanyOperationsApiRolloutService
+from boxer_company_adapter_slack.api.client import CompanyAssistantApiClient
+from boxer_company_adapter_slack.api.routes import SlackAssistantTurns
 from boxer_company_adapter_slack.devices.file_scope import (
     lookup_alert_download_scope,
     lookup_device_file_scope_from_mda_recovery_thread,
@@ -81,12 +83,6 @@ from boxer_company_adapter_slack.dispatch.thread_learning import (
 )
 from boxer_company_adapter_slack.hpa.routes import HpaChangeRoutesContext
 from boxer_company_adapter_slack.memory.conversation import SlackConversationMemory
-from boxer_company_adapter_slack.memory.questions import is_stored_conversation_question
-
-_ALERT_DOWNLOAD_REQUEST = re.compile(
-    r"(?:(?:이\s*)?(?:영상|동영상|파일)\s*)?다운로드"
-    r"(?:\s*(?:해\s*줘|해\s*주세요|부탁(?:해(?:요)?)?))?[.!?。！？]*"
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,8 +110,6 @@ def build_mention_handler(
     company_api_client: CompanyAssistantApiClient,
     conversation_memory: SlackConversationMemory | None,
     natural_language_read_enabled: bool,
-    remote_read_services: dict[str, Any],
-    remote_operation_service: CompanyOperationsApiRolloutService,
     routing: MentionRouting,
     slack: MentionSlackIO,
 ) -> MentionHandler:
@@ -127,7 +121,6 @@ def build_mention_handler(
         client: Any,
         logger: logging.Logger,
     ) -> None:
-        text = str(payload.get("text") or "")
         question = str(payload.get("question") or "").strip()
         user_id = str(payload.get("user_id") or "").strip() or None
         workspace_id = str(
@@ -178,7 +171,7 @@ def build_mention_handler(
         ):
             return
 
-        if not scanner_abi_patch_intent and "ping" in text:
+        if not scanner_abi_patch_intent and question.casefold() == "ping":
             _set_request_log_route(
                 payload,
                 "ping",
@@ -224,19 +217,29 @@ def build_mention_handler(
                 thread_ts=thread_ts,
                 current_ts=current_ts,
             )
-            if not payload.get("is_bot") and _ALERT_DOWNLOAD_REQUEST.fullmatch(question)
+            if not payload.get("is_bot") and is_bare_download_request(question)
             else None
         )
         context_entries: tuple[ContextEntry, ...] | None = None
-        stored_conversation_question = False
+        stored_conversation_question = is_stored_conversation_question(question, current_ts)
+        human_read = natural_language_read_enabled and bool(question and user_id) and not payload.get("is_bot")
+        use_question_api = human_read and cs.AGENT_ENABLED
+        needs_file_context = routing.needs_file_context(question)
+        needs_media_context = needs_recording_media_diagnosis_context(question)
 
-        def get_context_entries() -> tuple[ContextEntry, ...]:
+        def get_context_entries(*, for_question: bool = False) -> tuple[ContextEntry, ...]:
             nonlocal context_entries
-            # 다운로드 대상이 확정되면 별도 댓글 조회 없이 원문 식별값을 쓴다.
-            if stored_conversation_question or alert_download_scope is not None:
+            # 원글에는 앞선 답글이 없다. 저장 대화와 알림에서 확정한 다운로드 대상도
+            # 별도 Slack 조회 없이 각각 기억 DB와 검증된 원문 식별값만 쓴다.
+            if thread_ts == current_ts or stored_conversation_question or alert_download_scope is not None:
                 return ()
             if context_entries is None:
-                if needs_recording_media_diagnosis_context(question):
+                # 일반 질문은 원글의 위치와 최신 답글을 함께 보존한다. 영상 알림을
+                # 확인한 뒤 일반 질문으로 돌아올 때도 같은 문맥 한도를 적용한다.
+                load_context = slack.load_context
+                if for_question:
+                    load_context = partial(load_context, root_window=context_limits("question"))
+                if needs_media_context:
                     # 영상 알림의 식별 root만 별도로 보존해 짧은 fallback과 댓글 window에 의한 유실을 막는다.
                     entries = load_recording_media_thread_context_entries(
                         client,
@@ -244,26 +247,30 @@ def build_mention_handler(
                         channel_id,
                         thread_ts,
                         current_ts,
-                        fallback_loader=slack.load_context,
+                        fallback_loader=load_context,
                     )
                 else:
-                    entries = slack.load_context(client, logger, channel_id, thread_ts, current_ts)
+                    entries = load_context(client, logger, channel_id, thread_ts, current_ts)
                 context_entries = tuple(entries)
             return context_entries
 
         operation_probe_request = build_company_assistant_request(
             payload,
             context_entries=(
-                get_context_entries()
-                # 영상 알림의 후속 질문은 본문에 대상이 없어도 스레드의
-                # 장비, 바코드와 세션 시각을 API의 DB 대조용 문맥으로 보낸다.
-                if (
-                    routing.needs_file_context(question)
-                    or needs_recording_media_diagnosis_context(question)
-                )
+                # 파일 명령에는 이전 원글을 새 실행 대상으로 보충하지 않는다.
+                get_context_entries(for_question=use_question_api and not needs_file_context)
+                if needs_file_context or needs_media_context
                 else ()
             ),
         )
+        if needs_file_context and operation_probe_request.context_entries:
+            # 분류와 전송 모두 요청자 직전 발화 하나만 사용한다. 타인의 긴 댓글이
+            # 장비 조건을 밀어내거나 API에서 명령이 달라지지 않게 한도를 먼저 적용한다.
+            previous = next(same_actor_messages(operation_probe_request), None)
+            context_entries = (
+                (previous,) if previous and len(previous["text"]) <= MAX_OPERATION_CONTEXT_CHARS else ()
+            )
+            operation_probe_request = replace(operation_probe_request, context_entries=context_entries)
         if alert_download_scope is not None:
             operation_probe_request = replace(
                 operation_probe_request,
@@ -275,46 +282,89 @@ def build_mention_handler(
         operation_route = routing.match_operation(
             operation_probe_request
         )
-        # 명시 operation의 필요한 스레드 문맥은 유지하고 일반 대화 기록 조회만 분리한다.
-        stored_conversation_question = operation_route is None and is_stored_conversation_question(question, current_ts)
-        human_read = (
-            natural_language_read_enabled
-            and bool(question and user_id)
-            and not payload.get("is_bot")
-            and not stored_conversation_question
-        )
-        agent_first = human_read and "agent" in remote_read_services
+        # 구버전은 ping 장애 설명도 실측 작업으로 해석한다. 명시적 명령이 아니면
+        # 장비 상세나 후속 진단으로도 넘어가지 않도록 조회 단계 전에 멈춘다.
+        if (
+            not use_question_api
+            and not scanner_abi_patch_intent
+            and re.search(r"\bping\b", question, re.ASCII | re.IGNORECASE)
+            and not requires_dedicated_turn(operation_probe_request, operation_route)
+        ):
+            _set_request_log_skip_persist(payload, True)
+            _set_request_log_status(payload, "needs_input")
+            reply("장비에 ping을 보내려면 장비명과 함께 `원격 접속 ping 확인`을 입력해줘.")
+            return
+
         # 스레드 후속 질문은 API가 실제로 받는 문맥으로 다시 분류한다.
         # 문맥만 보고 명령을 실행하지 않고 읽기 전용 조사에만 진입한다.
         if (
-            agent_first
+            use_question_api
             and operation_route in {None, "device_diagnostic_analysis"}
             and not operation_probe_request.context_entries
-            and (thread_entries := get_context_entries())
+            and (thread_entries := get_context_entries(for_question=operation_route is None))
         ):
-            scoped_request = replace(operation_probe_request, context_entries=thread_entries)
-            scoped_route = routing.match_operation(scoped_request)
+            question_request = replace(operation_probe_request, context_entries=thread_entries)
+            scoped_route = routing.match_operation(question_request)
             if scoped_route == BARCODE_RECORDING_INVESTIGATION_ROUTE:
-                operation_probe_request = scoped_request
+                operation_probe_request = question_request
                 operation_route = scoped_route
-            elif scoped_route is not None and operation_route is None:
-                agent_first = False
-        if (
-            agent_first
-            and operation_route == "device_diagnostic_analysis"
-            and match_device_detail_route(operation_probe_request) is not None
-        ):
-            # 상세와 진단은 서로 다른 실시간 권한을 쓴다. 둘 다 일치하면
-            # 아직 요청을 실행하지 않고 명시적인 선택을 받는다.
-            _set_request_log_skip_persist(payload, True)
-            _set_request_log_status(payload, "needs_input")
-            reply("장비 정보 조회와 실시간 원인 진단 중 어느 쪽이 필요해? 장비명과 함께 `장비 정보` 또는 `진단 시작`을 입력해줘.")
+        dedicated = use_question_api and requires_dedicated_turn(operation_probe_request, operation_route)
+        turns = SlackAssistantTurns(company_api_client, logger)
+
+        def log_api_route(route: str) -> None:
+            _set_request_log_route(
+                payload, assistant_slack_route_name(route),
+                handler_type="company_api", route_mode="remote",
+            )
+
+        def handle_read_stage(request: CompanyAssistantRequest, stage: str) -> bool:
+            # 대화가 가능한 두 경로만 기억용 식별자가 필요하다. 작업과 장비 조회에는 보내지 않는다.
+            if conversation_memory is not None and stage in {"question", "knowledge"}:
+                request = replace(request, memory_context=conversation_memory.context_for(payload))
+            result = turns.read(
+                request, stage,
+                natural_language_read=(
+                    human_read and not cs.AGENT_ENABLED and operation_route is None
+                    and not stored_conversation_question
+                ),
+            )
+            if result is None:
+                return False
+            log_api_route(result.route)
+            _merge_request_log_metadata(
+                payload,
+                assistantOutcome=result.outcome,
+                assistantFallbackReason=result.fallback_reason,
+                assistantUsedLlm=result.used_llm,
+            )
+            receipts: list[dict[str, Any]] = []
+            capture = result.memory_capture
+            delivery_reply = (
+                conversation_memory.delivery_reply(reply, capture, receipts)
+                if conversation_memory is not None and capture else reply
+            )
+            try:
+                slack.render_result(
+                    result,
+                    reply=delivery_reply,
+                    actor_id=user_id,
+                    client=client,
+                    logger=logger,
+                )
+            finally:
+                # 실패한 발송을 성공으로 꾸미지 않고 확인된 부분만 receipt에 남긴다.
+                if conversation_memory is not None and capture:
+                    conversation_memory.record_delivery(capture, receipts)
+            return True
+
+        # 사람의 일반 질문은 문서, 저장 대화, 보고서와 진단 후속까지 API가 한 번에 판정한다.
+        # 미일치나 장애에도 다음 단계로 보내지 않는다. 장비 상세와 명시 작업은 전용 권한이 필요하다.
+        if use_question_api and not dedicated:
+            # 예전 장비 점검 후보도 질문으로 확정되면 같은 스레드 문맥을 한 번만 수집한다.
+            request = replace(operation_probe_request, context_entries=get_context_entries(for_question=True))
+            handle_read_stage(request, "question")
             return
-        operation_stage = (
-            routing.operation_stage(operation_probe_request)
-            if operation_route is not None
-            else None
-        )
+
         delivery = OperationDelivery(
             payload=payload,
             reply=reply,
@@ -327,7 +377,11 @@ def build_mention_handler(
         )
         operation_audit_context: dict[str, Any] | None = None
 
-        def safe_permalink(value: str | None) -> str | None:
+        def audit_permalink(logged_link: object, timestamp: str) -> str | None:
+            # 캐시와 신규 조회에 같은 채널, 도메인 검증을 적용한다.
+            value = str(logged_link or "").strip() or slack.load_permalink(
+                client, channel_id, timestamp, logger,
+            )
             normalized = str(value or "").strip()
             try:
                 parsed = urlsplit(normalized)
@@ -364,29 +418,10 @@ def build_mention_handler(
                 user_id or "",
                 logger,
             )
-            permalink = safe_permalink(
-                str(log_context.get("permalink") or "").strip()
-                or slack.load_permalink(
-                    client,
-                    channel_id,
-                    current_ts,
-                    logger,
-                )
-            )
+            permalink = audit_permalink(log_context.get("permalink"), current_ts)
             thread_permalink = (
-                safe_permalink(
-                    str(
-                        log_context.get("thread_permalink") or ""
-                    ).strip()
-                    or slack.load_permalink(
-                        client,
-                        channel_id,
-                        thread_ts,
-                        logger,
-                    )
-                )
-                if thread_ts != current_ts
-                else None
+                audit_permalink(log_context.get("thread_permalink"), thread_ts)
+                if thread_ts != current_ts else None
             )
             operation_audit_context = {
                 "event_type": "app_mention",
@@ -405,28 +440,32 @@ def build_mention_handler(
                 )
             return dict(operation_audit_context)
 
-        def handle_operation(expected_stage: str) -> bool:
-            if (
-                operation_route is None
-                or operation_stage != expected_stage
-                or (
-                    expected_stage == "knowledge"
-                    and operation_route == "device_diagnostic_followup"
-                )
-            ):
-                return False
+        def deliver_operation(request: CompanyAssistantRequest, result: CompanyAssistantResult) -> None:
+            """일반 작업과 기존 진단 모두 실제 발송 결과를 같은 요청의 감사 기록에 한 번만 남긴다."""
+            try:
+                delivered = delivery.render(request, result)
+            except Exception as exc:
+                delivery.acknowledge_request_log(request, delivered=False, error_type=type(exc).__name__)
+                raise
+            # DM 실패나 API 응답 유실 안내만 보냈다면 실제 작업 결과는 전달되지 않았다.
+            # API에서 받은 업무상 실패 답변은 정상적으로 전달할 수 있다.
+            error_type = None if delivered else "SlackDeliveryFailed"
+            if result.route == "operations" and result.outcome == "failed":
+                error_type = "CompanyApiResultUnavailable"
+            delivery.acknowledge_request_log(request, delivered=error_type is None, error_type=error_type)
+
+        def handle_operation(operation_route: str) -> None:
+            """확정된 작업만 공통 API로 보내고, 같은 요청의 감사 기록과 전달을 마감한다."""
             _set_request_log_skip_persist(payload, True)
-            metadata: dict[str, Any] = {
-                "audit_context": get_operation_audit_context()
-            }
+            audit = get_operation_audit_context()
+            metadata: dict[str, Any] = {"audit_context": audit}
             if operation_route == BARCODE_RECORDING_INVESTIGATION_ROUTE:
                 metadata["agent_route"] = operation_route
-            # 실패 설명은 현재 스레드의 중앙 감사 기록만 조회한다.
-            execution_context = (
-                () if operation_route == REQUEST_FAILURE_DIAGNOSIS_ROUTE
-                else get_context_entries()
-            )
-            if operation_route == "thread_playbook_learning":
+            # 실패 설명은 중앙 감사 기록만, 학습은 전용 범위의 댓글만 조회한다.
+            # 학습 전 일반 질문용 댓글을 중복 조회하지 않는다.
+            if operation_route == REQUEST_FAILURE_DIAGNOSIS_ROUTE:
+                execution_context = ()
+            elif operation_route == "thread_playbook_learning":
                 execution_context = tuple(
                     _load_thread_context_entries_for_learning(
                         client,
@@ -436,14 +475,12 @@ def build_mention_handler(
                         current_ts=current_ts,
                     )
                 )
-                metadata["thread_permalink"] = (
-                    slack.load_permalink(
-                        client,
-                        channel_id,
-                        thread_ts,
-                        logger,
-                    )
+                # 감사용으로 이미 검증한 원글 링크와 요청자 이름을 재사용한다.
+                metadata["thread_permalink"] = audit.get(
+                    "permalink" if thread_ts == current_ts else "thread_permalink"
                 )
+            else:
+                execution_context = get_context_entries()
             if operation_route in {
                 "recording_streaming_restore",
                 "device_box_update",
@@ -451,12 +488,7 @@ def build_mention_handler(
                 "device_power_off",
                 DEVICE_FILE_DOWNLOAD_ROUTE,
             }:
-                metadata["actor_name"] = slack.load_user_name(
-                    client,
-                    workspace_id,
-                    user_id or "",
-                    logger,
-                )
+                metadata["actor_name"] = audit.get("user_name")
             if alert_download_scope is None and operation_route in {
                 DEVICE_FILE_LOOKUP_ROUTE,
                 DEVICE_FILE_DOWNLOAD_ROUTE,
@@ -493,14 +525,9 @@ def build_mention_handler(
             )
             if conversation_memory is not None and operation_route == "conversation_memory_manage":
                 request = replace(request, memory_context=conversation_memory.context_for(payload, manage=True))
-            _set_request_log_route(
-                payload,
-                assistant_slack_route_name(operation_route),
-                handler_type="company_api",
-                route_mode="remote",
-            )
+            log_api_route(operation_route)
 
-            def render_partial(partial_result: Any) -> None:
+            def render_partial(partial_result: CompanyAssistantResult) -> None:
                 try:
                     slack.render_result(
                         partial_result,
@@ -517,31 +544,13 @@ def build_mention_handler(
                         type(exc).__name__,
                     )
 
-            result = (
-                remote_operation_service.answer_with_progress(
-                    request,
-                    render_partial,
-                )
-                if operation_route in PROGRESS_OPERATION_ROUTES
-                else remote_operation_service.answer(request)
-            )
-            if result is None:
-                return False
-            _set_request_log_status(payload, result.outcome)
-            try:
-                delivery.render(request, result)
-            except Exception as exc:
-                delivery.acknowledge_request_log(
-                    request,
-                    delivered=False,
-                    error_type=type(exc).__name__,
-                )
-                raise
-            delivery.acknowledge_request_log(
+            result = turns.operation(
                 request,
-                delivered=True,
+                expected_route=operation_route,
+                on_partial_result=render_partial if operation_route in PROGRESS_OPERATION_ROUTES else None,
             )
-            return True
+            _set_request_log_status(payload, result.outcome)
+            deliver_operation(request, result)
 
         def handle_diagnostic_probe() -> bool:
             if not question or stored_conversation_question:
@@ -565,10 +574,9 @@ def build_mention_handler(
                 request_id=f"diag-probe:{digest}",
             )
             _set_request_log_skip_persist(payload, True)
-            result = remote_operation_service.answer(request)
+            result = turns.operation(request, expected_route="device_diagnostic_followup")
             if (
-                result is not None
-                and result.route == "device_diagnostic_followup"
+                result.route == "device_diagnostic_followup"
                 and result.outcome == "no_evidence"
                 and result.fallback_reason
                 == "diagnostic_snapshot_missing"
@@ -577,127 +585,41 @@ def build_mention_handler(
                 if isinstance(request_log, dict):
                     request_log.pop("skip_persist", None)
                 return False
-            if result is None:
-                raise CompanyApiContractError(
-                    "company_api_diagnostic_probe_result_invalid",
-                    request_id=request.request_id,
-                )
-            _set_request_log_route(
-                payload,
-                assistant_slack_route_name(result.route),
-                handler_type="company_api",
-                route_mode="remote",
-            )
-            try:
-                slack.render_result(
-                    result,
-                    reply=reply,
-                    actor_id=user_id,
-                    client=client,
-                    logger=logger,
-                )
-            except Exception as exc:
-                delivery.acknowledge_request_log(
-                    request,
-                    delivered=False,
-                    error_type=type(exc).__name__,
-                )
-                raise
-            delivery.acknowledge_request_log(
-                request,
-                delivered=True,
-            )
+            log_api_route(result.route)
+            deliver_operation(request, result)
             return True
 
-        if handle_operation("pre_notion"):
+        if dedicated:
+            # 명시적 명령을 다시 문서 검색이나 일반 조회로 분류하지 않는다.
+            # 장비 상세도 전용 권한과 결과 계약으로 한 번만 실행한다.
+            if operation_route is not None:
+                handle_operation(operation_route)
+            elif not handle_read_stage(operation_probe_request, "device_detail"):
+                reply("조회할 장비 한 대 또는 병원과 병실을 명확히 알려줘.")
             return
 
-        # read wrapper는 matcher만 Slack에서 판정하고 근거 조회는 API에
-        # 맡긴다. operation gate를 stage 사이에 그대로 둔다.
-        # 기존 대화 조회와 작업 명령은 자연어 읽기 단계에 전달하지 않는다.
-        natural_language_read_eligible = human_read and operation_route is None
-        request = build_company_assistant_request(
-            payload,
-            context_entries=get_context_entries(),
-            metadata=(
-                {"natural_language_read_eligible": True}
-                if natural_language_read_eligible
-                else None
-            ),
-        )
-        if conversation_memory is not None:
-            request = replace(request, memory_context=conversation_memory.context_for(payload))
+        # 기존 방식의 봇과 에이전트 비활성 환경에서만 단계별 우선순위를 적용한다.
+        operation_stage = routing.operation_stage(operation_probe_request) if operation_route else None
+        if operation_route and operation_stage == "pre_notion":
+            return handle_operation(operation_route)
 
-        def handle_read_stage(stage: str) -> bool:
-            # 미일치로 기존 단계를 계속하더라도 새 표식은 agent 요청에만 보낸다.
-            stage_request = (
-                replace(request, metadata={**request.metadata, "agent_route": AGENT_READ_ROUTE})
-                if stage == "agent" else request
-            )
-            result = remote_read_services[stage].answer(stage_request)
-            if result is None:
-                return False
-            _set_request_log_route(
-                payload,
-                assistant_slack_route_name(result.route),
-                handler_type="company_api",
-                route_mode="remote",
-            )
-            _merge_request_log_metadata(
-                payload,
-                assistantOutcome=result.outcome,
-                assistantFallbackReason=result.fallback_reason,
-                assistantUsedLlm=result.used_llm,
-            )
-            receipts: list[dict[str, Any]] = []
-            capture = result.memory_capture
-            delivery_reply = (
-                conversation_memory.delivery_reply(reply, capture, receipts)
-                if conversation_memory is not None and capture else reply
-            )
-            try:
-                slack.render_result(
-                    result,
-                    reply=delivery_reply,
-                    actor_id=user_id,
-                    client=client,
-                    logger=logger,
-                )
-            finally:
-                # 실패한 발송을 성공으로 꾸미지 않고 확인된 부분만 receipt에 남긴다.
-                if conversation_memory is not None and capture:
-                    conversation_memory.record_delivery(capture, receipts)
-            return True
-
-        # 장비 상세는 SSH 권한이 별도로 필요하다. 명시적 문서 검색, 도움말과
-        # 보고서 요청도 원래 계약으로 보내고 일반 질문만 도구 선택에 맡긴다.
-        if (
-            agent_first
-            and natural_language_read_eligible
-            and not is_usage_help_question(question)
-            and not _looks_like_company_notion_search(question)
-            and match_weekly_recordings_summary_route(request) is None
-            and match_device_detail_route(request) is None
-            and not needs_scoped_recording_analysis(request)
-            and handle_read_stage("agent")
-        ):
+        request = build_company_assistant_request(payload, context_entries=get_context_entries())
+        if handle_read_stage(request, "notion"):
             return
-        if handle_read_stage("notion"):
-            return
-        if handle_operation("device"):
-            return
+        if operation_route and operation_stage == "device":
+            return handle_operation(operation_route)
         for stage in ("device", "failure", "log", "structured"):
-            if handle_read_stage(stage):
+            if handle_read_stage(request, stage):
                 return
-        if handle_operation("barcode"):
-            return
-        if handle_read_stage("barcode"):
+        if operation_route and operation_stage == "barcode":
+            return handle_operation(operation_route)
+        if handle_read_stage(request, "barcode"):
             return
         if handle_diagnostic_probe():
             return
-        if handle_operation("knowledge"):
-            return
-        if handle_read_stage("knowledge"):
+        if operation_route and operation_stage == "knowledge" and operation_route != "device_diagnostic_followup":
+            return handle_operation(operation_route)
+        if handle_read_stage(request, "knowledge"):
             return
 
         reply(

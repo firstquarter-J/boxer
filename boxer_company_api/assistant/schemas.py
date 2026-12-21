@@ -812,6 +812,20 @@ class AssistantTurnInput(_StrictInputModel):
     @model_validator(mode="after")
     def _validate_memory_scope(self) -> "AssistantTurnInput":
         memory = self.memoryContext
+        # 일반 질문은 본인과 채널 식별값만 받는다. 기억 후보와 원문 검증은
+        # 질문을 해석하는 동안 전달하지 않고 대화가 선택된 뒤 API에서 준비한다.
+        if self.routeGroup == "question" and (
+            self.channel != "slack"
+            or self.scope is None or not self.scope.channelContextId
+            # 이전 단계에서 해석한 바코드, 장비, 후속 조건을 덧붙여 범위를 바꿀 수 없다.
+            or self.scope.model_fields_set != {"channelContextId"}
+            or (memory is not None and (
+                memory.triggerKind != "app_mention" or memory.retrievalId or memory.verifications
+                or memory.currentMessageText is not None or memory.currentMessageEditedAt is not None
+                or memory.currentMessagePermalink is not None
+            ))
+        ):
+            raise ValueError("question scope is inconsistent")
         if memory is not None and (
             self.channel != "slack"
             or memory.workspaceId != self.tenantId
@@ -910,6 +924,9 @@ class AssistantTurnInput(_StrictInputModel):
             # strict enum 검증을 통과한 실행 범위만 request guard에 알려
             # 선택되지 않은 stage의 외부 조회 가드가 오탐하지 않게 한다.
             metadata["route_group"] = self.routeGroup
+        if self.auditContext is not None:
+            # 작업 실행과 DM 전달 확인이 자정을 사이에 두어도 같은 슬랙 발화 시각을 쓴다.
+            metadata["message_id"] = self.auditContext.messageId
         if self.operationAction is not None:
             # 질문 원문과 분리된 typed action만 operation route가 읽는다.
             metadata["operation_action"] = self.operationAction.to_metadata()
