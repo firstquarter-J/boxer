@@ -14,7 +14,7 @@
 
 ## 설치
 
-저장소 루트에서 실행한다.
+[코어 설치 폴더](../README.md#빠른-시작)에서 실행한다.
 
 ```bash
 python -m pip install -e . -e ./boxer_adapter_slack
