@@ -7,6 +7,7 @@ build/
 .env.local
 .env.*
 !.env.example
+!/boxer_legacy/.env.company.example
 boxer-[0-9]*-*.json
 AGENTS.md
 .local/
@@ -23,6 +24,8 @@ data/boxer_base_access.json
 data/.boxer_base_access.json.*.tmp
 data/*-wal
 data/*-shm
-widget/node_modules/
-widget/dist/
-widget/*.tsbuildinfo
+/boxer_legacy/data/
+/boxer_legacy/output/
+/boxer_legacy/widget/node_modules/
+/boxer_legacy/widget/dist/
+/boxer_legacy/widget/*.tsbuildinfo

@@ -5,11 +5,15 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from boxer.core.paths import PROJECT_ROOT
 from boxer_adapter_web.conversations.handoff import HandoffPolicy
+from boxer_adapter_web.conversations.workflows import (
+    WorkflowCatalog,
+    load_workflow_config,
+)
 from boxer_adapter_web.transport.security import parse_bool
-from boxer_adapter_web.conversations.workflows import WorkflowCatalog, load_workflow_config
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_SOURCE_ROOT = Path(__file__).resolve().parents[1]
 
 
 @dataclass(slots=True)
@@ -65,8 +69,8 @@ def get_web_settings() -> WebSettings:
         port=int(os.getenv("BOXER_WEB_PORT", "").strip() or "8000"),
         secret_key=os.getenv("BOXER_WEB_SECRET_KEY", "boxer-web-dev-secret").strip()
         or "boxer-web-dev-secret",
-        # 예제 환경 파일의 빈 경로는 저장소 전체를 데이터나 문서 경로로 선택하지 않는다.
-        data_path=_resolve_path(os.getenv("BOXER_WEB_DATA_PATH", "").strip() or "data/web_chat.db"),
+        # 채팅 DB는 기존 상태와 함께 두고 예제와 관리자 빌드만 소스 폴더에서 찾는다.
+        data_path=_resolve_path(os.getenv("BOXER_WEB_DATA_PATH", "").strip() or "data/web_chat.db", PROJECT_ROOT),
         knowledge_source=os.getenv("BOXER_WEB_KNOWLEDGE_SOURCE", "markdown").strip().lower() or "markdown",
         markdown_root=_resolve_path(
             os.getenv("BOXER_WEB_MARKDOWN_ROOT", "").strip() or "examples/web_knowledge/markdown"
@@ -123,10 +127,10 @@ def get_web_settings() -> WebSettings:
     )
 
 
-def _resolve_path(raw_path: str) -> Path:
+def _resolve_path(raw_path: str, root: Path = _SOURCE_ROOT) -> Path:
     candidate = Path(raw_path).expanduser()
     if not candidate.is_absolute():
-        candidate = PROJECT_ROOT / candidate
+        candidate = root / candidate
     return candidate
 
 
