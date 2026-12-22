@@ -11,10 +11,10 @@ from pathlib import Path
 from threading import RLock
 from typing import Callable, Protocol, Sequence
 
+from boxer.core.paths import PROJECT_ROOT
 
 # 기본 권한 파일과 운영자가 지정한 상대 경로는 저장소 루트를 기준으로 해석한다.
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_STATE_PATH = str(_PROJECT_ROOT / "data" / "boxer_base_access.json")
+DEFAULT_STATE_PATH = str(PROJECT_ROOT / "data" / "boxer_base_access.json")
 _STATE_VERSION = 1
 _ORDERING_KEY_RE = re.compile(r"^\d{20}\.\d{6}$")
 _SLACK_TS_RE = re.compile(r"^(?P<seconds>\d{1,20})(?:\.(?P<fraction>\d{1,6}))?$")
@@ -120,7 +120,7 @@ def build_base_access_store(settings: BaseAccessSettings) -> LocalFileBaseAccess
     try:
         state_path = Path(raw_path).expanduser()
         if not state_path.is_absolute():
-            state_path = _PROJECT_ROOT / state_path
+            state_path = PROJECT_ROOT / state_path
         state_path = state_path.resolve(strict=False)
     except (OSError, RuntimeError, ValueError):
         raise ConfigurationError("기본 권한 상태 파일 경로가 올바르지 않아") from None
