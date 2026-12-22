@@ -27,6 +27,7 @@ jobs:
           sudo apt-get install -y ripgrep
 
       - name: Verify open core boundary
+        working-directory: boxer_legacy
         run: PYTHON_BIN=python ./scripts/verify_open_core_boundary.sh
 
   open-source-tests:
@@ -43,6 +44,7 @@ jobs:
           python-version: "3.11"
 
       - name: Build public-only checkout
+        working-directory: boxer_legacy
         run: |
           public_root="/tmp/boxer-public-checkout"
           rm -rf "${public_root}"
@@ -86,6 +88,9 @@ jobs:
   widget-build:
     name: Widget Build
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: boxer_legacy/widget
 
     steps:
       - name: Checkout
@@ -100,11 +105,9 @@ jobs:
         run: corepack enable
 
       - name: Install widget dependencies
-        working-directory: widget
         run: pnpm install --frozen-lockfile
 
       - name: Build widget
-        working-directory: widget
         run: pnpm build
 
   company-web-build:
@@ -112,7 +115,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: boxer_company_adapter_web/ui
+        working-directory: boxer_legacy/boxer_company_adapter_web/ui
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -124,6 +127,9 @@ jobs:
   company-tests:
     name: Company Tests
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: boxer_legacy
 
     steps:
       - name: Checkout

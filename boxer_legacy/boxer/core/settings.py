@@ -4,7 +4,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+from boxer.core.paths import PROJECT_ROOT
 
 
 def _env_flag(name: str) -> bool:

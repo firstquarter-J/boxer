@@ -4,7 +4,7 @@
 
 ## 설치와 빌드
 
-저장소 루트에서 실행한다.
+[코어 설치 폴더](../README.md#빠른-시작)에서 실행한다.
 
 ```bash
 pnpm --prefix widget install --frozen-lockfile

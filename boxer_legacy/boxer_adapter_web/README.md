@@ -12,7 +12,7 @@
 
 ## 설치와 실행
 
-저장소 루트에서 `python -m pip install -e . -e ./boxer_adapter_web`으로 설치한다. 웹 테스트를 실행할 때는 `./boxer_adapter_web[test]`을 사용한다. 관리자 화면 빌드, 첫 계정 생성과 로컬 실행은 [Web Chat Alpha](../README.md#web-chat-alpha)를 따른다.
+[코어 설치 폴더](../README.md#빠른-시작)에서 `python -m pip install -e . -e ./boxer_adapter_web`으로 설치한다. 웹 테스트를 실행할 때는 `./boxer_adapter_web[test]`을 사용한다. 관리자 화면 빌드, 첫 계정 생성과 로컬 실행은 [Web Chat Alpha](../README.md#web-chat-alpha)를 따른다.
 
 - 파이썬에서 앱을 조립하려면 `from boxer_adapter_web import create_web_app`을 사용한다.
 - `boxer-web-bootstrap-admin`은 관리자 계정을 생성하거나 같은 이메일의 기존 계정을 갱신한다.
