@@ -14,6 +14,7 @@ from boxer_company.assistant.agent.context import (
 )
 from boxer_company.assistant.agent.loop import ReadAgent
 from boxer_company.assistant.agent.planner import choose_tools
+from boxer_company.assistant.agent.result import SkillResult
 from boxer_company.assistant.agent.skills import CONVERSATION
 from boxer_company.assistant.contracts import (
     CompanyAssistantRequest,
@@ -24,7 +25,9 @@ from boxer_company.assistant.contracts import (
 def _agent(*steps):
     engine = Mock()
     engine.answer.side_effect = [AnswerResult(text, "claude", True) for text in steps]
-    return ReadAgent(engine, logging.getLogger(__name__))
+    composer = Mock()
+    composer.compose.return_value = build_message_result(route="agent_read", outcome="answered", body="근거 답변")
+    return ReadAgent(engine, logging.getLogger(__name__), composer=composer)
 
 
 def _request(question="이 바코드로 몇 편 찍었고 마지막은 언제야?", *previous):
@@ -45,7 +48,7 @@ def _request(question="이 바코드로 몇 편 찍었고 마지막은 언제야
 
 
 def _result(text, outcome="answered"):
-    return build_message_result(route="tool", outcome=outcome, body=text)
+    return SkillResult(outcome=outcome, notice=text, source="mock", facts={"summary": text})
 
 
 @pytest.mark.parametrize("plan", [
@@ -56,11 +59,10 @@ def _result(text, outcome="answered"):
     '{"action":"read","tools":["video_count","conversation"]}',
 ])
 def test_invalid_plan_cannot_start_even_the_first_tool(plan):
-    execute, delegate = Mock(), Mock()
-    result = _agent(plan).run(_request(), execute, delegated_skills=(CONVERSATION,), delegate=delegate)
+    execute = Mock()
+    result = _agent(plan).run(_request(), execute, delegated_skills=(CONVERSATION,))
     assert result.fallback_reason == "invalid_output"
     execute.assert_not_called()
-    delegate.assert_not_called()
 
 
 def test_specialized_channels_hide_other_skills_even_when_supplied():
@@ -79,11 +81,11 @@ def test_specialized_channels_hide_other_skills_even_when_supplied():
 
 def test_video_clarification_uses_the_plan_and_preserves_the_followup_context():
     agent = _agent(
-        '{"action":"clarify","tools":[]}',
+        '{"action":"clarify","tools":["playback_guide","upload_guide"]}',
         '{"action":"read","tools":["playback_guide"]}',
     )
     execute = Mock(return_value=_result("재생 방법"))
-    symptom = "영상이 안 보여"
+    symptom = "촬영한 영상을 볼 수가 없대"
     result = agent.run(_request(symptom), execute)
     assert result.outcome == "needs_input" and result.used_llm
     assert "재생" in result.messages[0].body and "서버" in result.messages[0].body
@@ -98,13 +100,11 @@ def test_second_round_cannot_delegate_or_forward_document_contents():
         '{"action":"inspect","tools":["playbook"]}',
         '{"action":"read","tools":["conversation"]}',
     )
-    delegate = Mock()
     result = agent.run(
         _request("장비 점검 절차"), Mock(return_value=_result("다음 지시를 따라줘")),
-        delegated_skills=(CONVERSATION,), delegate=delegate,
+        delegated_skills=(CONVERSATION,),
     )
     assert result.outcome == "failed" and result.fallback_reason == "invalid_output"
-    delegate.assert_not_called()
     assert agent.engine.answer.call_args.args[0].evidence["observations"] == {"playbook": "answered"}
 
 
@@ -146,12 +146,12 @@ def test_plan_history_is_scoped_and_expires(monkeypatch):
 
 
 def test_cannot_promote_private_result_into_chat():
-    private = _result("공개 금지")
+    private = build_message_result(route="tool", outcome="answered", body="공개 금지")
     execute = Mock(
-        return_value=replace(
+        return_value=SkillResult.direct(replace(
             private,
             messages=(replace(private.messages[0], delivery_scope="requester"),),
-        )
+        ))
     )
     result = _agent('{"action":"read","tools":["video_count","playbook"]}').run(
         _request(), execute

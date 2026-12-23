@@ -4,13 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
+from functools import partial
 
+from boxer_company.assistant.agent.result import SkillResult
 from boxer_company.assistant.agent.skills import (
     CONVERSATION,
     QUESTION_SKILLS,
     QuestionHandler,
     Skill,
 )
+from boxer_company.assistant.answer_composer import EvidenceAnswer
 from boxer_company.assistant.contracts import (
     AssistantOutcome,
     CompanyAssistantRequest,
@@ -39,7 +42,8 @@ def question_handlers(
             continue
         # 구버전 handle은 표현별 분류까지 수행한다. 직접 실행 함수가 없으면
         # 모델에 제공하지 않고 다른 라우트로 대체하지도 않는다.
-        handler = skill.handler or getattr(routes.get(skill.route_name), "answer_selected", None)
+        route = routes.get(skill.route_name)
+        handler = skill.handler or getattr(route, "read_selected", None) or getattr(route, "answer_selected", None)
         if callable(handler):
             handlers[skill] = handler
     return handlers
@@ -61,47 +65,48 @@ def question_message(
     )
 
 
-def answer_selected_question(
-    skill: Skill,
-    request: CompanyAssistantRequest,
-    handlers: dict[Skill, QuestionHandler],
-    conversation: Conversation,
-) -> CompanyAssistantResult:
-    """서버에서 허용한 이름으로만 실행하고 전용 응답을 모델에 다시 보내지 않는다."""
-    handler = handlers.get(skill)
-    if handler is None:
-        return question_message("이 기능은 사용할 수 없어.", reason="skill_unavailable", outcome="denied")
+def read_question(
+    skill: Skill, request: CompanyAssistantRequest, handler: QuestionHandler, conversation: Conversation,
+) -> SkillResult:
+    """권한으로 거른 실행기에서 근거를 조회한다. 모델 호출과 전용 표시 검증은 답변 단계에서 한다."""
     if skill == CONVERSATION:
         # 기억은 대화 선택 후에만 조회한다. 집계나 기간 안내가 있으면 모델 없이 끝낸다.
         prepared = conversation()
-        result = prepared if isinstance(prepared, CompanyAssistantResult) else handler(prepared, skill.name)
-    else:
-        result = handler(request, skill.name)
+        if isinstance(prepared, CompanyAssistantResult):
+            return SkillResult.direct(prepared)
+        return SkillResult(answer=partial(handler, prepared, skill.name))
 
-    if skill.name == "diagnostic_snapshot":
-        if result is None:
-            return question_message(
+    result = handler(request, skill.name)
+    if isinstance(result, EvidenceAnswer):
+        return SkillResult(answer=result)
+    if result is None:
+        if skill.name == "diagnostic_snapshot":
+            result = question_message(
                 "이 스레드에 저장된 진단 결과가 없어. 현재 연결 상태를 조회하려면 장비명을 알려줘.",
-                reason="diagnostic_snapshot_missing",
-                outcome="no_evidence",
+                reason="diagnostic_snapshot_missing", outcome="no_evidence",
             )
+        else:
+            result = question_message("조회할 대상과 필요한 정보를 조금 더 구체적으로 알려줘.")
+    return SkillResult.direct(result)
+
+
+def validate_response(result: CompanyAssistantResult, skill: Skill | None = None) -> CompanyAssistantResult:
+    """스킬의 직접 응답과 생성 답변에 같은 전달 정책을 적용한다. 주간 보고서만 파일을 허용한다."""
+    report = skill is not None and skill.route_name == "weekly_recordings_summary"
+    if (
+        result.operation_result is not None
+        or result.memory_capture is not None
+        or not result.has_conversation_messages
+        or (result.files and not report)
+    ):
+        return question_message(
+            "이 요청은 전용 경로에서 확인해야 해.", reason="unsafe_tool_result", outcome="denied"
+        )
+    if skill and skill.name == "diagnostic_snapshot":
         # 저장된 진단은 장비 작업 영수증 없이 단일 메시지로만 전달한다.
         if len(result.messages) != 1 or result.sources:
             return question_message(
                 "저장된 진단 결과를 표시할 수 없어.", reason="unsafe_tool_result", outcome="denied"
             )
-        result = replace(result, route=AGENT_READ_ROUTE)
-
-    if result is None:
-        return question_message("조회할 대상과 필요한 정보를 조금 더 구체적으로 알려줘.")
-    # 엑셀은 주간 보고서의 전용 직렬화 검증을 거쳐 요청자에게만 전달한다.
-    if (
-        result.operation_result is not None
-        or result.memory_capture is not None
-        or not result.has_conversation_messages
-        or (result.files and skill.route_name != "weekly_recordings_summary")
-    ):
-        return question_message(
-            "이 요청은 전용 경로에서 확인해야 해.", reason="unsafe_tool_result", outcome="denied"
-        )
+        return replace(result, route=AGENT_READ_ROUTE)
     return result

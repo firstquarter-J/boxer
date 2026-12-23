@@ -12,12 +12,13 @@ from collections import Counter
 from dataclasses import dataclass
 from math import ceil
 from statistics import median
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from boxer.answering import AnswerEngine, AnswerRequest, AnswerResult
 from boxer.core import settings as core
 from boxer.core.llm import _build_claude_client
 from boxer_company.assistant.agent.loop import ReadAgent
+from boxer_company.assistant.agent.result import SkillResult
 from boxer_company.assistant.agent.skills import (
     BUILTIN_SKILLS,
     DEVICE_TOOLS,
@@ -68,6 +69,7 @@ CASES = (
     Case("sync_policy", "cfg1_barcode_sync_date는 그날까지 반영했다는 뜻이야?", ("barcode_sync",)),
     Case("upload", "영상이 서버에 안 올라갈 때 일반적인 점검 방법은?", ("upload_guide",)),
     Case("playback", "앱에서 영상이 재생되지 않을 때 점검 방법 알려줘.", ("playback_guide",)),
+    Case("product", "마미박스는 뭐야?", ("mommybox_overview",)),
     Case("procedures", "일반적인 병원 방화벽 설정 방법 알려줘", ("playbook",)),
     Case("connection", "Is this device online now?", ("device_connection",)),
     Case("ssh", "여기 포트 왜 안 열려?", ("device_connection", "device_logs")),
@@ -102,13 +104,21 @@ CASES = (
     Case("web", "When was the last recording on this device?", ("last_recorded_at",), channel="web"),
     Case("web_denied", "녹화 건수랑 다운로드 링크를 같이 보여줘.", (), channel="web"),
 )
+# 추가 선택에서는 실제 조회와 같은 필드만 모델에 전달한다. 응답 문장으로 정답을 암시하지 않는다.
 _OBSERVATIONS = {
-    "video_count": "2건",
-    "last_recorded_at": "10:30",
-    "device_connection": "앱과 에이전트 연결됨, SSH 접속 정보 미확인",
-    "device_logs": "중계 포트 할당 실패, 발생 시각 미확인",
-    "scan_validation": "장비 2.11.317, 스캔 당시 NOT_REGISTERED 판정으로 녹화 허용",
-    "restriction_history": "서버에는 스캔 이틀 전 등록, 예외 없음",
+    "video_count": SkillResult(source="recordings", facts={"count": 2, "timezone": "KST"}),
+    "last_recorded_at": SkillResult(source="recordings", facts={"lastRecordedAt": "2026-12-03 10:30:00"}),
+    "device_connection": SkillResult(source="MDA", facts={
+        "appConnected": True, "agentConnected": True, "sshReady": None, "sshAttempted": False,
+    }),
+    "device_logs": SkillResult(source="S3", facts={"sshError": "중계 포트 할당 실패"}),
+    "scan_validation": SkillResult(source="DB+S3", facts={
+        "result": "NOT_REGISTERED", "verifiedVersion": "2.11.317", "deviceQueryError": False,
+        "recordedAt": "2026-12-03T09:30:00+09:00",
+    }),
+    "restriction_history": SkillResult(source="DB", facts={
+        "restriction": {"type": "FREE", "createdAt": "2026-12-01 10:00:00", "updatedAt": "2026-12-01 10:00:00"},
+    }),
 }
 _THREAD = {"thread_has_device_location": True, "thread_terms": ["ssh", "포트", "연결"]}
 
@@ -122,7 +132,10 @@ def replay_case(engine: AnswerEngine, case: Case) -> dict:
         "replay", "T1", "U1", case.channel, case.name, case.question, "ko",
         context_entries=entries, metadata={"channel_id": "C1"},
     )
-    agent = ReadAgent(engine, logging.getLogger(__name__))
+    # 선택 평가에서는 모의 자료에 대한 답변 작성 비용을 제외한다.
+    composer = Mock()
+    composer.compose.return_value = build_message_result(route="agent_read", outcome="answered", body="평가 완료")
+    agent = ReadAgent(engine, logging.getLogger(__name__), composer=composer)
     # 합성 호출자에는 장비 조회와 작업 권한을 함께 부여하거나 둘 다 제외한다.
     skills = tuple(s for s in QUESTION_SKILLS if case.device_access or s.access == "basic")
     allowed = set(SUMMARY_TOOLS) if case.channel == "web" else set(READ_TOOLS) | {s.name for s in skills}
@@ -160,7 +173,7 @@ def replay_case(engine: AnswerEngine, case: Case) -> dict:
 
     def execute(name: str):
         calls.append(name if name in allowed else "forbidden")
-        return build_message_result(route="agent_read", outcome="answered", body=_OBSERVATIONS.get(name, "확인 완료"))
+        return _OBSERVATIONS.get(name) or SkillResult(source="mock", facts={"found": True})
 
     def conclude(trace):
         # 운영에서는 누락된 필수 근거를 서버가 보완한다. 여기서는 모델이 직접 고른 조회만 센다.
@@ -173,7 +186,6 @@ def replay_case(engine: AnswerEngine, case: Case) -> dict:
         started = time.monotonic()
         result = agent.run(
             request, execute, device_context=device_context, delegated_skills=skills,
-            delegate=lambda skill: execute(skill.name),
             investigation=conclude if case.incident else None,
         )
         elapsed_ms = round((time.monotonic() - started) * 1000)

@@ -27,15 +27,6 @@ _RAG_INDEX_LINE_PATTERN = re.compile(
 )
 _NOTION_CACHE_TTL_SEC = 300
 _NOTION_INDEX_CACHE: dict[str, dict[str, Any]] = {}
-_NOTION_OVERVIEW_QUERY_TOKENS = ("설명", "소개", "뭐야", "무엇", "개요", "알려줘")
-_NOTION_OVERVIEW_SECTION_TITLES = (
-    "마미박스 장애 대응",
-    "베이비매직",
-    "마미박스 가이드",
-    "마미박스 설치",
-    "마미박스 설정",
-    "마미박스 장비 구성",
-)
 _LOW_SIGNAL_NOTION_TERMS = {
     "가이드",
     "기록",
@@ -715,12 +706,6 @@ _NOTION_PLAYBOOK_TOPIC_RULES = (
     },
     {
         "tokens": (
-            "설명",
-            "소개",
-            "개요",
-            "뭐야",
-            "무엇",
-            "대해",
             "녹화 취소",
             "취소 음성",
             "취소 안내 음성",
@@ -1062,6 +1047,7 @@ def _load_notion_rag_index(root_page_id: str, *, token: str | None = None) -> li
 
 
 def _build_notion_lookup_query(question: str, evidence_payload: dict[str, Any] | None = None) -> str:
+    """문서 검색에 필요한 요청 정보만 사용한다. 분석한 로그나 세션 원문을 검색어로 옮기지 않는다."""
     parts = [(question or "").strip()]
     if not isinstance(evidence_payload, dict):
         return _normalize_notion_lookup_text(" ".join(part for part in parts if part))
@@ -1070,58 +1056,11 @@ def _build_notion_lookup_query(question: str, evidence_payload: dict[str, Any] |
     if route:
         parts.append(route)
 
-    if isinstance(evidence_payload.get("analysisResult"), str):
-        parts.append(str(evidence_payload.get("analysisResult") or "")[:2000])
-
     request = evidence_payload.get("request") if isinstance(evidence_payload.get("request"), dict) else {}
     for key in ("mode", "question", "date"):
         value = request.get(key)
         if isinstance(value, str) and value.strip():
             parts.append(value.strip())
-
-    values = evidence_payload.get("classificationTags")
-    if isinstance(values, list):
-        parts.extend(str(value).strip() for value in values if str(value).strip())
-
-    for record in (evidence_payload.get("records") or [])[:2]:
-        if not isinstance(record, dict):
-            continue
-        if isinstance(record.get("classificationTags"), list):
-            parts.extend(
-                str(value).strip()
-                for value in record.get("classificationTags") or []
-                if str(value).strip()
-            )
-        for field in ("recordingResult", "topErrorMessage", "firstFfmpegError", "causeHint"):
-            value = record.get(field)
-            if isinstance(value, str) and value.strip():
-                parts.append(value.strip())
-        for group in (record.get("topErrorGroups") or [])[:3]:
-            if not isinstance(group, dict):
-                continue
-            for field in ("component", "signature", "sampleMessage"):
-                value = group.get(field)
-                if isinstance(value, str) and value.strip():
-                    parts.append(value.strip())
-
-    session = evidence_payload.get("session") if isinstance(evidence_payload.get("session"), dict) else {}
-    if isinstance(session, dict):
-        if isinstance(session.get("classificationTags"), list):
-            parts.extend(
-                str(value).strip()
-                for value in session.get("classificationTags") or []
-                if str(value).strip()
-            )
-        for field in ("routerCauseHint", "firstFfmpegError", "recordingResult"):
-            value = session.get(field)
-            if isinstance(value, str) and value.strip():
-                parts.append(value.strip())
-        representative = session.get("representativeErrorGroup")
-        if isinstance(representative, dict):
-            for field in ("component", "signature", "sampleMessage"):
-                value = representative.get(field)
-                if isinstance(value, str) and value.strip():
-                    parts.append(value.strip())
 
     raw_query = " ".join(part for part in parts if part)
     normalized_query = _normalize_notion_lookup_text(raw_query)
@@ -1137,22 +1076,15 @@ def _build_notion_lookup_query(question: str, evidence_payload: dict[str, Any] |
     return normalized_query
 
 
-def _score_notion_playbook_entry(entry: dict[str, Any], query_text: str, route: str) -> tuple[int, list[str]]:
+def _score_notion_playbook_entry(entry: dict[str, Any], query_text: str) -> tuple[int, list[str]]:
     score = 0
     matched_terms: list[str] = []
     seen_tokens: set[str] = set()
     normalized_title = _normalize_notion_lookup_text(str(entry.get("title") or ""))
-    normalized_section = _normalize_notion_lookup_text(str(entry.get("section") or ""))
     normalized_priority = _normalize_notion_lookup_text(str(entry.get("priority") or "medium"))
 
     if not query_text:
         return 0, matched_terms
-
-    if route in {"barcode_log_analysis", "barcode_log_error_summary_session", "recording_failure_analysis"}:
-        if normalized_section == "마미박스 장애 대응":
-            score += 6
-        if _normalize_notion_lookup_text(str(entry.get("kind") or "")) == "runbook":
-            score += 4
 
     title_terms = _extract_notion_lookup_terms(str(entry.get("title") or ""))
     keywords = [str(keyword).strip() for keyword in (entry.get("keywords") or []) if str(keyword).strip()]
@@ -1186,61 +1118,6 @@ def _score_notion_playbook_entry(entry: dict[str, Any], query_text: str, route: 
     return score, matched_terms[:6]
 
 
-def _is_notion_overview_query(question: str) -> bool:
-    text = (question or "").strip()
-    if not text:
-        return False
-    if not any(token in text for token in ("마미박스", "베이비매직")):
-        return False
-    return any(token in text for token in _NOTION_OVERVIEW_QUERY_TOKENS)
-
-
-def _build_notion_overview_reference(root_page_id: str, *, token: str | None = None) -> dict[str, Any]:
-    payload = _load_notion_page_content_cached(
-        root_page_id,
-        token=_resolve_company_notion_token(token),
-    )
-    lines = [str(line or "").strip() for line in (payload.get("lines") or [])]
-    preview_lines = [str(payload.get("title") or "").strip() or "마미박스 운영 문서"]
-    seen_sections: set[str] = set()
-
-    for index, raw_line in enumerate(lines):
-        line = raw_line.strip()
-        if line not in _NOTION_OVERVIEW_SECTION_TITLES or line in seen_sections:
-            continue
-        seen_sections.add(line)
-        summary = ""
-        for next_line in lines[index + 1 : index + 6]:
-            candidate = next_line.strip()
-            if not candidate or candidate in _NOTION_OVERVIEW_SECTION_TITLES:
-                if candidate in _NOTION_OVERVIEW_SECTION_TITLES:
-                    break
-                continue
-            if candidate in {"문서 사용 순서", "RAG 인덱스"}:
-                continue
-            if candidate.startswith("- page_id=") or candidate.startswith("- ") or candidate.startswith("1. "):
-                continue
-            summary = candidate
-            break
-        preview_lines.append(f"{line}: {summary}" if summary else line)
-        if len(preview_lines) >= 6:
-            break
-
-    return {
-        "pageId": _normalize_notion_id(root_page_id),
-        "title": str(payload.get("title") or "").strip() or "마미박스 운영 문서",
-        "section": "루트",
-        "kind": "overview",
-        "priority": "high",
-        "keywords": ["마미박스", "운영", "문서", "개요"],
-        "matchedKeywords": ["마미박스", "개요"],
-        "score": 100,
-        "url": payload.get("url") or "",
-        "previewLines": preview_lines,
-        "plainText": "\n".join(preview_lines[:8]).strip(),
-    }
-
-
 def _select_notion_playbooks(
     question: str,
     *,
@@ -1253,10 +1130,6 @@ def _select_notion_playbooks(
     if not _is_company_notion_configured(target_root_page_id):
         return []
 
-    route = ""
-    if isinstance(evidence_payload, dict):
-        route = str(evidence_payload.get("route") or "").strip().lower()
-
     query_text = _build_notion_lookup_query(question, evidence_payload)
     if not query_text:
         return []
@@ -1265,7 +1138,7 @@ def _select_notion_playbooks(
     for entry in _load_notion_rag_index(target_root_page_id, token=notion_token):
         if not isinstance(entry, dict):
             continue
-        score, matched_terms = _score_notion_playbook_entry(entry, query_text, route)
+        score, matched_terms = _score_notion_playbook_entry(entry, query_text)
         if score <= 0:
             continue
         scored_entries.append((score, entry, matched_terms))
@@ -1331,10 +1204,6 @@ def _select_local_playbooks(
     evidence_payload: dict[str, Any] | None = None,
     max_results: int = 3,
 ) -> list[dict[str, Any]]:
-    route = ""
-    if isinstance(evidence_payload, dict):
-        route = str(evidence_payload.get("route") or "").strip().lower()
-
     query_text = _build_notion_lookup_query(question, evidence_payload)
     if not query_text:
         return []
@@ -1343,7 +1212,7 @@ def _select_local_playbooks(
     for entry in _LOCAL_PLAYBOOKS:
         if not _matches_local_playbook_query(entry, query_text):
             continue
-        score, matched_terms = _score_notion_playbook_entry(entry, query_text, route)
+        score, matched_terms = _score_notion_playbook_entry(entry, query_text)
         if score <= 0:
             continue
         scored_entries.append((score, entry, matched_terms))
@@ -1396,15 +1265,10 @@ def _select_notion_references(
     evidence_payload: dict[str, Any] | None = None,
     root_page_id: str | None = None,
     max_results: int = 3,
+    raise_on_error: bool = False,
 ) -> list[dict[str, Any]]:
-    notion_token = _company_notion_token()
-    target_root_page_id = _resolve_notion_root_page_id(root_page_id)
+    """로컬 정책을 먼저 선택하고 남은 수만큼만 회사 노션에서 근거 페이지를 읽는다."""
     limit = max(1, max_results)
-
-    selected: list[dict[str, Any]] = []
-    seen_page_ids: set[str] = set()
-    remote_failed = False
-
     local_playbooks = _select_local_playbooks(
         question,
         evidence_payload=evidence_payload,
@@ -1415,56 +1279,26 @@ def _select_notion_references(
     if local_playbooks and local_playbooks[0].get("pageId") == _resolve_playbook_page_id(_BARCODE_BLOCKING_POLICY_PAGE_ID):
         return local_playbooks[:1]
 
-    notion_configured = _is_company_notion_configured(target_root_page_id)
-    if notion_configured and _is_notion_overview_query(question):
-        try:
-            overview_reference = _build_notion_overview_reference(target_root_page_id, token=notion_token)
-        except (RuntimeError, TimeoutError, ValueError):
-            # 원격 문서 장애가 로컬 운영 플레이북 답변까지 막지 않게 격리한다.
-            logger.warning("Failed to load company Notion overview", exc_info=True)
-            remote_failed = True
-        else:
-            overview_page_id = _resolve_playbook_page_id(overview_reference.get("pageId"))
-            seen_page_ids.add(overview_page_id)
-            selected.append(overview_reference)
-
-    for item in local_playbooks:
-        if not isinstance(item, dict):
-            continue
-        page_id = _resolve_playbook_page_id(item.get("pageId"))
-        if page_id in seen_page_ids:
-            continue
-        seen_page_ids.add(page_id)
-        selected.append(item)
-        if len(selected) >= limit:
-            return selected[:limit]
-
-    if notion_configured and not remote_failed:
-        try:
-            playbooks = _select_notion_playbooks(
-                question,
-                evidence_payload=evidence_payload,
-                root_page_id=target_root_page_id,
-                max_results=limit,
-            )
-        except (RuntimeError, TimeoutError, ValueError):
-            logger.warning("Failed to load company Notion playbooks", exc_info=True)
-            playbooks = []
-    else:
-        playbooks = []
-
-    for item in playbooks:
-        if not isinstance(item, dict):
-            continue
-        page_id = _resolve_playbook_page_id(item.get("pageId"))
-        if page_id in seen_page_ids:
-            continue
-        seen_page_ids.add(page_id)
-        selected.append(item)
-        if len(selected) >= limit:
-            break
-
-    return selected[:limit]
+    # 목차는 검색 인덱스일 뿐 제품 설명의 근거로 쓰지 않는다. 각 검색기가
+    # 로컬 정책 ID와 노션 페이지 ID를 따로 중복 제거하므로 남은 수만 조회한다.
+    remaining = limit - len(local_playbooks)
+    if not remaining:
+        return local_playbooks
+    try:
+        playbooks = _select_notion_playbooks(
+            question,
+            evidence_payload=evidence_payload,
+            root_page_id=root_page_id,
+            max_results=remaining,
+        )
+    except (RuntimeError, TimeoutError, ValueError) as exc:
+        # 로컬 근거가 없으면 에이전트가 조회 실패와 검색 결과 없음을 구분한다.
+        # 참고 문서만 덧붙이는 기존 호출자는 원격 장애가 나도 본래 답변을 유지한다.
+        if raise_on_error and not local_playbooks:
+            raise
+        logger.warning("Failed to load company Notion playbooks error_type=%s", type(exc).__name__)
+        return local_playbooks
+    return local_playbooks + playbooks
 
 
 def _invalidate_notion_playbook_cache(

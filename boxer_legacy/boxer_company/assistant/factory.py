@@ -310,8 +310,8 @@ def create_company_assistant_runtime(
     )
     natural_language_read_engine = None
     if natural_language_read_enabled:
-        # 해석만 짧은 응답 대기와 재시도 금지를 적용한다. 근거 답변은
-        # 기존 provider client의 시간 제한과 호출 정책을 공유한다.
+        # 공통 조회는 계획과 최종 설명 모두 같은 짧은 기한을 지키며 재시도하지 않는다.
+        # 계획 전용 모델 설정은 계획 요청에서만 사용하고 답변은 기본 모델을 쓴다.
         interpretation_client = (
             claude_client.with_options(
                 timeout=NATURAL_LANGUAGE_READ_TIMEOUT_SEC, max_retries=0
@@ -324,17 +324,19 @@ def create_company_assistant_runtime(
             provider_client=interpretation_client,
             logger=app_logger,
         )
+
+    def build_composer(engine: AnswerEngine) -> CompanyEvidenceAnswerComposer:
+        return CompanyEvidenceAnswerComposer(
+            CompanyEvidenceAnswerComposerDeps(
+                answer_engine=engine, synthesis_enabled=core_settings.LLM_SYNTHESIS_ENABLED,
+                provider_ready=provider_ready,
+            ),
+            logger=app_logger,
+        )
+
     read_agent = (
-        ReadAgent(natural_language_read_engine, app_logger)
+        ReadAgent(natural_language_read_engine, app_logger, composer=build_composer(natural_language_read_engine))
         if natural_language_read_engine is not None and company_settings.AGENT_ENABLED else None
-    )
-    operation_answer_composer = CompanyEvidenceAnswerComposer(
-        CompanyEvidenceAnswerComposerDeps(
-            answer_engine=answer_engine,
-            synthesis_enabled=core_settings.LLM_SYNTHESIS_ENABLED,
-            provider_ready=provider_ready,
-        ),
-        logger=app_logger,
     )
 
     load_snapshot = diagnostic_snapshot_loader or _question_diagnostic_snapshot
@@ -389,7 +391,7 @@ def create_company_assistant_runtime(
                     company_settings.THREAD_PLAYBOOK_LEARNING_MAX_THREAD_CHARS
                 ),
                 claude_client=claude_client,
-                answer_composer=operation_answer_composer,
+                answer_composer=build_composer(answer_engine),
                 timeout_message=timeout_message,
                 logger=app_logger,
                 device_health_alert_action_deps=(

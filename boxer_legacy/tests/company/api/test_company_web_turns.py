@@ -15,9 +15,7 @@ _SNAPSHOT = "a" * 32
 @pytest.fixture
 def web_session(records, runtime, monkeypatch, web_client):
     monkeypatch.setattr(core_settings, "DB_QUERY_ENABLED", True)
-    model = Mock(return_value=AnswerResult(
-        '{"action":"read","tools":["video_count","last_recorded_at"]}', "ollama", True,
-    ))
+    model = Mock()
     monkeypatch.setattr(runtime._deps.read_agent.engine, "answer", model)
     with web_client(assistant=runtime) as client:
         yield client, model
@@ -41,25 +39,43 @@ def _turn(client, question, *, sequence=1, actor="U1", device=None, **changes):
     )
 
 
+def test_web_deadline_stops_before_starting_a_model_call(web_session, records):
+    client, model = web_session
+    response = _turn(client, "81000000000 오늘 몇 건이야?", webContext={
+        "sequence": 1, "deadlineAt": (datetime.now(UTC) + timedelta(seconds=2)).isoformat(),
+    })
+    assert response.json()["outcome"] == "failed"
+    model.assert_not_called()
+    records[0].assert_not_called()
+
+
 def test_selected_device_followup_queries_a_new_day_in_korea(web_session, monkeypatch):
     client, model = web_session
+    today = datetime.now(web_read.KST).date()
+    model.side_effect = [
+        AnswerResult('{"action":"read","tools":["video_count","last_recorded_at"]}', "ollama", True),
+        AnswerResult(f"녹화 1건, 마지막 녹화는 {today} 10:20:31이에요.", "ollama", True),
+    ]
     load = Mock(side_effect=(
-        {"recordingCount": 1, "lastRecordedAt": "2026-12-16T10:20:31+09:00"},
+        {"recordingCount": 1, "lastRecordedAt": f"{today}T10:20:31+09:00"},
         {"recordingCount": 0, "lastRecordedAt": None},
+        OSError(),
     ))
     monkeypatch.setattr(web_read, "load_recording_summary", load)
     resolve = Mock(return_value={"deviceName": "MB2-X00001"})
     monkeypatch.setattr(client.app.state.device_dashboard, "resolve", resolve)
     first = _turn(client, "이 장비 오늘 몇 건이고 마지막은 언제야?", device=61)
     assert first.status_code == 200
-    assert first.json()["evidence"][0]["count"] == 1
-    assert "10:20:31" in first.json()["messages"][0]["body"]
+    evidence, = first.json()["evidence"]
+    assert evidence["count"] == 1 and evidence["deviceSeq"] == 61 and evidence["deviceName"] == "MB2-X00001"
+    assert "녹화 1건, 마지막 녹화는" in first.json()["messages"][0]["body"]
+    assert "MB2-X00001" not in str(model.call_args_list)
     second = _turn(client, "그럼 어제는?", device=61, sequence=2)
     assert second.status_code == 200
     assert second.json()["evidence"][0]["count"] == 0
+    assert second.json()["messages"][0]["body"].count("촬영 시도 여부") == 1
     assert not second.json()["usedLlm"]
-    today, yesterday = [call.args[1] for call in load.call_args_list]
-    assert today - yesterday == timedelta(days=1)
+    assert [call.args for call in load.call_args_list] == [([61], today), ([61], today - timedelta(days=1))]
     assert [call.args for call in resolve.call_args_list] == [
         ("T1", 61, _SNAPSHOT), ("T1", 61, None),
     ]
@@ -67,8 +83,12 @@ def test_selected_device_followup_queries_a_new_day_in_korea(web_session, monkey
     assert other_actor.json()["outcome"] == "needs_input"
     duplicate = _turn(client, "그럼 어제는?", device=61, sequence=2)
     assert duplicate.status_code == 409
-    assert load.call_count == 2
-    model.assert_called_once()
+    # DB 오류는 빈 집계로 표시하지 않고, 같은 요청의 두 번째 스킬도 재시도하지 않는다.
+    failed = _turn(client, "그럼 오늘은?", device=61, sequence=3).json()
+    assert failed["outcome"] == "failed" and not failed["evidence"]
+    assert load.call_count == 3
+    # 첫 질문의 계획과 답변 작성만 호출하고 날짜만 바꾼 후속 질문은 다시 조회만 한다.
+    assert model.call_count == 2
 
 
 def test_web_caller_uses_only_the_scoped_recording_tools(web_session, records):
@@ -87,7 +107,9 @@ def test_web_caller_uses_only_the_scoped_recording_tools(web_session, records):
         AnswerResult('{"action":"read","tools":["video_count","device_connection"]}', "ollama", True),
         AnswerResult('{"action":"inspect","tools":["video_count"]}', "ollama", True),
         AnswerResult('{"action":"read","tools":["last_recorded_at"]}', "ollama", True),
+        AnswerResult("녹화는 1건이며 마지막은 2026-12-03 09:40:31이에요.", "ollama", True),
         AnswerResult('{"action":"read","tools":["video_count"]}', "ollama", True),
+        AnswerResult("2026-12-03 녹화는 1건이에요.", "ollama", True),
     ]
     assert _turn(client, question, actor="U2", sequence=3).json()["outcome"] == "failed"
     records[0].assert_not_called()
@@ -97,9 +119,13 @@ def test_web_caller_uses_only_the_scoped_recording_tools(web_session, records):
     evidence, = permitted.json()["evidence"]
     assert evidence["count"] == 1
     assert evidence["lastRecordedAt"].endswith("09:40:31+09:00")
-    assert "09:40:31" in permitted.json()["messages"][0]["body"]
-    second = model.call_args.args[0]
-    assert "1건" in second.evidence["observations"]["video_count"]
+    assert "녹화는 1건이며 마지막은 2026-12-03 09:40:31" in permitted.json()["messages"][0]["body"]
+    second = model.call_args_list[2].args[0]
+    observation = second.evidence["observations"]["video_count"]
+    assert observation["source"] == "recordings" and observation["facts"]["count"] == 1
+    final = model.call_args.args[0].evidence
+    assert final["video_count"] == observation
+    assert final["last_recorded_at"]["facts"]["lastRecordedAt"] == "2026-12-03 09:40:31"
     assert "81000000000" not in str(model.call_args_list)
     records[0].assert_called_once()
 

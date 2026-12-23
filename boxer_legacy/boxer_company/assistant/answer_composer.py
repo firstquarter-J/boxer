@@ -1,19 +1,19 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import logging
-from typing import Any, Callable
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
 
 from boxer.answering import AnswerEngine, AnswerRequest, EvidenceTransform
 from boxer_company.assistant.commonmark import slack_mrkdwn_to_commonmark
 from boxer_company.assistant.contracts import (
-    build_message_result,
     AssistantOutcome,
     CompanyAssistantRequest,
     CompanyAssistantResult,
     SourceReference,
+    build_message_result,
 )
-
 
 AnswerValidator = Callable[[str], bool]
 ProviderReady = Callable[[], bool]
@@ -250,10 +250,34 @@ class CompanyEvidenceAnswerComposer:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class EvidenceAnswer:
+    """출처와 정책이 정해진 한 건의 조회를 공통 답변 단계로 넘긴다.
+
+    전용 자료는 다른 도구의 근거나 추가 조사 문맥으로 합치지 않는다.
+    finish는 모델 출력에 도메인별 검증이나 출처 표시가 더 필요할 때만 사용한다.
+    """
+
+    composer: CompanyEvidenceAnswerComposer
+    request: CompanyAssistantRequest
+    evidence: Any
+    policy: CompanyEvidenceAnswerPolicy
+    sources: tuple[SourceReference, ...] = ()
+    finish: Callable[[CompanyAssistantResult], CompanyAssistantResult] | None = None
+
+    def resolve(self) -> CompanyAssistantResult:
+        """조회나 재시도 없이 확보한 근거에 한 번만 답변 정책을 적용한다."""
+        response = self.composer.compose(
+            self.request, evidence=self.evidence, policy=self.policy, sources=self.sources,
+        )
+        return self.finish(response) if self.finish else response
+
+
 __all__ = [
     "AnswerValidator",
     "CompanyEvidenceAnswerComposer",
     "CompanyEvidenceAnswerComposerDeps",
     "CompanyEvidenceAnswerPolicy",
+    "EvidenceAnswer",
     "ProviderReady",
 ]

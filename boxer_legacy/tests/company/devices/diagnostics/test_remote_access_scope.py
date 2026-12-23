@@ -9,6 +9,7 @@ from boxer_company.assistant.answer_composer import (
     CompanyEvidenceAnswerComposerDeps,
 )
 from boxer_company.assistant.contracts import CompanyAssistantRequest
+from boxer_company.devices.diagnostics import analysis
 from boxer_company.devices.diagnostics import remote_access_scope as scope
 from boxer_company.devices.diagnostics.agent import DeviceReads
 from boxer_company.devices.diagnostics.followup_route import (
@@ -72,17 +73,24 @@ def test_historical_question_never_reads_current_device_or_today_logs(cursor):
     reads.get_s3_client.assert_not_called()
 
 
-def test_snapshot_scope_and_answer_are_bound_to_one_captured_device():
-    snapshot = {"request": {"deviceName": "MB2-X00001", "question": "이전 작성자의 요청"}}
-    load = Mock(return_value=snapshot)
+@pytest.fixture
+def snapshot_route():
+    load = Mock()
     engine = Mock(provider="claude")
-    engine.answer.return_value = AnswerResult("MB2-X00002 재시작", "claude", True)
     route = DeviceDiagnosticFollowupAssistantRoute(DeviceDiagnosticFollowupRouteDeps(
         answer_composer=CompanyEvidenceAnswerComposer(CompanyEvidenceAnswerComposerDeps(
             answer_engine=engine, synthesis_enabled=True, provider_ready=lambda: True,
         )),
         load_snapshot=load,
     ))
+    return route, load, engine
+
+
+def test_snapshot_scope_and_answer_are_bound_to_one_captured_device(snapshot_route):
+    route, load, engine = snapshot_route
+    snapshot = {"request": {"deviceName": "MB2-X00001", "question": "이전 작성자의 요청"}}
+    load.return_value = snapshot
+    engine.answer.return_value = AnswerResult("MB2-X00002 재시작", "claude", True)
     request = replace(_REQUEST, metadata={"route_group": "question"})
     # 원글의 위치로 수집 당시의 누락된 위치를 채우지 않는다.
     scoped = replace(request, question="예시병원 2진료실 지난 진단 결과는?")
@@ -103,6 +111,30 @@ def test_snapshot_scope_and_answer_are_bound_to_one_captured_device():
     # 저장 결과가 없으면 구버전의 다음 지식 조회를 막지 않는다.
     load.return_value = None
     assert route.handle(multiple) is None
+
+
+def test_saved_log_text_never_reaches_the_model_or_timeout_reply(snapshot_route):
+    route, load, engine = snapshot_route
+    # 첫 진단과 추가 진단 양쪽에 명령 출력과 오류 로그가 저장된다. 기본 답변은 추가 진단을 우선한다.
+    reading = {
+        "ssh": {"ready": True, "host": "internal.invalid"},
+        "checks": {"kernel_oom": {"output": "OOM error token=synthetic_marker host=internal.invalid"}},
+    }
+    reading["summary"] = analysis._build_device_diagnostic_summary(reading)
+    load.return_value = {
+        "request": {"deviceName": "MB2-X00001"}, **reading,
+        "followupLiveCheck": {**reading, "performed": True, "commandKeys": ["kernel_oom"]},
+    }
+    engine.answer.return_value = AnswerResult("", "claude", False, "timeout")
+    pending = route.read_selected(replace(_REQUEST, question="저장된 진단 결과는?"), "diagnostic_snapshot")
+    engine.answer.assert_not_called()
+    result = pending.resolve()
+    evidence = engine.answer.call_args.args[0].evidence
+    body = result.messages[0].body
+    assert result.fallback_reason == "timeout" and "MB2-X00001" in body and "MB2-X00001" not in str(evidence)
+    assert "OOM" in body and "OOM" in str(evidence["summary"])
+    assert all(value not in str(evidence) + body for value in ("internal.invalid", "synthetic_marker"))
+    assert "synthetic_marker" in reading["summary"]["interestingLogLines"][0]["line"]
 
 
 @pytest.mark.parametrize("question", [

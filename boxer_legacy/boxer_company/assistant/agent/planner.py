@@ -27,7 +27,7 @@ _INSTRUCTIONS = """현재 질문에 필요한 스킬을 고르고 action과 tool
 [바코드]와 [장비]는 가린 값이다. 대상과 인자는 서버가 원문에서 검증하므로 생성하지 않는다.
 read는 필요한 도구를 지금 알 수 있을 때 쓴다. 복합 질문도 서로 독립적인 조회는 한 번에 모두 고르고 종료한다.
 inspect는 첫 결과에 따라 다음에 필요한 도구가 달라질 때만 쓴다. 이미 필요한 도구를 모두 골랐다면 read다.
-두 경우 모두 이번 observations에 없는 도구 이름을 1~3개 고른다. 다른 action은 tools를 빈 배열로 반환한다.
+두 경우 모두 이번 observations에 없는 도구 이름을 1~3개 고른다. 그 밖의 action은 별도 안내가 없으면 tools를 빈 배열로 반환한다.
 finish는 관측값이 있고 더 확인할 필요가 없을 때, clarify는 질문의 의미가 모호할 때만 쓴다. 대상 누락은 서버가 묻는다.
 직접 접속, 명령, 변경, 개인정보 조회나 제공된 스킬로 해결할 수 없는 요청은 unhandled다.
 """
@@ -36,7 +36,7 @@ _GENERAL = """video_count는 특정 바코드의 녹화 건수다. 같은 바코
 박서 명령 사용법은 usage_help, 현장 복구 절차는 playbook, 실행이나 취소 지시만 있으면 unhandled다.
 인용하거나 제외한 작업은 선택하지 않는다. 특히 로그의 시간 순서와 오류만 요청한 경우를 구분한다.
 작업이 실패한 이유는 조회 가능한 근거로 조사한다. 원인을 모른다는 이유로 playbook을 추가하지 않는다.
-영상이 보이지 않는다는 증상만으로 업로드와 재생을 구분할 수 없으면 clarify한다.
+영상이 보이지 않는다는 증상만으로 업로드와 재생을 구분할 수 없으면 clarify하고 tools에 upload_guide와 playback_guide를 넣는다. 이때는 둘 다 실행하지 않는다.
 앞서 이 증상을 말한 뒤 업로드인지 재생인지 답한 경우에는 해당 가이드를 고른다.
 """
 _DEVICE_READS = """스레드의 위치 유무와 기술 용어는 현재 질문에서 생략한 대상을 이해하기 위한 단서다.
@@ -59,7 +59,7 @@ _DELEGATED = """아래 스킬은 전용 응답을 반환한다. 첫 단계에서
 class Plan:
     action: str
     tools: tuple[str, ...]
-    delegated: Skill | None = None
+    clarification: str | None = None
 
 
 def available_tools(
@@ -74,7 +74,7 @@ def available_tools(
 
 
 def choose_tools(
-    engine: AnswerEngine, *, incident: bool, context: dict, observations: dict[str, str],
+    engine: AnswerEngine, *, incident: bool, context: dict, observations: dict[str, object],
     recordings_only: bool = False, allow_device_reads: bool = False,
     delegated_skills: tuple[Skill, ...] = (), usage: dict[str, int] | None = None,
 ) -> Plan:
@@ -140,9 +140,15 @@ def choose_tools(
             for name in tools
         )
         or len(set(tools)) != len(tools)
-        or bool(tools) != (action in ("read", "inspect"))
+        or (action != "clarify" and bool(tools) != (action in ("read", "inspect")))
         or (action == "finish" and not observations)
         or (any(name in delegated for name in tools) and (action != "read" or len(tools) != 1))
     ):
         raise NaturalLanguageReadError("invalid_output", detail="invalid_tool_call")
-    return Plan(action, tuple(tools), delegated.get(tools[0]) if tools else None)
+    if action == "clarify" and tools:
+        # 명확하지 않은 후보는 실행 목록에 포함하지 않는다. 질문에는 서버가 승인한 선택지만 표시한다.
+        choices = [BUILTIN_SKILLS[name].clarification for name in tools]
+        if len(choices) != 2 or not all(choices):
+            raise NaturalLanguageReadError("invalid_output", detail="invalid_clarification")
+        return Plan(action, (), f"{choices[0]}와 {choices[1]} 중 어느 쪽이야?")
+    return Plan(action, tuple(tools))

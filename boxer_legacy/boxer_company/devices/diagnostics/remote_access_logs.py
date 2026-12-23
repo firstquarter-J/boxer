@@ -7,7 +7,7 @@ from typing import Any
 from botocore.exceptions import BotoCoreError, ClientError
 
 from boxer.core import settings
-from boxer_company.assistant.contracts import AssistantOutcome
+from boxer_company.assistant.agent.result import SkillResult
 from boxer_company.config import settings as cs
 from boxer_company.devices.diagnostics.led_log import _line_timestamp
 from boxer_company.integrations.s3 import _fetch_s3_device_log_lines
@@ -49,9 +49,11 @@ def _saved_ssh_error(message: str) -> str:
     return "미확인"
 
 
-def _summarize_lines(lines: list[str], day: str) -> str:
+def _summarize_lines(lines: list[str], day: str) -> dict[str, object]:
     """장비에 기록된 시각을 그대로 쓰고 앱 소켓과 SSH의 관측 결과를 구분한다."""
-    last_time = ssh = socket_error = socket_connected = ""
+    last_time = None
+    ssh_time = ssh_error = None
+    socket_error_time = socket_error = socket_connected = None
     # 일별 파일은 시간순으로 추가된다. 뒷부분부터 찾아 반복되는 설정을 매번 해석하지 않는다.
     for line in reversed(lines):
         stamp = _line_timestamp(line)
@@ -64,50 +66,68 @@ def _summarize_lines(lines: list[str], day: str) -> str:
         message = line[len(stamp) + len(" [Endpoint] "):]
         # 에이전트가 공유 DB에 저장한 이전 SSH 오류일 수 있다. 앱이 설정을 기록한
         # 시각은 장애 발생 시각이 아니며 이후 빈 값으로 갱신된 오류는 인용하지 않는다.
-        if not ssh and message.startswith("info: All Configs: ") and '"SSH_ERROR"' in message:
-            error = _saved_ssh_error(message)
-            if error not in {"없음", "미확인"}:
-                error += ", 발생 시각 미확인"
-            ssh = f"{time} 설정에 기록된 SSH 오류({error})"
+        if not ssh_time and message.startswith("info: All Configs: ") and '"SSH_ERROR"' in message:
+            ssh_time = time
+            ssh_error = _saved_ssh_error(message)
         elif not socket_error and message.startswith("warn: Socket Disconnect"):
-            reason = " (ping 시간 초과)" if "ping timeout" in message else ""
-            socket_error = f"{time} 앱 소켓 끊김{reason}"
+            socket_error_time = time
+            socket_error = "끊김 (ping 시간 초과)" if "ping timeout" in message else "끊김"
         elif not socket_error and message.startswith((
             "error: Socket Connection Error", "error: Socket reconnection error",
         )):
-            socket_error = f"{time} 앱 소켓 연결 오류"
+            socket_error_time = time
+            socket_error = "연결 오류"
         elif not socket_error and not socket_connected and message.startswith((
             "info: Socket Connected", "info: Socket reconnected successfully",
         )):
-            socket_connected = f"{time} 앱 소켓 연결"
-        if ssh and socket_error:
+            # 가장 최근 오류보다 뒤에 기록된 연결만 복구 근거가 될 수 있다.
+            socket_connected = time
+        if ssh_time and socket_error:
             break
 
     if not last_time:
-        return f"{day} 장비 로그 시각 미확인"
-    events = ", ".join(item for item in (ssh, socket_error, socket_connected) if item)
-    return f"{day} 장비 시각 {last_time}까지, {events or 'SSH와 앱 소켓 관련 기록 없음'}"
+        return {}
+    return {
+        "day": day,
+        "lastLogTime": last_time,
+        "sshSnapshotTime": ssh_time,
+        "sshError": ssh_error,
+        "socketErrorTime": socket_error_time,
+        "socketError": socket_error,
+        "socketConnectedTime": socket_connected,
+    }
 
 
 def summarize_remote_access_logs(
     device_name: str, get_s3_client: Callable[[], Any], *, day: str,
-) -> tuple[AssistantOutcome, str]:
+) -> SkillResult:
     """대상 한 대의 현지 당일 로그만 읽는다. 조회 실패나 파일 부재를 성공한 조사로 기록하지 않는다."""
+    def failed(notice: str) -> SkillResult:
+        return SkillResult(
+            source="S3", label=device_name, outcome="failed", reason="device_logs_failed", notice=notice,
+        )
+
     if (
         not settings.S3_QUERY_ENABLED
         or not cs.S3_LOG_BUCKET
         or not cs.S3_DEVICE_NAME_PATTERN.fullmatch(device_name)
     ):
-        return "failed", "조회 설정 미확인"
+        return failed("조회 설정 미확인")
     # 설치 장비 조회 도중 자정을 넘겨도 서버에서 검증한 날짜의 파일을 읽는다.
     try:
         # 통신이 끊기기 직전의 근거가 파일 끝보다 앞에 있을 수 있어 당일 파일 하나만 전체 조회한다.
         log = _fetch_s3_device_log_lines(get_s3_client(), device_name, day, tail_only=False)
     except (BotoCoreError, ClientError, OSError, RuntimeError, ValueError):
         # 공급자 예외에 인증 정보와 요청 주소가 포함될 수 있어 원문을 전달하지 않는다.
-        return "failed", f"{day} 로그 미확인 (조회 실패)"
+        return failed(f"{day} 로그 미확인 (조회 실패)")
     if log.get("lookup_status") == "not_found_or_forbidden":
-        return "failed", f"{day} 로그 미확인 (파일 부재 또는 접근 제한)"
-    if not log["found"] or not log["lines"]:
-        return "no_evidence", f"{day} 로그 미수집"
-    return "answered", _summarize_lines(log["lines"], day)
+        return failed(f"{day} 로그 미확인 (파일 부재 또는 접근 제한)")
+    lines = log["lines"] if log["found"] else []
+    facts = _summarize_lines(lines, day)
+    if not facts:
+        # 날짜가 다른 행이나 시각이 손상된 행만 있으면 당일 장애 유무를 판단할 수 없다.
+        return SkillResult(
+            source="S3", label=device_name, outcome="no_evidence",
+            notice=f"{day} 장비 로그 시각 미확인" if lines else f"{day} 로그 미수집",
+        )
+    return SkillResult(source="S3", label=device_name, facts=facts)

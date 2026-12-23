@@ -18,6 +18,22 @@ def _notion_text_block(block_id: str, block_type: str, text: str) -> dict[str, o
 
 
 class NotionPlaybooksTests(unittest.TestCase):
+    def test_product_question_prefers_matching_page_over_index_and_process_guide(self) -> None:
+        # 같은 제품명이 포함돼도 질문의 말투만으로 다른 문서를 우선하지 않는다.
+        index = [
+            {"pageId": "b" * 32, "title": "마미박스 프로세스 순서"},
+            {"pageId": "c" * 32, "title": "마미박스"},
+        ]
+        with (
+            patch("boxer_company.knowledge.playbooks.cs.NOTION_TOKEN_COMPANY", "company"),
+            patch("boxer_company.knowledge.playbooks._load_notion_rag_index", return_value=index),
+            patch("boxer_company.knowledge.playbooks._load_notion_page_content_cached", return_value={}) as page,
+        ):
+            references = _select_notion_references("마미박스는 뭐야", root_page_id="a" * 32, max_results=1)
+
+        self.assertEqual([ref["title"] for ref in references], ["마미박스"])
+        page.assert_called_once_with("c" * 32, token="company")
+
     def test_company_notion_lookup_does_not_fallback_to_personal_settings(self) -> None:
         with (
             patch("boxer_company.knowledge.playbooks.cs.NOTION_TOKEN_COMPANY", ""),

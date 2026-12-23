@@ -10,27 +10,29 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from boxer.answering import AnswerEngine
+from boxer_company.assistant.agent.answer import compose_read_answer
 from boxer_company.assistant.agent.context import (
     InvestigationHistory,
     model_text,
     prior_messages,
 )
 from boxer_company.assistant.agent.planner import Plan, available_tools, choose_tools
+from boxer_company.assistant.agent.questions import validate_response
+from boxer_company.assistant.agent.result import SkillResult
 from boxer_company.assistant.agent.skills import (
     DEVICE_TOOLS,
     REQUIRED_INCIDENT_TOOLS,
     SUMMARY_TOOLS,
     Skill,
 )
+from boxer_company.assistant.answer_composer import CompanyEvidenceAnswerComposer
 from boxer_company.assistant.contracts import (
     CompanyAssistantRequest,
     CompanyAssistantResult,
     build_message_result,
 )
 from boxer_company.assistant.natural_language_read import (
-    _AMBIGUOUS_VIDEO,
     _CLARIFY_INTENT,
-    _CLARIFY_VIDEO,
     _FOLLOWUP_CUE,
     _FOLLOWUP_WORDS,
     _MAX_CONTEXT_MESSAGE_CHARS,
@@ -55,21 +57,19 @@ if TYPE_CHECKING:
 
 _MAX_ROUNDS = 3
 _MAX_TOOLS = 4
-_MAX_OBSERVATION_CHARS = 240
 # 외부 호출 중단/재시도는 각 provider가 담당한다. 남은 예산이 없으면 다음 호출을 시작하지 않는다.
 _TURN_SECONDS = 36
 _LOOKUP_FAILED = "조회 중 오류가 발생해 해당 근거를 확인하지 못했어."
-Tool = Callable[[str], CompanyAssistantResult | None]
+Tool = Callable[[str], SkillResult | None]
 
 
-def _observation(name: str, result: CompanyAssistantResult) -> str:
+def _observation(name: str, result: SkillResult) -> object:
     """추가 단계에 필요한 고정 형식의 집계와 상태만 전달한다. 문서, 목록, 원문 로그는 제외한다."""
     if result.outcome != "answered" or not (
         name in SUMMARY_TOOLS or name in DEVICE_TOOLS or name in REQUIRED_INCIDENT_TOOLS
     ):
         return result.outcome
-    text = model_text(result.messages[0].body)
-    return " ".join(text.split())[:_MAX_OBSERVATION_CHARS] or result.outcome
+    return result.evidence()
 
 
 def _can_share_previous(
@@ -77,8 +77,6 @@ def _can_share_previous(
 ) -> bool:
     # 스레드에는 관리 명령이나 개인 대화도 섞인다. 같은 작성자라는 이유만으로
     # 이전 발화를 전송하지 않는다. 대상 확인을 위한 맨 숫자와 날짜 응답도 허용한다.
-    if _AMBIGUOUS_VIDEO.fullmatch(previous):
-        return True
     if not (
         _REFERENCE_CUE.search(question)
         or _FOLLOWUP_CUE.search(question)
@@ -101,8 +99,10 @@ def _can_share_previous(
 class ReadTrace:
     started: float = field(default_factory=time.monotonic)
     rounds: int = 0
-    results: dict[str, CompanyAssistantResult] = field(default_factory=dict)
+    results: dict[str, SkillResult] = field(default_factory=dict)
     planning_ms: int = 0
+    answer_ms: int = 0
+    answer_status: str = "skipped"
     tool_ms: dict[str, int] = field(default_factory=dict)
     usage: dict[str, int] = field(default_factory=dict)
     failure: str | None = None
@@ -113,8 +113,8 @@ class ReadTrace:
         return _TURN_SECONDS - (time.monotonic() - self.started)
 
     @property
-    def observations(self) -> dict[str, str]:
-        # read로 끝나는 요청은 답변 가공과 마스킹을 다시 하지 않는다.
+    def observations(self) -> dict[str, object]:
+        # 추가 조회를 결정할 때만 만들고 최종 답변용 문서 발췌는 포함하지 않는다.
         return {name: _observation(name, result) for name, result in self.results.items()}
 
     @contextmanager
@@ -129,6 +129,15 @@ class ReadTrace:
             self.planning_ms += int((time.monotonic() - started) * 1000)
 
     @contextmanager
+    def measure_answer(self) -> Iterator[None]:
+        """최종 답변의 모델 호출은 조회 시간이나 계획 호출에 합산하지 않는다."""
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            self.answer_ms = int((time.monotonic() - started) * 1000)
+
+    @contextmanager
     def measure_tool(self, name: str) -> Iterator[None]:
         """내부 실행기가 같아도 모델이 고른 스킬별로 실패를 포함한 소요 시간을 남긴다."""
         started = time.monotonic()
@@ -137,7 +146,7 @@ class ReadTrace:
         finally:
             self.tool_ms[name] = int((time.monotonic() - started) * 1000)
 
-    def invoke(self, name: str, execute: Tool) -> CompanyAssistantResult | None:
+    def invoke(self, name: str, execute: Tool, *, single: bool = False) -> SkillResult | None:
         """첫 조회 결과를 저장한다. 호출 한도에 걸리면 실행과 결과 재사용을 모두 중단한다."""
         if name in self.results or len(self.results) >= _MAX_TOOLS or self.remaining <= 0:
             self.failure = "agent_limit"
@@ -149,35 +158,21 @@ class ReadTrace:
             # 도메인 provider 예외에는 SQL, 원문, 주소 등이 섞인다.
             result = None
         if result is None:
-            result = build_message_result(
-                route=name,
-                outcome="failed",
-                body=_LOOKUP_FAILED,
-                fallback_reason="tool_failed",
-            )
-        # 일반 대화에 requester DM, 링크 전달 권한이나 작업 영수증을 승격하지 않는다.
-        if (
-            result.files
-            or result.operation_result is not None
-            or result.memory_capture is not None
-            or not result.has_conversation_messages
-        ):
-            result = build_message_result(
-                route=name,
-                outcome="denied",
-                body="이 조회는 별도 확인이 필요해.",
-                fallback_reason="unsafe_tool_result",
-            )
+            result = SkillResult(outcome="failed", notice=_LOOKUP_FAILED, reason="tool_failed")
+        if not single and result.response is not None:
+            checked = validate_response(result.response)
+            if checked is not result.response:
+                result = SkillResult.direct(checked)
         self.results[name] = result
         return result
 
     def log(self, logger: logging.Logger, route: str) -> None:
-        # 실행시간은 도구별로 분리하고 사용량은 첫 단계와 추가 조사를 합산한다.
+        # 계획 토큰은 첫 단계와 추가 조사를 합산하고 최종 생성의 결과와 시간은 구분한다.
         # 질문, 식별자, 인자, 예외와 결과는 남기지 않는다. 미보고 토큰은 0과 구분한다.
         logger.info(
             "agent_read route=%s planning_calls=%d tools=%s failure=%s duration_ms=%d "
             "planning_ms=%d tool_calls=%d tool_ms=%s input_tokens=%s output_tokens=%s "
-            "cache_creation_input_tokens=%s cache_read_input_tokens=%s",
+            "cache_creation_input_tokens=%s cache_read_input_tokens=%s answer_status=%s answer_ms=%d",
             route,
             self.rounds,
             ",".join(self.tool_ms),
@@ -190,12 +185,17 @@ class ReadTrace:
             self.usage.get("output_tokens"),
             self.usage.get("cache_creation_input_tokens"),
             self.usage.get("cache_read_input_tokens"),
+            self.answer_status,
+            self.answer_ms,
         )
 
 
 class ReadAgent:
-    def __init__(self, engine: AnswerEngine, logger: logging.Logger) -> None:
+    def __init__(
+        self, engine: AnswerEngine, logger: logging.Logger, *, composer: CompanyEvidenceAnswerComposer,
+    ) -> None:
         self.engine = engine
+        self.composer = composer
         self.history = InvestigationHistory()
         self.logger = logger
 
@@ -239,7 +239,6 @@ class ReadAgent:
         device_context: dict | None = None,
         web: WebRecordingQuery | None = None,
         delegated_skills: tuple[Skill, ...] = (),
-        delegate: Callable[[Skill], CompanyAssistantResult] | None = None,
     ) -> CompanyAssistantResult | None:
         """일반 조회는 근거를 조합하고 첫 계획의 단독 위임은 서버 전용 검증기로 보낸다."""
         incident = investigation is not None
@@ -266,6 +265,7 @@ class ReadAgent:
         if request.channel != "slack" or incident:
             device_context = None
             delegated_skills = ()
+        exclusive = {skill.name: skill for skill in delegated_skills}
         if web is not None:
             if request.channel != "web" or incident:
                 raise ValueError("invalid_web_read_scope")
@@ -273,12 +273,13 @@ class ReadAgent:
         else:
             context = self._plan_context(request, question, incident=incident, device_context=device_context)
         trace = ReadTrace()
+        single = None
         try:
             for _ in range(_MAX_ROUNDS):
                 if trace.remaining < NATURAL_LANGUAGE_READ_TIMEOUT_SEC:
                     trace.failure = "agent_limit"
                     break
-                if web is not None and web.expired():
+                if web is not None and (web.expired() or (not web.resume_tools and not web.can_call_model())):
                     trace.failure = "timeout"
                     break
                 if web is not None and web.resume_tools:
@@ -295,22 +296,12 @@ class ReadAgent:
                                 observations=trace.observations,
                                 allow_device_reads=device_context is not None,
                                 recordings_only=request.channel == "web",
-                                delegated_skills=delegated_skills if delegate is not None else (),
+                                delegated_skills=delegated_skills,
                                 usage=trace.usage,
                             )
                     except NaturalLanguageReadError as exc:
                         trace.failure = exc.reason
                         break
-                if plan.delegated is not None:
-                    # 모델은 공개된 이름만 고른다. 서버가 원문과 권한을 재검증한 결과는
-                    # 일반 대화에 병합하거나 다음 모델 호출의 관측값으로 보내지 않는다.
-                    if delegate is None or trace.remaining <= 0:
-                        trace.failure = "agent_limit"
-                        break
-                    with trace.measure_tool(plan.delegated.name):
-                        # 스킬 선택 호출은 trace에 기록한다. 전용 응답의 used_llm은
-                        # 슬랙이 DB 조회와 모델 생성 본문을 구분하는 값이므로 유지한다.
-                        return delegate(plan.delegated)
                 if plan.action == "finish":
                     break
                 if plan.action in ("clarify", "unhandled"):
@@ -318,9 +309,7 @@ class ReadAgent:
                     # 성공 이력에 남기거나 조사에 필요한 추가 조회를 시작하지 않는다.
                     if plan.action == "unhandled" and not incident:
                         return None
-                    clarification = (
-                        _CLARIFY_VIDEO if _AMBIGUOUS_VIDEO.fullmatch(question) else _CLARIFY_INTENT
-                    )
+                    clarification = plan.clarification or _CLARIFY_INTENT
                     return build_message_result(
                         route=route,
                         outcome="needs_input",
@@ -342,20 +331,21 @@ class ReadAgent:
                 if "device_connection" in tools and "device_logs" in tools:
                     tools = tuple(sorted(tools, key=lambda name: name == "device_logs"))
                 for name in tools:
-                    result = trace.invoke(name, execute)
-                    if result is None:
+                    # 단독 실행이라는 제약은 계획 검증에서 확정됐다. 모든 스킬을
+                    # 같은 호출 예산, 실패 처리와 전달 범위 검증 아래 한 번만 실행한다.
+                    single = exclusive.get(name)
+                    result = trace.invoke(name, execute, single=single is not None)
+                    if result is None or single is not None:
                         break
                     # 앞 단계에서 로그를 읽었어도 뒤늦게 장비 불일치를 발견하면
                     # 이전 결과를 노출하지 않고 대상 확인 안내만 돌려준다.
-                    if result.outcome == "needs_input" and not incident and name not in DEVICE_TOOLS:
-                        return self._compose(trace)
                     if result.outcome in ("denied", "needs_input"):
                         return build_message_result(
                             route=route,
                             outcome=result.outcome,
                             used_llm=True,
-                            body=result.messages[0].body,
-                            fallback_reason=result.fallback_reason,
+                            body=result.notice or result.response.messages[0].body,
+                            fallback_reason=result.reason,
                         )
                 if trace.failure or plan.action == "read" or len(trace.results) == _MAX_TOOLS:
                     break
@@ -371,8 +361,16 @@ class ReadAgent:
                     body="질문을 해석하지 못했어. 잠시 후 다시 시도해줘.",
                     fallback_reason=trace.failure or "invalid_output",
                 )
-            result = investigation(trace) if investigation else self._compose(trace)
-            if result.outcome == "answered" and request.channel == "slack":
+            if investigation:
+                result = investigation(trace)
+            else:
+                # 날짜만 바꾼 웹 요청은 기존 집계 표시를 유지한다. 남은 시간 안에
+                # 끝낼 수 없는 호출이나 중단된 조사에서 새 모델 호출을 시작하지 않는다.
+                can_generate = not trace.failure and trace.remaining >= NATURAL_LANGUAGE_READ_TIMEOUT_SEC
+                if web is not None:
+                    can_generate = can_generate and not web.resume_tools and web.can_call_model()
+                result = compose_read_answer(request, trace, self.composer, can_generate=can_generate, single=single)
+            if result.outcome == "answered" and request.channel == "slack" and single is None:
                 self.history.remember(
                     request,
                     tuple(t for t, r in trace.results.items() if r.outcome == "answered"),
@@ -380,29 +378,3 @@ class ReadAgent:
             return result
         finally:
             trace.log(self.logger, route)
-
-    @staticmethod
-    def _compose(trace: ReadTrace) -> CompanyAssistantResult:
-        completed = any(r.outcome == "answered" for r in trace.results.values())
-        bodies = list(dict.fromkeys(m.body for r in trace.results.values() for m in r.messages))
-        if trace.failure:
-            bodies.append("추가 조사를 마치지 못해 지금까지 확인한 결과만 표시했어.")
-        # 각 도구의 원문 수치, 날짜, 출처를 유지한다. 모델이 다른 건의 값을 섞지 않게 한다.
-        # 여러 도구의 응답을 합쳐도 Slack 단일 메시지 계약(30,000자)을 넘지 않는다.
-        limit = 29_500 // len(bodies)
-        bodies = [body if len(body) <= limit else body[:limit] + "… (일부 생략)" for body in bodies]
-        first = next(iter(trace.results.values()))
-        outcome = "answered" if completed else first.outcome
-        if any(r.outcome == "needs_input" for r in trace.results.values()):
-            outcome = "needs_input"
-        return build_message_result(
-            route=AGENT_READ_ROUTE,
-            outcome=outcome,
-            body="\n\n".join(bodies),
-            used_llm=trace.model_succeeded,
-            fallback_reason=trace.failure
-            or next(
-                (r.fallback_reason for r in trace.results.values() if r.fallback_reason),
-                None,
-            ),
-        )

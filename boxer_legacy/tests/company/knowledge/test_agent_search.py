@@ -11,9 +11,13 @@ from boxer_company.knowledge.agent_search import search_operating_knowledge
 class AgentKnowledgeSearchTests(TestCase):
     def _answer(self, question: str, *, topic: str = "playbook") -> str:
         result = search_operating_knowledge(question, topic=topic)
-        self.assertEqual(result.route, "notion_playbook_qa")
         self.assertEqual(result.outcome, "answered")
-        return result.messages[0].body
+        if result.source == "implementation":
+            return "\n".join([*result.facts["statements"], *result.references])
+        self.assertEqual(result.source, "Notion")
+        return "\n".join(
+            line for doc in result.facts["documents"] for line in [doc["title"], *doc["excerpts"]]
+        )
 
     def setUp(self) -> None:
         self.enterContext(
@@ -69,8 +73,8 @@ class AgentKnowledgeSearchTests(TestCase):
                 "한국 cfg1_barcode_sync_date", topic="barcode_investigation"
             )
         self.assertEqual(result.outcome, "no_evidence")
-        self.assertEqual(result.fallback_reason, "unsupported_country")
-        text = result.messages[0].body
+        self.assertEqual(result.reason, "unsupported_country")
+        text = result.notice
         self.assertNotIn("v2.11.317", text)
         self.assertIn("근거가 없어", text)
         self.index.assert_not_called()
@@ -118,6 +122,17 @@ class AgentKnowledgeSearchTests(TestCase):
         text = self._answer("NOT_REGISTERED와 무관한 온도계 문서를 찾아줘")
         self.assertEqual(text, "온도계\n조치: 온도계 전원 확인")
 
+    def test_missing_references_differ_from_failed_search_and_local_evidence_survives(self) -> None:
+        question = "온도계 설치 방법"
+        self.assertEqual(search_operating_knowledge(question, topic="playbook").outcome, "no_evidence")
+        self.index.side_effect = TimeoutError()
+        failure = search_operating_knowledge(question, topic="playbook")
+        self.assertEqual((failure.outcome, failure.reason), ("failed", "retrieval_timeout"))
+        self.assertIn("마미박스 프로세스 순서", self._answer("마미박스 녹화 프로세스"))
+        with patch.object(playbooks.cs, "NOTION_TOKEN_COMPANY", ""):
+            unavailable = search_operating_knowledge(question, topic="playbook")
+        self.assertEqual((unavailable.outcome, unavailable.reason), ("failed", "notion_not_configured"))
+
     def test_unknown_topic_or_dump_request_cannot_trigger_search(self) -> None:
         for question, topic in (
             ("운영 문서", "https://example.invalid"),
@@ -126,6 +141,6 @@ class AgentKnowledgeSearchTests(TestCase):
             with self.subTest(question=question):
                 result = search_operating_knowledge(question, topic=topic)
                 self.assertEqual(result.outcome, "denied")
-                self.assertNotIn("v2.11.317", result.messages[0].body)
+                self.assertNotIn("v2.11.317", result.notice)
         self.index.assert_not_called()
         self.page.assert_not_called()

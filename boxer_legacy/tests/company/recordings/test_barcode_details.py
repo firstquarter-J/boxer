@@ -4,6 +4,12 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from boxer import AnswerResult
+from boxer_company.assistant.answer_composer import (
+    CompanyEvidenceAnswerComposer,
+    CompanyEvidenceAnswerComposerDeps,
+    EvidenceAnswer,
+)
 from boxer_company.assistant.contracts import CompanyAssistantRequest
 from boxer_company.recordings import barcode_query_route as queries
 from boxer_company.recordings.barcode_evidence_route import (
@@ -38,19 +44,40 @@ def test_unsupported_detail_scope_stops_before_lookup(tool, question, outcome):
 
 
 def test_evidence_requires_an_explicit_request_before_sharing_recordings():
-    loader = Mock(return_value={"summary": {"recordingCount": 1}})
-    composer = Mock()
+    row = {
+        "seq": 200, "deviceSeq": 61, "hospitalName": "테스트병원", "roomName": "2진료실",
+        "videoLength": 70, "streamingStatus": "AVAILABLE", "recordedAt": "2026-12-03T00:40:31",
+    }
+    loader = Mock(return_value={
+        "summary": {"recordingCount": 2, "barcode": "81000000000"}, "rows": [row], "limit": 1, "has_more": True,
+    })
+    engine = Mock(provider="claude")
+    engine.answer.return_value = AnswerResult("최근 영상 길이는 70초야.", "claude", True)
+    composer = CompanyEvidenceAnswerComposer(CompanyEvidenceAnswerComposerDeps(engine, True, lambda: True))
     route = BarcodeEvidenceFreeformAssistantRoute(BarcodeEvidenceFreeformRouteDeps(
         RequestScopedRecordingsContext("81000000000", loader), composer, lambda: True,
     ))
+
     # 모델이 잘못 선택해도 바코드만 언급한 일반 대화에서는 녹화 기록을 읽지 않는다.
     def ask(text):
         request = CompanyAssistantRequest("R", "T", "U", "slack", "S", f"81000000000 {text}", "ko")
-        return route.answer_selected(request, route.name)
+        return route.read_selected(request, route.name)
 
     assert ask("재밌는 이야기 해줘").outcome == "denied"
     loader.assert_not_called()
-    composer.compose.assert_not_called()
-    ask("녹화 기록을 근거로 촬영 간격을 설명해 줘")
+    answer = ask("녹화 기록을 근거로 영상 길이를 설명해 줘")
+    assert isinstance(answer, EvidenceAnswer)
     loader.assert_called_once_with("81000000000")
-    composer.compose.assert_called_once()
+    engine.answer.assert_not_called()
+    response = answer.resolve()
+    engine.answer.assert_called_once()
+    # 상세 목록에는 식별자가 있어도 답변 모델에는 분석용 필드와 실제 조회 범위만 전달한다.
+    model_request = engine.answer.call_args.args[0]
+    assert "81000000000" not in str(model_request) and "테스트병원" not in str(model_request)
+    evidence = model_request.evidence
+    assert evidence["recordingsSummary"]["recordingCount"] == 2 and evidence["recordingsHasMore"]
+    assert evidence["recordingsRows"] == [{
+        "recordedAt": row["recordedAt"], "createdAt": None, "videoLength": 70, "streamingStatus": "AVAILABLE",
+    }]
+    assert row["deviceSeq"] == 61
+    assert response.messages[0].body == "`81000000000`\n최근 영상 길이는 70초야."
