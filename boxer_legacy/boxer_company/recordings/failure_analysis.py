@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-from copy import deepcopy
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from boxer_company.config import settings as cs
-from boxer_company.config.deployment import get_deployment_profile
 from boxer.core.utils import _truncate_text
 from boxer_company.common.formatting import _display_value
+from boxer_company.config import settings as cs
+from boxer_company.config.deployment import get_deployment_profile
 
 _NETWORK_ERROR_HINTS = (
     "couldn't renew jwt",
@@ -33,8 +33,9 @@ _LEGACY_DEVICE_HINTS = (
     "legacy",
 )
 
+SESSION_CHOICE_LIMIT = 4
 _SESSION_LAST_HINTS = ("마지막 세션", "최근 세션", "최신 세션")
-_SESSION_FIRST_HINTS = ("첫 세션", "첫번째 세션", "첫 번째 세션", "세션 1", "1번째 세션", "1번 세션")
+_SESSION_FIRST_HINTS = ("첫 세션", "첫번째 세션", "첫 번째 세션")
 _SESSION_INDEX_PATTERNS = (
     re.compile(r"세션\s*([1-9]\d*)"),
     re.compile(r"([1-9]\d*)\s*번째\s*세션"),
@@ -302,10 +303,21 @@ def _record_has_suspect_post_stop_anomaly(record: dict[str, Any]) -> bool:
     return any(isinstance(item, dict) and str(item.get("severity") or "") == "suspect" for item in diagnostics)
 
 
+def _scoped_recording_count(record: dict[str, Any]) -> tuple[bool, int | None]:
+    """세션 기준인지와 판정에 사용할 영상 수를 반환한다. 날짜 전체 건수는 따로 보존한다."""
+    details = record.get("sessionDetails") or ()
+    if len(details) == 1:
+        # 같은 시각의 영상이 여럿이면 매칭 미확인이다. 확인한 0건과 구분한다.
+        detail = details[0]
+        count = None if detail.get("recordingsMatchAmbiguous") else detail.get("sessionRecordingsCount")
+        return True, count
+    return False, int(record.get("recordingsOnDateCount") or 0)
+
+
 def _classify_record(record: dict[str, Any]) -> list[str]:
     tags: set[str] = set()
     sessions = record.get("sessions") if isinstance(record.get("sessions"), dict) else {}
-    recordings_on_date_count = int(record.get("recordingsOnDateCount") or 0)
+    _, recording_count = _scoped_recording_count(record)
     canceled_count = int(sessions.get("canceledCount") or 0)
     stop_missing_count = int(sessions.get("stopMissingCount") or 0)
 
@@ -318,10 +330,8 @@ def _classify_record(record: dict[str, Any]) -> list[str]:
         and canceled_count <= 0
     ):
         tags.add("stop_missing")
-    if recordings_on_date_count <= 0:
-        tags.add("db_row_missing")
-    else:
-        tags.add("db_row_present")
+    if recording_count is not None:
+        tags.add("db_row_present" if recording_count > 0 else "db_row_missing")
 
     if _record_has_all_network_side_effect_errors(record):
         tags.add("status_network_error")
@@ -346,47 +356,6 @@ def _classify_record(record: dict[str, Any]) -> list[str]:
     return sorted(tags)
 
 
-def _extract_code_snippet(file_path: Path, patterns: list[str], *, context: int = 3, max_matches: int = 2) -> str | None:
-    try:
-        lines = file_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-    except Exception:
-        return None
-
-    lowered_patterns = [pattern.lower() for pattern in patterns if pattern]
-    if not lowered_patterns:
-        return None
-
-    matched_indexes: list[int] = []
-    for index, line in enumerate(lines):
-        lowered = line.lower()
-        if any(pattern in lowered for pattern in lowered_patterns):
-            matched_indexes.append(index)
-            if len(matched_indexes) >= max_matches:
-                break
-
-    if not matched_indexes:
-        return None
-
-    ranges: list[tuple[int, int]] = []
-    for index in matched_indexes:
-        start = max(0, index - context)
-        end = min(len(lines), index + context + 1)
-        if ranges and start <= ranges[-1][1]:
-            ranges[-1] = (ranges[-1][0], max(ranges[-1][1], end))
-        else:
-            ranges.append((start, end))
-
-    rendered: list[str] = []
-    for start, end in ranges:
-        for line_no in range(start, end):
-            rendered.append(f"L{line_no + 1}: {lines[line_no]}")
-        rendered.append("...")
-
-    if rendered and rendered[-1] == "...":
-        rendered.pop()
-    return _truncate_text("\n".join(rendered), 1400)
-
-
 def _resolve_snapshot_path(ref: str) -> Path | None:
     resolver = _SNAPSHOT_PATHS.get(ref)
     if resolver is None:
@@ -408,42 +377,28 @@ def _select_code_reference_ref(question: str) -> str:
     return "v2.11.300"
 
 
-def _build_code_evidence(selected_ref: str, tags: list[str]) -> list[dict[str, Any]]:
-    """로그에서 확인한 이상 징후와 지정 버전에 대응하는 코드만 근거로 첨부한다."""
-    items: list[dict[str, Any]] = []
-    seen: set[tuple[str, str]] = set()
+def _code_reference_topics(question: str, tags: Counter[str]) -> list[str]:
+    """해당 장비 버전의 코드에서 확인한 항목만 돌려준다. 경로와 코드 원문은 모델에 보내지 않는다."""
+    ref = _select_code_reference_ref(question)
+    base = _resolve_snapshot_path(ref)
+    if base is None:
+        return []
+
+    topics = []
+    seen = set()
     for tag in tags:
-        for target in _TAG_CODE_TARGETS.get(tag, []):
-            ref = str(target.get("ref") or "").strip()
-            rel_path = str(target.get("path") or "").strip()
-            if not ref or not rel_path:
+        for target in _TAG_CODE_TARGETS.get(tag, ()):
+            if target["ref"] != ref or target["path"] in seen:
                 continue
-            if ref != selected_ref:
+            try:
+                code = (base / target["path"]).read_text(encoding="utf-8", errors="ignore").lower()
+            except OSError:
+                # 참고 코드가 없어도 운영 기록 자체는 유효하다.
                 continue
-            key = (ref, rel_path)
-            if key in seen:
-                continue
-            base_path = _resolve_snapshot_path(ref)
-            if base_path is None:
-                continue
-            file_path = base_path / rel_path
-            if not file_path.exists() or not file_path.is_file():
-                continue
-            snippet = _extract_code_snippet(file_path, list(target.get("patterns") or []))
-            if not snippet:
-                continue
-            items.append(
-                {
-                    "ref": ref,
-                    "path": rel_path,
-                    "reason": str(target.get("reason") or "").strip(),
-                    "snippet": snippet,
-                }
-            )
-            seen.add(key)
-            if len(items) >= 6:
-                return items
-    return items
+            if any(pattern.lower() in code for pattern in target["patterns"]):
+                seen.add(target["path"])
+                topics.append(target["reason"])
+    return topics
 
 
 def _build_compact_record(record: dict[str, Any]) -> dict[str, Any]:
@@ -453,7 +408,6 @@ def _build_compact_record(record: dict[str, Any]) -> dict[str, Any]:
         "roomName": _display_value(record.get("roomName"), default="미확인"),
         "date": _display_value(record.get("date"), default="미확인"),
         "recordingsOnDateCount": int(record.get("recordingsOnDateCount") or 0),
-        "recordingsOnDateStatuses": record.get("recordingsOnDateStatuses") or [],
         "sessions": record.get("sessions") or {},
         "restartDetected": bool(record.get("restartDetected")),
         "restartEvents": record.get("restartEvents") or [],
@@ -504,15 +458,19 @@ def _build_session_candidates(records: list[dict[str, Any]]) -> list[dict[str, A
 
 
 def _clone_record_for_session(record: dict[str, Any], session_detail: dict[str, Any]) -> dict[str, Any]:
-    cloned = deepcopy(record)
+    """실패 원인 분석과 로그 상세 표시에서 동일한 세션의 상태와 오류를 판정한다."""
+    cloned = record.copy()
     normal_closed = bool(session_detail.get("normalClosed"))
     diagnostic = session_detail.get("sessionDiagnostic") if isinstance(session_detail.get("sessionDiagnostic"), dict) else {}
     cloned["sessions"] = {
         "sessionCount": 1,
         "normalCount": 1 if normal_closed else 0,
         "abnormalCount": 0 if normal_closed else 1,
+        "canceledCount": int(bool(session_detail.get("preRecordingStopDetected"))),
     }
     cloned["restartDetected"] = bool(session_detail.get("restartDetected"))
+    # 세션 선택 후에도 모션 감지 단계에서 취소한 기록을 종료 스캔 누락과 구분한다.
+    cloned["preRecordingStopDetected"] = bool(session_detail.get("preRecordingStopDetected"))
     cloned["restartEvents"] = []
     cloned["firstSessionStartTime"] = _display_value(session_detail.get("startTime"), default="미확인")
     cloned["lastSessionStopTime"] = _display_value(session_detail.get("stopTime"), default="미확인")
@@ -521,7 +479,7 @@ def _clone_record_for_session(record: dict[str, Any], session_detail: dict[str, 
     cloned["errorGroups"] = list(session_detail.get("errorGroups") or [])
     cloned["firstFfmpegError"] = dict(session_detail.get("firstFfmpegError") or {})
     cloned["sessionDiagnostics"] = [diagnostic] if diagnostic else []
-    cloned["sessionDetails"] = [deepcopy(session_detail)]
+    cloned["sessionDetails"] = [session_detail]
     cloned["classificationTags"] = _classify_record(cloned)
     return cloned
 
@@ -530,6 +488,7 @@ def _build_recording_failure_session_scope_request_message(
     barcode: str,
     request_date: str,
     records: list[dict[str, Any]],
+    location: str,
 ) -> str:
     lines = [
         "*녹화 실패 원인 분석*",
@@ -537,8 +496,13 @@ def _build_recording_failure_session_scope_request_message(
     ]
     if request_date:
         lines.append(f"• 날짜: `{request_date}`")
-    lines.append("• 세션이 여러 건이라 어떤 세션을 분석할지 지정해줘")
-    lines.append("• 예: `마지막 세션 녹화 실패 원인`, `세션 1 녹화 실패 원인`, `세션 2 원인 분석`")
+        lines.append("• 아래 목록에서 분석할 세션 번호 하나를 골라 바코드와 날짜를 함께 적어줘.")
+        prefix = " ".join(part for part in (barcode, request_date, location) if part)
+        lines.append(f"• 예시 `{prefix} 세션 1 녹화 실패 원인 분석`")
+    else:
+        # 여러 날을 한꺼번에 조회한 순번은 하루로 좁힌 뒤 달라질 수 있다.
+        lines.append("• 먼저 분석할 날짜 하루를 지정해줘. 같은 날 세션이 여러 개면 번호를 안내할게.")
+        lines.append(f"• 예시 `{barcode} YYYY-MM-DD 녹화 실패 원인 분석`")
 
     candidate_index = 1
     for record in records:
@@ -556,102 +520,63 @@ def _build_recording_failure_session_scope_request_message(
                 session_detail.get("videoStatus") or session_detail.get("recordingResult"),
                 default="미확인",
             )
+            label = f"세션 {candidate_index}" if request_date else _display_value(record.get("date"), default="날짜 미확인")
             lines.append(
-                f"- 세션 {candidate_index}: `{start_time}` ~ `{stop_time}` / `{device_name}` / `{hospital_name}` `{room_name}` / `{result_text}`"
+                f"- {label}: `{start_time}` ~ `{stop_time}` / `{device_name}` / `{hospital_name}` `{room_name}` / `{result_text}`"
             )
             candidate_index += 1
-            if candidate_index > 4:
+            if candidate_index > SESSION_CHOICE_LIMIT:
                 return "\n".join(lines)
     return "\n".join(lines)
 
 
 def _narrow_recording_failure_analysis_evidence(
     evidence_payload: dict[str, Any],
-    selector_text: str,
+    selector: tuple[str, int | None] | None,
+    *,
+    location: str,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    records = evidence_payload.get("records") if isinstance(evidence_payload, dict) else []
-    if not isinstance(records, list) or not records:
-        return evidence_payload, None
-
+    """서버가 이번에 조회한 목록 안에서만 선택한다. 잘못된 순번을 첫 세션으로 대체하지 않는다."""
+    records = evidence_payload["records"]
     candidates = _build_session_candidates(records)
-    if len(candidates) <= 1:
-        if len(candidates) == 1:
-            selected = candidates[0]
-            narrowed = deepcopy(evidence_payload)
-            narrowed["records"] = [
-                _clone_record_for_session(records[selected["recordIndex"]], selected["sessionDetail"])
-            ]
-            return narrowed, None
+    if not candidates:
+        if selector is not None:
+            return None, "지정한 세션을 찾지 못했어. 바코드와 날짜를 다시 확인해줘."
         return evidence_payload, None
 
-    selector = _extract_session_selector(selector_text)
+    # 구버전 직접 요청만 마지막 세션을 지정할 수 있다. 에이전트의 번호는 안내한 상한 안에 있다.
     if selector is None:
-        request = evidence_payload.get("request") if isinstance(evidence_payload, dict) else {}
+        index = 1 if len(candidates) == 1 else None
+    else:
+        mode, number = selector
+        index = len(candidates) if mode == "last" else number
+    if not index or not 1 <= index <= len(candidates):
+        request = evidence_payload["request"]
         return None, _build_recording_failure_session_scope_request_message(
-            _display_value((request or {}).get("barcode"), default=""),
-            _display_value((request or {}).get("date"), default=""),
+            _display_value(request.get("barcode"), default=""),
+            _display_value(request.get("date"), default=""),
             records,
+            location,
         )
 
-    mode, index = selector
-    selected_candidate: dict[str, Any] | None = None
-    if mode == "last":
-        selected_candidate = candidates[-1]
-    elif mode == "index" and index is not None and 1 <= index <= len(candidates):
-        selected_candidate = candidates[index - 1]
-
-    if selected_candidate is None:
-        request = evidence_payload.get("request") if isinstance(evidence_payload, dict) else {}
-        return None, _build_recording_failure_session_scope_request_message(
-            _display_value((request or {}).get("barcode"), default=""),
-            _display_value((request or {}).get("date"), default=""),
-            records,
-        )
-
-    narrowed = deepcopy(evidence_payload)
-    narrowed["records"] = [
-        _clone_record_for_session(records[selected_candidate["recordIndex"]], selected_candidate["sessionDetail"])
-    ]
-    request_payload = narrowed.get("request") if isinstance(narrowed.get("request"), dict) else {}
-    if request_payload is not None:
-        request_payload["selectedSessionHint"] = selector_text
-    return narrowed, None
+    selected = candidates[index - 1]
+    record = _clone_record_for_session(records[selected["recordIndex"]], selected["sessionDetail"])
+    return {**evidence_payload, "records": [record], "selectedSessionNumber": index if selector else None}, None
 
 
 def _build_recording_failure_analysis_evidence(
     *,
-    question: str,
     summary_payload: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    payload = summary_payload if isinstance(summary_payload, dict) else {}
-    request = payload.get("request") if isinstance(payload.get("request"), dict) else {}
-    summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else {}
-    raw_records = payload.get("records") if isinstance(payload.get("records"), list) else []
-
-    compact_records: list[dict[str, Any]] = []
-    tag_set: set[str] = set()
-    for record in raw_records[:4]:
-        if not isinstance(record, dict):
-            continue
-        compact_record = _build_compact_record(record)
-        compact_records.append(compact_record)
-        tag_set.update(compact_record.get("classificationTags") or [])
-
-    classification_tags = sorted(tag_set)
+    """세션 선택과 상세 표시용 자료다. 선택 전 전체 집계와 원문 질문은 복사하지 않는다."""
+    payload = summary_payload or {}
+    request = payload.get("request") or {}
     return {
-        "route": "recording_failure_analysis",
-        "source": "box_db+s3+mommybox_code",
-        "request": {
-            "question": question,
-            "barcode": request.get("barcode"),
-            "date": request.get("date"),
-            "dateRange": request.get("dateRange"),
-            "mode": request.get("mode"),
-        },
-        "summary": summary,
-        "records": compact_records,
-        "classificationTags": classification_tags,
-        "codeEvidence": _build_code_evidence(_select_code_reference_ref(question), classification_tags),
+        "request": {"barcode": request.get("barcode"), "date": request.get("date")},
+        "records": [
+            _build_compact_record(record)
+            for record in (payload.get("records") or [])[:SESSION_CHOICE_LIMIT] if isinstance(record, dict)
+        ],
     }
 
 
@@ -670,12 +595,14 @@ def _describe_end_state(record: dict[str, Any]) -> str:
 
 def _describe_recording_outcome(record: dict[str, Any]) -> str:
     tags = set(record.get("classificationTags") or [])
-    recordings_on_date_count = int(record.get("recordingsOnDateCount") or 0)
     if "restart_detected" in tags:
         return "정상 녹화 실패로 판단"
     if "pre_recording_stop" in tags:
         return "정상 녹화 실패로 판단"
-    if recordings_on_date_count <= 0 and (
+    _, recording_count = _scoped_recording_count(record)
+    if recording_count is None:
+        return "세션과 DB 영상의 일치 여부 확인 필요"
+    if recording_count == 0 and (
         "ffmpeg_error" in tags or "recording_stalled" in tags or "finish_anomaly" in tags
     ):
         return "녹화 & 업로드 실패로 판단"
@@ -685,13 +612,56 @@ def _describe_recording_outcome(record: dict[str, Any]) -> str:
         return "정상 녹화 실패 가능성 높음"
     if "ffmpeg_error" in tags:
         return "영상 손상 가능성 의심"
-    if "upload_network_error" in tags and recordings_on_date_count <= 0:
+    if "upload_network_error" in tags and recording_count == 0:
         return "영상 업로드 실패 가능성 높음"
-    if "status_network_error" in tags and recordings_on_date_count > 0:
+    if "status_network_error" in tags and recording_count > 0:
         return "정상 녹화로 판단 (통신 오류 별도)"
-    if recordings_on_date_count > 0:
+    if recording_count > 0:
         return "정상 녹화로 판단"
     return "추가 확인 필요"
+
+
+def log_analysis_facts(
+    payload: dict[str, Any] | None,
+    *,
+    failure_question: str | None = None,
+) -> dict[str, object]:
+    """서버가 확정한 범위의 건수와 진단 분류만 모은다. 원문, 식별자와 코드 조각은 보내지 않는다."""
+    records = (payload or {}).get("records")
+    if not records:
+        # 장비 매핑 누락, 로그 부재와 실제 조회 0건은 기존 안내에서 구분한다.
+        return {}
+
+    # 세션을 좁힌 뒤에도 원래 summary는 전체 조회 범위다. 선택된 기록에서 다시 집계한다.
+    totals: Counter[str] = Counter()
+    findings: Counter[str] = Counter()
+    for record in records:
+        sessions = record.get("sessions") or {}
+        totals["sessionCount"] += int(sessions.get("sessionCount") or 0)
+        totals["abnormalSessionCount"] += int(sessions.get("abnormalCount") or 0)
+        totals["scanEventCount"] += int(record.get("scanEventCount") or 0)
+        totals["errorLineCount"] += int(record.get("errorLineCount") or 0)
+        if record.get("validationBlock") or record.get("blockingContextCount"):
+            findings["validation_block"] += 1
+        elif sessions.get("sessionCount"):
+            # 로그 안의 자유 텍스트나 외부에서 전달된 태그를 신뢰하지 않는다.
+            findings.update(_classify_record(record))
+
+    facts: dict[str, object] = {**totals, "logCountByFinding": dict(findings)}
+    # 같은 날 다른 세션의 DB 행을 이 세션의 성공 근거로 해석하지 않도록
+    # 단일 로그, 단일 세션에서만 기존 서버 판정을 덧붙인다.
+    if len(records) == 1 and totals["sessionCount"] == 1:
+        record = records[0]
+        facts["recordingsOnDateCount"] = int(record.get("recordingsOnDateCount") or 0)
+        is_session, recording_count = _scoped_recording_count(record)
+        if is_session:
+            facts["sessionRecordingsCount"] = recording_count
+        facts["assessment"] = _describe_recording_outcome({**record, "classificationTags": list(findings)})
+    if payload and (number := payload.get("selectedSessionNumber")):
+        facts["selectedSessionNumber"] = int(number)
+    if failure_question and (topics := _code_reference_topics(failure_question, findings)):
+        facts["codeReferenceTopics"] = topics
+    return facts
 
 
 def _build_cause_line(record: dict[str, Any]) -> str:
@@ -700,7 +670,8 @@ def _build_cause_line(record: dict[str, Any]) -> str:
     top_component = _display_value(top_group.get("component"), default="미확인")
     top_signature = _display_value(top_group.get("signature"), default="미확인")
     top_count = int(top_group.get("count") or 0)
-    recordings_on_date_count = int(record.get("recordingsOnDateCount") or 0)
+    is_session, recording_count = _scoped_recording_count(record)
+    scope = "세션" if is_session else "날짜"
     has_stall = "recording_stalled" in tags
     has_ffmpeg_sigterm = "ffmpeg_sigterm" in tags
 
@@ -708,20 +679,22 @@ def _build_cause_line(record: dict[str, Any]) -> str:
         return "세션 중 장비 재시작이 확인돼 정상 녹화 실패로 판단해"
     if "pre_recording_stop" in tags:
         return "모션 감지 종료 전에 종료 스캔돼 본 녹화 시작 전 녹화 취소로 끝났어"
-    if recordings_on_date_count <= 0 and ("ffmpeg_error" in tags or has_stall or "finish_anomaly" in tags):
+    if recording_count is None:
+        return "녹화 시각만으로 이 세션의 DB 영상을 특정할 수 없어"
+    if recording_count == 0 and ("ffmpeg_error" in tags or has_stall or "finish_anomaly" in tags):
         if has_stall and "ffmpeg_error" in tags:
-            return "녹화 중 파일 증가율 저하(stall)와 ffmpeg 종료가 함께 확인됐고 날짜 기준 DB 영상 기록이 없어 녹화 & 업로드 실패로 판단해. 캡처보드 이상 또는 캡처보드 연결 불량을 우선 의심해"
+            return f"녹화 중 파일 증가율 저하(stall)와 ffmpeg 종료가 함께 확인됐고 {scope} 기준 DB 영상 기록이 없어 녹화 & 업로드 실패로 판단해. 캡처보드 이상 또는 캡처보드 연결 불량을 우선 의심해"
         if has_stall:
-            return "녹화 중 파일 증가율 저하(stall)가 반복됐고 날짜 기준 DB 영상 기록이 없어 녹화 & 업로드 실패로 판단해. 캡처보드 이상 또는 캡처보드 연결 불량을 우선 의심해"
+            return f"녹화 중 파일 증가율 저하(stall)가 반복됐고 {scope} 기준 DB 영상 기록이 없어 녹화 & 업로드 실패로 판단해. 캡처보드 이상 또는 캡처보드 연결 불량을 우선 의심해"
         if has_ffmpeg_sigterm:
-            return "ffmpeg가 SIGTERM으로 종료됐고 날짜 기준 DB 영상 기록이 없어 녹화 & 업로드 실패로 판단해"
-        return "ffmpeg 오류가 확인됐고 날짜 기준 DB 영상 기록이 없어 녹화 & 업로드 실패로 판단해"
+            return f"ffmpeg가 SIGTERM으로 종료됐고 {scope} 기준 DB 영상 기록이 없어 녹화 & 업로드 실패로 판단해"
+        return f"ffmpeg 오류가 확인됐고 {scope} 기준 DB 영상 기록이 없어 녹화 & 업로드 실패로 판단해"
     if "finish_anomaly" in tags:
         return "초기 ffmpeg 오류보다 종료 처리 지연과 종료 후 장치 오류가 더 뚜렷해서 실제 영상 손상 가능성이 높아"
     if "status_network_error" in tags and "ffmpeg_error" not in tags:
-        if recordings_on_date_count > 0:
-            return "JWT/상태 전송/업로드 통신 오류가 있었지만 날짜 기준 DB 영상 기록이 확인돼 녹화 실패 원인이라기보다 네트워크/DNS 통신 이상으로 봐야 해"
-        return "업로드/상태 전송 통신 오류가 반복됐고 날짜 기준 DB 영상 기록이 없어 업로드 실패 가능성을 의심해야 해"
+        if recording_count > 0:
+            return f"JWT/상태 전송/업로드 통신 오류가 있었지만 {scope} 기준 DB 영상 기록이 확인돼 녹화 실패 원인이라기보다 네트워크/DNS 통신 이상으로 봐야 해"
+        return f"업로드/상태 전송 통신 오류가 반복됐고 {scope} 기준 DB 영상 기록이 없어 업로드 실패 가능성을 의심해야 해"
     if "ffmpeg_timestamp_error" in tags:
         return "ffmpeg DTS/타임스탬프 이상이 확인돼 캡처보드 연결 불량 또는 캡처보드 고장을 우선 의심해"
     if has_ffmpeg_sigterm:
@@ -789,7 +762,11 @@ def _build_operational_evidence_lines(record: dict[str, Any]) -> list[str]:
         lines.append(f"- `{top_component}` `{top_signature}` `{top_count}회`")
 
     recordings_on_date_count = int(record.get("recordingsOnDateCount") or 0)
-    lines.append(f"- 날짜 기준 DB 영상 기록 `{recordings_on_date_count}개`")
+    evidence = f"- 날짜 기준 DB 영상 기록 `{recordings_on_date_count}개`"
+    is_session, recording_count = _scoped_recording_count(record)
+    if is_session:
+        evidence += ", 해당 세션 " + ("매칭 미확인" if recording_count is None else f"`{recording_count}개`")
+    lines.append(evidence)
     return lines[:4]
 
 
@@ -823,7 +800,7 @@ def _build_confidence(record: dict[str, Any]) -> str:
     return "중간"
 
 
-def _render_recording_failure_analysis_fallback(evidence_payload: dict[str, Any]) -> str:
+def _render_recording_failure_analysis(evidence_payload: dict[str, Any]) -> str:
     request = evidence_payload.get("request") if isinstance(evidence_payload, dict) else {}
     records = evidence_payload.get("records") if isinstance(evidence_payload, dict) else []
     barcode = _display_value((request or {}).get("barcode"), default="미확인")
@@ -835,6 +812,9 @@ def _render_recording_failure_analysis_fallback(evidence_payload: dict[str, Any]
     ]
     if request_date != "미확인":
         lines.append(f"• 날짜: `{request_date}`")
+
+    if number := evidence_payload.get("selectedSessionNumber"):
+        lines.append(f"• 선택한 세션 {number}")
 
     if not isinstance(records, list) or not records:
         lines.append("• 핵심 원인: 해당 범위에서 실패 원인을 판단할 운영 근거를 찾지 못했어")

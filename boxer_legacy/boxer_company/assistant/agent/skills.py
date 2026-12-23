@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from boxer_company.assistant.contracts import (
     CompanyAssistantRequest,
@@ -10,7 +10,10 @@ from boxer_company.assistant.contracts import (
 )
 from boxer_company.devices.voice import answer_voice_options
 
-QuestionHandler = Callable[[CompanyAssistantRequest, str], CompanyAssistantResult | None]
+if TYPE_CHECKING:
+    from boxer_company.assistant.answer_composer import EvidenceAnswer
+
+QuestionHandler = Callable[[CompanyAssistantRequest, str], "CompanyAssistantResult | EvidenceAnswer | None"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +31,7 @@ class Skill:
     access: Literal["basic", "operations", "diagnostic"] = "basic"
     handler: QuestionHandler | None = None
     search_topic: str | None = None
+    clarification: str | None = None
 
     @property
     def route_name(self) -> str:
@@ -65,6 +69,11 @@ _SKILLS = (
         group="structured",
     ),
     Skill(
+        "mommybox_overview",
+        "마미박스(MommyBox)가 어떤 제품인지, 병원에서의 역할과 산모가 마미톡 앱으로 영상을 보는 과정. 설치 절차나 장애 조사는 제외.",
+        group="knowledge",
+    ),
+    Skill(
         "barcode_validation",
         "한국 마미박스의 스캔 판정 정책. NOT_REGISTERED나 미등록 바코드의 녹화 허용 원리. 개별 번호의 상태 조회는 제외.",
         group="knowledge",
@@ -74,8 +83,14 @@ _SKILLS = (
         "한국 마미박스의 바코드 목록 동기화 원리와 cfg1_barcode_sync_date의 의미. 특정 사건 조사나 동기화 실행은 제외.",
         group="knowledge",
     ),
-    Skill("upload_guide", "영상이 서버에 올라가지 않을 때의 일반 점검 방법.", group="knowledge", search_topic="초음파 영상 업로드 실패 점검"),
-    Skill("playback_guide", "앱에서 영상을 보거나 재생할 수 없을 때의 일반 점검 방법.", group="knowledge", search_topic="앱 영상 재생 오류 점검"),
+    Skill(
+        "upload_guide", "영상이 서버에 올라가지 않을 때의 일반 점검 방법.", group="knowledge",
+        search_topic="초음파 영상 업로드 실패 점검", clarification="촬영본이 서버에 올라오지 않는 경우",
+    ),
+    Skill(
+        "playback_guide", "앱에서 영상을 보거나 재생할 수 없을 때의 일반 점검 방법.", group="knowledge",
+        search_topic="앱 영상 재생 오류 점검", clarification="앱에서 재생되지 않는 경우",
+    ),
     Skill(
         "playbook",
         "병원 현장 운영, 장비 설치, 네트워크 구성과 원격 지원에 관한 일반 절차, 사내 정책과 기능 원리. 특정 건의 상태 조회나 작업 요청은 제외.",

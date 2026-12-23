@@ -1,22 +1,27 @@
 
-from boxer_company.config.deployment import get_deployment_profile, get_timezone_label, localize_wall_datetime
-from boxer_company.assistant.routing.common import (
-    _current_local_date,
-)
 import re
 import shlex
 import socket
 from datetime import date, datetime, timedelta
 from typing import Any
 
+from boxer_company.assistant.routing.common import (
+    _current_local_date,
+)
+from boxer_company.config.deployment import (
+    get_deployment_profile,
+    get_timezone_label,
+    localize_wall_datetime,
+)
+
 try:
     import paramiko
 except ImportError:  # pragma: no cover - runtime guard
     paramiko = None
 
-from boxer_company.config import settings as cs
 from boxer.core.utils import _truncate_text
 from boxer_company.common.formatting import _display_value, _format_size
+from boxer_company.config import settings as cs
 from boxer_company.integrations.box_db import (
     _format_video_length,
     _load_recordings_rows_on_date_by_barcode,
@@ -3032,13 +3037,14 @@ def _build_log_analysis_payload(
     date_range: str | None,
     records: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    all_error_items: list[dict[str, Any]] = []
+    """세션별 판정은 각 로그가 가지고 있으므로 전체 오류 원문은 다시 합치거나 그룹화하지 않는다."""
+    total_error_lines = 0
     total_sessions = 0
     total_abnormal = 0
     total_scan_events = 0
     total_restart_events = 0
     for record in records:
-        all_error_items.extend(record.get("errorLines") or [])
+        total_error_lines += int(record.get("errorLineCount") or 0)
         sessions = record.get("sessions") or {}
         total_sessions += int(sessions.get("sessionCount") or 0)
         total_abnormal += int(sessions.get("abnormalCount") or 0)
@@ -3046,8 +3052,6 @@ def _build_log_analysis_payload(
         total_restart_events += int(record.get("restartEventCount") or 0)
 
     return {
-        "route": "barcode_log_error_summary",
-        "source": "box_db+s3",
         "request": {
             "mode": mode,
             "barcode": barcode,
@@ -3060,11 +3064,9 @@ def _build_log_analysis_payload(
             "abnormalSessionCount": total_abnormal,
             "scanEventCount": total_scan_events,
             "restartEventCount": total_restart_events,
-            "errorLineCount": len(all_error_items),
-            "errorGroupCount": len(_build_error_groups(all_error_items)),
+            "errorLineCount": total_error_lines,
         },
         "records": records,
-        "errorGroups": _build_error_groups(all_error_items),
     }
 
 

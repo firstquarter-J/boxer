@@ -1,52 +1,39 @@
 from __future__ import annotations
 
-# 로그 실행은 Slack/API가 공유하는 provider-free 분류·scope 정본을 소비한다.
+import logging
+from collections.abc import Callable
+from functools import partial
+from typing import Any, Literal
+
+import pymysql
+from botocore.exceptions import BotoCoreError, ClientError
+
+from boxer_company.assistant.agent.result import SkillResult
+from boxer_company.assistant.commonmark import slack_mrkdwn_to_commonmark
+from boxer_company.assistant.contracts import (
+    AssistantMessage,
+    AssistantOutcome,
+    CompanyAssistantRequest,
+    CompanyAssistantResult,
+    build_message_result,
+)
+from boxer_company.assistant.dependency_errors import (
+    build_dependency_failure_message,
+)
 from boxer_company.assistant.routing.read import (
     AssistantRequestScopeMismatch,
     _resolve_barcode_log_barcode,
     match_barcode_log_route,
     resolve_assistant_request_scope,
 )
-
-from functools import partial
-import logging
-from typing import Any, Callable, Literal
-
-import pymysql
-from botocore.exceptions import BotoCoreError, ClientError
-
-from boxer.core import settings as s
+from boxer_company.assistant.scope_guard import (
+    build_scope_mismatch_result,
+)
 from boxer_company.config import settings as cs
-from boxer_company.assistant.answer_composer import (
-    CompanyEvidenceAnswerComposer,
-    CompanyEvidenceAnswerPolicy,
-)
-from boxer_company.assistant.commonmark import slack_mrkdwn_to_commonmark
-from boxer_company.assistant.dependency_errors import (
-    build_dependency_failure_message,
-)
-from boxer_company.assistant.contracts import (
-    build_message_result,
-    AssistantMessage,
-    AssistantOutcome,
-    CompanyAssistantRequest,
-    CompanyAssistantResult,
-)
 from boxer_company.recordings.analysis_scope import (
     InterpretedAnalysisScope,
     legacy_analysis_day,
     resolve_daily_log_targets,
-)
-from boxer_company.recordings.context import (
-    RecordingsContextBarcodeMismatch,
-    RequestScopedRecordingsContext,
-)
-from boxer_company.assistant.scope_guard import (
-    build_scope_mismatch_result,
-)
-from boxer_company.knowledge.evidence_rules import (
-    _build_company_retrieval_rules,
-    _transform_company_retrieval_payload,
 )
 from boxer_company.recordings.barcode_log import (
     _analyze_barcode_log_errors,
@@ -55,34 +42,19 @@ from boxer_company.recordings.barcode_log import (
     _build_phase2_scope_request_message,
     _is_normal_video_status,
 )
+from boxer_company.recordings.context import (
+    RecordingsContextBarcodeMismatch,
+    RequestScopedRecordingsContext,
+)
 from boxer_company.recordings.failure_analysis import (
     _build_cause_line,
-    _classify_record,
+    _clone_record_for_session,
     _get_top_error_group,
+    log_analysis_facts,
 )
-
 
 ConfigCheck = Callable[[], bool]
 GetS3Client = Callable[[], Any]
-_SUMMARY_BAD_PATTERNS = (
-    "</think>",
-    "<think>",
-    "let me",
-    "wait,",
-    "wait ",
-    "i should",
-    "the error",
-    "the user",
-    "now,",
-    "now ",
-    "therefore",
-    "looking at",
-    "based on",
-    "i need",
-    "check if",
-)
-
-
 # 기존 직접 호출의 오류 분석은 스캔 타임라인까지 보여 주는 응답 계약을 유지한다.
 LogMode = Literal["scan", "errors", "legacy_errors"]
 
@@ -110,7 +82,6 @@ class BarcodeLogAssistantRoute:
         self,
         recordings: RequestScopedRecordingsContext,
         get_s3_client: GetS3Client,
-        composer: CompanyEvidenceAnswerComposer,
         *,
         s3_query_enabled: ConfigCheck = cs.is_s3_query_enabled,
         db_configured: ConfigCheck = cs.has_db_connection_settings,
@@ -120,7 +91,6 @@ class BarcodeLogAssistantRoute:
     ) -> None:
         self._recordings = recordings
         self._get_s3_client = get_s3_client
-        self._composer = composer
         self._s3_query_enabled = s3_query_enabled
         self._db_configured = db_configured
         self._live_enrichment_enabled = live_enrichment_enabled
@@ -142,25 +112,32 @@ class BarcodeLogAssistantRoute:
         request: CompanyAssistantRequest,
         *,
         interpreted: InterpretedAnalysisScope | None = None,
-        on_partial_result: Callable[
-            [CompanyAssistantResult],
-            None,
-        ]
-        | None = None,
+        on_partial_result: Callable[[CompanyAssistantResult], None] | None = None,
     ) -> CompanyAssistantResult | None:
-        """스킬 실행 시 서버가 검증한 범위를 쓴다. 구버전 직접 요청만 원문에서 분류한다."""
+        """구버전 단일 조회는 같은 근거의 서버 확정 본문과 부분 전달 계약을 유지한다."""
+        result = self.read_evidence(request, interpreted=interpreted, on_partial_result=on_partial_result)
+        return result.response if result else None
+
+    def read_evidence(
+        self,
+        request: CompanyAssistantRequest,
+        *,
+        interpreted: InterpretedAnalysisScope | None,
+        on_partial_result: Callable[[CompanyAssistantResult], None] | None = None,
+    ) -> SkillResult | None:
+        """공통 에이전트는 검증한 범위를 전달한다. 구버전 직접 요청만 원문에서 분류한다."""
         try:
             scope = resolve_assistant_request_scope(request)
         except AssistantRequestScopeMismatch as mismatch:
-            return build_scope_mismatch_result(mismatch)
+            return SkillResult.direct(build_scope_mismatch_result(mismatch))
         if interpreted is not None:
             prepared = interpreted.prepare_request(
                 request, scope, route=self.name,
                 live_enrichment_enabled=self._live_enrichment_enabled,
             )
             if isinstance(prepared, CompanyAssistantResult):
-                return prepared
-            request = prepared
+                return SkillResult.direct(prepared)
+            request, _ = prepared
             barcode = interpreted.barcode
             mode: LogMode = "errors" if interpreted.skill == "barcode_log_errors" else "scan"
         else:
@@ -173,9 +150,7 @@ class BarcodeLogAssistantRoute:
         try:
             self._recordings.validate_barcode(barcode)
         except RecordingsContextBarcodeMismatch:
-            return build_scope_mismatch_result(
-                AssistantRequestScopeMismatch("barcode")
-            )
+            return SkillResult.direct(build_scope_mismatch_result(AssistantRequestScopeMismatch("barcode")))
 
         if not self._s3_query_enabled():
             return _result(
@@ -234,7 +209,7 @@ class BarcodeLogAssistantRoute:
                 body=_to_commonmark(result_text),
             )
             if on_partial_result is not None:
-                # 확정된 DB/S3 본문은 세션별 LLM 요약을 기다리지 않고 먼저 전달한다.
+                # 부분 전달한 DB/S3 본문은 최종 응답에 다시 넣지 않는다.
                 try:
                     on_partial_result(main_result)
                 except Exception as exc:
@@ -242,40 +217,16 @@ class BarcodeLogAssistantRoute:
                         "부분 결과 전달에 실패했어"
                     ) from exc
 
-            summary_result = self._compose_error_summary(
-                request,
-                analysis_payload=analysis_payload,
-            )
-            summary_messages: tuple[AssistantMessage, ...] = ()
-            if summary_result is not None:
-                summary_messages = tuple(
-                    AssistantMessage(
-                        body=_to_commonmark(message.body),
-                        delivery_scope=message.delivery_scope,
-                        mention_actor=False,
-                    )
-                    for message in summary_result.messages
-                    if message.body.strip()
-                )
-
-            if on_partial_result is not None:
-                return CompanyAssistantResult(
-                    route=self.name,
-                    outcome="answered",
-                    messages=summary_messages,
-                    used_llm=bool(
-                        summary_result and summary_result.used_llm
-                    ),
-                )
-            return CompanyAssistantResult(
-                route=self.name,
-                outcome="answered",
-                messages=(
-                    *main_result.messages,
-                    *summary_messages,
-                ),
-                used_llm=bool(summary_result and summary_result.used_llm),
-            )
+            # 상세 타임라인과 세션별 오류는 서버에서만 표시한다. 세션 수와 무관하게
+            # 공통 답변 단계는 아래에서 추린 기록의 통계만 한 번 받는다.
+            messages = main_result.messages if on_partial_result is None else ()
+            if summary := _render_barcode_log_error_summary(analysis_payload):
+                messages += (AssistantMessage(body=_to_commonmark(summary), mention_actor=False),)
+            response = CompanyAssistantResult(route=self.name, outcome="answered", messages=messages)
+            facts = log_analysis_facts(analysis_payload)
+            if not facts:
+                return SkillResult.direct(response)
+            return SkillResult(source="box_db+s3", facts=facts, response=response)
         except PartialResultDeliveryError:
             # 전송 실패를 조회 형식이나 의존성 오류로 오분류하지 않는다.
             raise
@@ -362,118 +313,6 @@ class BarcodeLogAssistantRoute:
             include_live_enrichment=self._live_enrichment_enabled,
         )
 
-    def _compose_error_summary(
-        self,
-        request: CompanyAssistantRequest,
-        *,
-        analysis_payload: dict[str, Any] | None,
-    ) -> CompanyAssistantResult | None:
-        if not _has_reportable_error_summary(analysis_payload):
-            return None
-        if not isinstance(analysis_payload, dict):
-            return None
-
-        session_entries = _collect_interesting_barcode_log_error_sessions(
-            analysis_payload
-        )
-        rendered_sections: list[str] = []
-        used_llm = False
-        for session_entry in session_entries:
-            session_payload = (
-                _build_barcode_log_error_summary_session_payload(
-                    analysis_payload,
-                    session_entry,
-                )
-            )
-            if not session_payload:
-                continue
-            fallback_section = "\n".join(
-                _build_barcode_log_error_session_section(session_entry)
-            ).strip()
-            if not fallback_section:
-                continue
-            fallback_section = _ensure_barcode_log_error_session_heading(
-                fallback_section,
-                session_entry,
-            )
-            try:
-                # 세션별 검증을 composer policy에도 걸고,
-                # 대체 composer가 validator를 무시해도 반환값을 재검증한다.
-                composed = self._composer.compose(
-                    request,
-                    evidence=session_payload,
-                    policy=CompanyEvidenceAnswerPolicy(
-                        route="barcode_log_error_summary_session",
-                        fallback_message=fallback_section,
-                        include_context=bool(
-                            s.LLM_SYNTHESIS_INCLUDE_THREAD_CONTEXT
-                        ),
-                        system_prompt=cs.RETRIEVAL_SYSTEM_PROMPT or None,
-                        extra_rules=_build_company_retrieval_rules(
-                            session_payload
-                        ),
-                        evidence_transform=(
-                            _transform_company_retrieval_payload
-                        ),
-                        max_tokens=(
-                            cs.BARCODE_LOG_ERROR_SUMMARY_MAX_TOKENS
-                        ),
-                        answer_validator=(
-                            lambda text, payload=session_payload: not (
-                                _needs_barcode_log_error_summary_session_fallback(
-                                    text,
-                                    payload,
-                                )
-                            )
-                        ),
-                    ),
-                )
-                candidate = (
-                    composed.messages[0].body
-                    if composed.messages
-                    else fallback_section
-                )
-                rejected = (
-                    _needs_barcode_log_error_summary_session_fallback(
-                        candidate,
-                        session_payload,
-                    )
-                )
-                final_section = fallback_section if rejected else candidate
-                used_llm = used_llm or bool(
-                    composed.used_llm and not rejected
-                )
-            except Exception as exc:
-                # 보조 요약 실패가 이미 끝난 read-only 본문 분석까지
-                # 실패로 바꾸지 않도록 해당 세션의 확정 fallback을 쓴다.
-                self._logger.exception(
-                    "Barcode log session summary failed request_id=%s error_type=%s",
-                    request.request_id,
-                    type(exc).__name__,
-                )
-                final_section = fallback_section
-
-            rendered_sections.append(
-                _ensure_barcode_log_error_session_heading(
-                    final_section,
-                    session_entry,
-                )
-            )
-
-        if not rendered_sections:
-            return None
-        return build_message_result(
-            route="barcode_log_error_summary",
-            outcome="answered",
-            body=_compose_barcode_log_error_summary_text(
-                _build_barcode_log_error_summary_fallback(
-                    analysis_payload
-                ),
-                rendered_sections
-            ),
-            used_llm=used_llm,
-        )
-
 
 def _scope_guidance_reason(result_text: str) -> str | None:
     normalized = result_text or ""
@@ -486,87 +325,37 @@ def _scope_guidance_reason(result_text: str) -> str | None:
     return "scope_required"
 
 
-def _has_reportable_error_summary(
-    payload: dict[str, Any] | None,
-) -> bool:
-    if not isinstance(payload, dict):
-        return False
-    summary = payload.get("summary")
-    if not isinstance(summary, dict):
-        return False
-    return any(
+def _render_barcode_log_error_summary(payload: dict[str, Any] | None) -> str:
+    """분석할 오류가 있는 경우에만 기존 세션별 본문을 덧붙인다."""
+    summary = (payload or {}).get("summary") or {}
+    if not payload or not any(
         _safe_int(summary.get(key)) > 0
-        for key in (
-            "errorLineCount",
-            "abnormalSessionCount",
-            "restartEventCount",
-        )
-    )
+        for key in ("errorLineCount", "abnormalSessionCount", "restartEventCount")
+    ):
+        return ""
 
+    request = payload.get("request") or {}
+    entries = [
+        {
+            "barcode": request.get("barcode"),
+            "hospitalName": record.get("hospitalName"),
+            "roomName": record.get("roomName"),
+            "date": record.get("date") or request.get("date"),
+            "recordingsOnDateCount": record.get("recordingsOnDateCount"),
+            "detail": detail,
+        }
+        for record in payload.get("records") or ()
+        for detail in record.get("sessionDetails") or ()
+    ]
+    if not entries:
+        return ""
 
-def _iter_barcode_log_error_summary_sessions(
-    summary_payload: dict[str, Any],
-) -> list[dict[str, Any]]:
-    request = (
-        summary_payload.get("request")
-        if isinstance(summary_payload, dict)
-        else {}
-    )
-    records = (
-        summary_payload.get("records")
-        if isinstance(summary_payload, dict)
-        else []
-    )
-    barcode = str((request or {}).get("barcode") or "미확인").strip()
-    barcode = barcode or "미확인"
-    session_entries: list[dict[str, Any]] = []
-    if not isinstance(records, list):
-        return session_entries
-
-    for record in records:
-        if not isinstance(record, dict):
-            continue
-        session_details = record.get("sessionDetails")
-        if not isinstance(session_details, list):
-            continue
-        for detail in session_details:
-            if not isinstance(detail, dict):
-                continue
-            sessions = record.get("sessions")
-            sessions = sessions if isinstance(sessions, dict) else {}
-            session_entries.append(
-                {
-                    "barcode": barcode,
-                    "deviceName": (
-                        str(record.get("deviceName") or "미확인").strip()
-                        or "미확인"
-                    ),
-                    "hospitalName": (
-                        str(record.get("hospitalName") or "미확인").strip()
-                        or "미확인"
-                    ),
-                    "roomName": (
-                        str(record.get("roomName") or "미확인").strip()
-                        or "미확인"
-                    ),
-                    "date": (
-                        str(
-                            record.get("date")
-                            or (request or {}).get("date")
-                            or "미확인"
-                        ).strip()
-                        or "미확인"
-                    ),
-                    "recordingsOnDateCount": _safe_int(
-                        record.get("recordingsOnDateCount")
-                    ),
-                    "deviceSessionCount": _safe_int(
-                        sessions.get("sessionCount")
-                    ),
-                    "detail": detail,
-                }
-            )
-    return session_entries
+    # 개별 세션으로 좁힐 수 없는 장비 단위 오류는 전체 세션을 표시한다.
+    interesting = [entry for entry in entries if _is_interesting_barcode_log_error_session(entry)]
+    lines = ["*세션별 에러 분석*"]
+    for entry in interesting or entries:
+        lines.extend(("", *_build_barcode_log_error_session_section(entry)))
+    return "\n".join(lines)
 
 
 def _is_interesting_barcode_log_error_session(
@@ -588,62 +377,6 @@ def _is_interesting_barcode_log_error_session(
         or _safe_int(detail.get("errorLineCount")) > 0
         or (video_status and not _is_normal_video_status(video_status))
     )
-
-
-def _build_barcode_log_error_session_record(
-    session_entry: dict[str, Any],
-) -> dict[str, Any]:
-    detail = (
-        session_entry.get("detail")
-        if isinstance(session_entry, dict)
-        else {}
-    )
-    if not isinstance(detail, dict):
-        return {}
-
-    session_recordings_count = _safe_int(
-        detail.get("sessionRecordingsCount")
-        or session_entry.get("sessionRecordingsCount")
-        or session_entry.get("recordingsOnDateCount")
-    )
-    normal_closed = bool(detail.get("normalClosed"))
-    session_diagnostic = (
-        detail.get("sessionDiagnostic")
-        if isinstance(detail.get("sessionDiagnostic"), dict)
-        else {}
-    )
-    record = {
-        "deviceName": session_entry.get("deviceName"),
-        "hospitalName": session_entry.get("hospitalName"),
-        "roomName": session_entry.get("roomName"),
-        "date": session_entry.get("date"),
-        "recordingsOnDateCount": session_recordings_count,
-        "sessions": {
-            "sessionCount": 1,
-            "normalCount": 1 if normal_closed else 0,
-            "abnormalCount": 0 if normal_closed else 1,
-        },
-        "restartDetected": bool(detail.get("restartDetected")),
-        "errorLineCount": _safe_int(detail.get("errorLineCount")),
-        "errorGroups": [
-            group
-            for group in (detail.get("errorGroups") or [])
-            if isinstance(group, dict)
-        ],
-        "firstFfmpegError": (
-            detail.get("firstFfmpegError")
-            if isinstance(detail.get("firstFfmpegError"), dict)
-            else {}
-        ),
-        "preRecordingStopDetected": bool(
-            detail.get("preRecordingStopDetected")
-        ),
-        "sessionDiagnostics": (
-            [session_diagnostic] if session_diagnostic else []
-        ),
-    }
-    record["classificationTags"] = _classify_record(record)
-    return record
 
 
 def _build_barcode_log_error_session_section(
@@ -669,11 +402,8 @@ def _build_barcode_log_error_session_section(
     date_label = str(
         session_entry.get("date") or "미확인"
     ).strip() or "미확인"
-    session_recordings_count = _safe_int(
-        detail.get("sessionRecordingsCount")
-        or session_entry.get("sessionRecordingsCount")
-        or session_entry.get("recordingsOnDateCount")
-    )
+    # 해당 세션의 0건은 같은 날 다른 세션에서 저장한 영상 수로 대체하지 않는다.
+    session_recordings_count = _safe_int(detail.get("sessionRecordingsCount", session_entry["recordingsOnDateCount"]))
     start_time = str(
         detail.get("startTime") or "시간미상"
     ).strip() or "시간미상"
@@ -691,7 +421,7 @@ def _build_barcode_log_error_session_section(
         or detail.get("recordingResult")
         or "추가 확인 필요"
     ).strip() or "추가 확인 필요"
-    session_record = _build_barcode_log_error_session_record(session_entry)
+    session_record = _clone_record_for_session({"recordingsOnDateCount": session_recordings_count}, detail)
     tags = set(session_record.get("classificationTags") or [])
     error_line_count = _safe_int(session_record.get("errorLineCount"))
     error_groups = (
@@ -749,7 +479,6 @@ def _build_barcode_log_error_session_section(
     is_ffmpeg_timestamp_error = "ffmpeg_timestamp_error" in tags
     is_recording_stalled = "recording_stalled" in tags
     all_network_side_effect_errors = "status_network_error" in tags
-    router_cause_hint = _build_cause_line(session_record)
 
     if restart_detected:
         cause_line = (
@@ -789,6 +518,9 @@ def _build_barcode_log_error_session_section(
         impact_line = (
             "• 영향: 종료 처리가 끝나지 않아 정상 녹화 실패로 봐야 해"
         )
+    elif detail.get("recordingsMatchAmbiguous"):
+        cause_line = "• 핵심 원인: 녹화 시각만으로 이 세션의 DB 영상을 특정할 수 없어"
+        impact_line = "• 영향: 이 세션의 영상 저장과 업로드 여부는 추가 확인이 필요해"
     elif session_recordings_count <= 0 and (
         is_ffmpeg_error
         or is_recording_stalled
@@ -809,7 +541,7 @@ def _build_barcode_log_error_session_section(
                 "캡처보드 연결 불량을 우선 의심해"
             )
         else:
-            cause_line = f"• 핵심 원인: {router_cause_hint}"
+            cause_line = f"• 핵심 원인: {_build_cause_line(session_record)}"
         impact_line = (
             "• 영향: 세션 기준 DB 영상 기록이 "
             f"`{session_recordings_count}개`라 녹화 파일 저장/업로드가 "
@@ -928,314 +660,6 @@ def _build_barcode_log_error_session_section(
     return lines
 
 
-def _build_barcode_log_error_summary_session_payload(
-    summary_payload: dict[str, Any],
-    session_entry: dict[str, Any],
-) -> dict[str, Any]:
-    request = (
-        summary_payload.get("request")
-        if isinstance(summary_payload, dict)
-        else {}
-    )
-    detail = (
-        session_entry.get("detail")
-        if isinstance(session_entry, dict)
-        else {}
-    )
-    if not isinstance(request, dict) or not isinstance(detail, dict):
-        return {}
-
-    session_record = _build_barcode_log_error_session_record(session_entry)
-    error_groups = (
-        session_record.get("errorGroups")
-        if isinstance(session_record.get("errorGroups"), list)
-        else []
-    )
-    session_diagnostic = (
-        detail.get("sessionDiagnostic")
-        if isinstance(detail.get("sessionDiagnostic"), dict)
-        else {}
-    )
-    representative_error_group = _get_top_error_group(session_record)
-    time_range = str(
-        detail.get("startTime") or "시간미상"
-    ).strip() or "시간미상"
-    stop_time = str(
-        detail.get("stopTime") or "미확인"
-    ).strip() or "미확인"
-    if stop_time != "미확인":
-        time_range = f"{time_range} ~ {stop_time}"
-
-    return {
-        "route": "barcode_log_error_summary_session",
-        "source": summary_payload.get("source"),
-        "request": {
-            "mode": request.get("mode"),
-            "barcode": request.get("barcode"),
-            "date": session_entry.get("date"),
-        },
-        "session": {
-            "barcode": session_entry.get("barcode"),
-            "deviceName": session_entry.get("deviceName"),
-            "hospitalName": session_entry.get("hospitalName"),
-            "roomName": session_entry.get("roomName"),
-            "date": session_entry.get("date"),
-            "time": time_range,
-            "sessionIndex": detail.get("index"),
-            "stopToken": detail.get("stopToken"),
-            "normalClosed": detail.get("normalClosed"),
-            "restartDetected": detail.get("restartDetected"),
-            "terminationStatus": detail.get("terminationStatus"),
-            "videoStatus": detail.get("videoStatus"),
-            "recordingResult": detail.get("recordingResult"),
-            "recordingsOnDateCount": session_entry.get(
-                "recordingsOnDateCount"
-            ),
-            "errorLineCount": detail.get("errorLineCount"),
-            "firstFfmpegError": detail.get("firstFfmpegError"),
-            "preRecordingStopDetected": detail.get(
-                "preRecordingStopDetected"
-            ),
-            "preRecordingStopLabel": detail.get("preRecordingStopLabel"),
-            "classificationTags": (
-                session_record.get("classificationTags") or []
-            ),
-            "routerCauseHint": _build_cause_line(session_record),
-            "representativeErrorGroup": {
-                "component": representative_error_group.get("component"),
-                "signature": representative_error_group.get("signature"),
-                "count": representative_error_group.get("count"),
-                "sampleTime": representative_error_group.get("sampleTime"),
-                "sampleMessage": representative_error_group.get(
-                    "sampleMessage"
-                ),
-            },
-            "errorGroups": [
-                {
-                    "component": group.get("component"),
-                    "signature": group.get("signature"),
-                    "count": group.get("count"),
-                    "sampleTime": group.get("sampleTime"),
-                    "sampleMessage": group.get("sampleMessage"),
-                }
-                for group in error_groups[:6]
-                if isinstance(group, dict)
-            ],
-            "sessionDiagnostic": {
-                "severity": session_diagnostic.get("severity"),
-                "finishDelay": session_diagnostic.get("finishDelay"),
-                "postStopScanCount": session_diagnostic.get(
-                    "postStopScanCount"
-                ),
-                "postStopStopCount": session_diagnostic.get(
-                    "postStopStopCount"
-                ),
-                "postStopSnapCount": session_diagnostic.get(
-                    "postStopSnapCount"
-                ),
-                "postStopDeviceErrorCount": session_diagnostic.get(
-                    "postStopDeviceErrorCount"
-                ),
-                "displayText": session_diagnostic.get("displayText"),
-            },
-        },
-    }
-
-
-def _ensure_barcode_log_error_session_heading(
-    section_text: str,
-    session_entry: dict[str, Any],
-) -> str:
-    normalized = str(section_text or "").strip()
-    detail = (
-        session_entry.get("detail")
-        if isinstance(session_entry, dict)
-        else {}
-    )
-    session_index = (
-        detail.get("index") if isinstance(detail, dict) else None
-    )
-    normalized_index = _safe_int(session_index)
-    if normalized_index <= 0:
-        return normalized
-
-    heading = f"*세션 {normalized_index}*"
-    commonmark_heading = f"**세션 {normalized_index}**"
-    if normalized.startswith((heading, commonmark_heading)):
-        return normalized
-    if not normalized:
-        return heading
-    return f"{heading}\n{normalized}"
-
-
-def _build_barcode_log_error_summary_fallback(
-    summary_payload: dict[str, Any],
-) -> str:
-    summary = (
-        summary_payload.get("summary")
-        if isinstance(summary_payload, dict)
-        else None
-    )
-    if not isinstance(summary, dict):
-        return ""
-
-    session_entries = _iter_barcode_log_error_summary_sessions(
-        summary_payload
-    )
-    interesting_entries = [
-        entry
-        for entry in session_entries
-        if _is_interesting_barcode_log_error_session(entry)
-    ]
-    if not interesting_entries:
-        interesting_entries = session_entries
-    if not interesting_entries:
-        return ""
-
-    lines = ["*세션별 에러 분석*"]
-    for session_entry in interesting_entries:
-        section_lines = _build_barcode_log_error_session_section(
-            session_entry
-        )
-        if not section_lines:
-            continue
-        section_text = _ensure_barcode_log_error_session_heading(
-            "\n".join(section_lines),
-            session_entry,
-        )
-        if not section_text:
-            continue
-        lines.extend(("", *section_text.splitlines()))
-    return "\n".join(lines).strip()
-
-
-def _is_bad_barcode_log_error_summary_session(text: str) -> bool:
-    normalized = (text or "").strip()
-    if not normalized:
-        return True
-
-    required_markers = (
-        "• 바코드:",
-        "• 핵심 원인:",
-        "• 영향:",
-        "• 조치:",
-    )
-    if any(marker not in normalized for marker in required_markers):
-        return True
-
-    lowered = normalized.lower()
-    return any(pattern in lowered for pattern in _SUMMARY_BAD_PATTERNS)
-
-
-def _needs_barcode_log_error_summary_session_fallback(
-    synthesized: str,
-    session_payload: dict[str, Any],
-) -> bool:
-    if _is_bad_barcode_log_error_summary_session(synthesized):
-        return True
-
-    session = (
-        session_payload.get("session")
-        if isinstance(session_payload, dict)
-        else {}
-    )
-    if not isinstance(session, dict):
-        return False
-
-    tags = {
-        str(tag).strip()
-        for tag in (session.get("classificationTags") or [])
-        if str(tag).strip()
-    }
-    recordings_on_date_count = _safe_int(
-        session.get("recordingsOnDateCount")
-    )
-    pre_recording_stop_detected = bool(
-        session.get("preRecordingStopDetected")
-    )
-    normalized = (synthesized or "").strip()
-    lowered = normalized.lower()
-
-    if pre_recording_stop_detected and not any(
-        token in normalized
-        for token in (
-            "녹화 취소",
-            "실녹화",
-            "본 녹화 시작 전",
-            "모션 감지 단계",
-        )
-    ):
-        return True
-
-    if recordings_on_date_count <= 0 and tags.intersection(
-        {"ffmpeg_error", "ffmpeg_sigterm", "recording_stalled"}
-    ):
-        if "녹화 & 업로드 실패" not in normalized:
-            return True
-        if not any(
-            token in normalized
-            for token in (
-                "ffmpeg",
-                "SIGTERM",
-                "sigterm",
-                "stall",
-                "캡처보드",
-                "영상 입력",
-            )
-        ):
-            return True
-        if "recording_stalled" in tags and "캡처보드" not in normalized:
-            return True
-
-    representative = session.get("representativeErrorGroup")
-    if isinstance(representative, dict):
-        representative_text = " ".join(
-            str(representative.get(key) or "").strip().lower()
-            for key in ("component", "signature")
-        )
-        if any(
-            token in representative_text
-            for token in (
-                "ffmpeg",
-                "sigterm",
-                "recording may be stalled",
-                "stalled",
-            )
-        ):
-            if "app 오류" in normalized and not any(
-                token in lowered
-                for token in ("ffmpeg", "sigterm", "stall")
-            ):
-                return True
-
-    return False
-
-
-def _collect_interesting_barcode_log_error_sessions(
-    summary_payload: dict[str, Any],
-) -> list[dict[str, Any]]:
-    session_entries = _iter_barcode_log_error_summary_sessions(
-        summary_payload
-    )
-    interesting_entries = [
-        entry
-        for entry in session_entries
-        if _is_interesting_barcode_log_error_session(entry)
-    ]
-    return interesting_entries or session_entries
-
-
-def _compose_barcode_log_error_summary_text(
-    fallback_text: str,
-    rendered_sections: list[str],
-) -> str:
-    if rendered_sections:
-        return "*세션별 에러 분석*\n\n" + "\n\n".join(
-            rendered_sections
-        )
-    return fallback_text.strip() or "*세션별 에러 분석*"
-
-
 def _safe_int(value: Any, *, default: int = 0) -> int:
     try:
         return int(value)
@@ -1252,13 +676,14 @@ def _result(
     outcome: AssistantOutcome,
     body: str,
     fallback_reason: str | None,
-) -> CompanyAssistantResult:
-    return build_message_result(
+) -> SkillResult:
+    response = build_message_result(
         route=BarcodeLogAssistantRoute.name,
         outcome=outcome,
         body=body,
         fallback_reason=fallback_reason,
     )
+    return SkillResult.direct(response)
 
 
 __all__ = [

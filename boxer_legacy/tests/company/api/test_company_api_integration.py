@@ -328,7 +328,10 @@ class CompanyApiRuntimeIntegrationTests(unittest.TestCase):
             self.assertEqual(response.status_code, 200)
             body = response.json()
             self.assertEqual(body["route"], "notion_playbook_qa")
-            self.assertEqual(body["outcome"], "answered")
+            # 답변 모델을 끈 구버전 호출에는 원문 발췌 대신 실패 안내와 검증된 링크만 보낸다.
+            self.assertEqual(body["outcome"], "failed")
+            self.assertNotIn("초기화 전 장비 상태를 확인해", str(body))
+            self.assertIn("답변을 작성하지 못했어", body["messages"][0]["body"])
             self.assertEqual(
                 body["sources"][0]["uri"],
                 "https://www.notion.so/reset-guide",

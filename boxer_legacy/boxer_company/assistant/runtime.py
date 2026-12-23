@@ -8,13 +8,15 @@ from typing import Any, Literal, get_args
 from boxer import AnswerEngine
 from boxer.context.windowing import window_context_entries
 from boxer.core import settings as core_settings
+from boxer_company.assistant.agent.answer import compose_single_answer
 from boxer_company.assistant.agent.loop import ReadAgent
 from boxer_company.assistant.agent.questions import (
     Conversation,
-    answer_selected_question,
     question_handlers,
     question_message,
+    read_question,
 )
+from boxer_company.assistant.agent.result import SkillResult
 from boxer_company.assistant.agent.skills import (
     BUILTIN_SKILLS,
     CONVERSATION,
@@ -22,7 +24,6 @@ from boxer_company.assistant.agent.skills import (
     PLAYBOOK_TOPICS,
     STRUCTURED_READ_INTENTS,
     SUMMARY_TOOLS,
-    Skill,
 )
 from boxer_company.assistant.answer_composer import (
     CompanyEvidenceAnswerComposer,
@@ -68,7 +69,7 @@ from boxer_company.devices.routes.led import (
 )
 from boxer_company.integrations.box_db import _load_recordings_context_by_barcode
 from boxer_company.knowledge.agent_search import (
-    DEVICE_POLICIES,
+    VERIFIED_KNOWLEDGE,
     search_operating_knowledge,
 )
 from boxer_company.knowledge.playbook_route import NotionPlaybookQAAssistantRoute
@@ -344,12 +345,10 @@ class CompanyAssistantRuntime:
                 RecordingFailureAssistantRoute(
                     recordings,
                     self._deps.get_s3_client,
-                    composer,
                     s3_query_enabled=s3_query_enabled,
                     db_configured=db_configured,
                     live_enrichment_enabled=(self._deps.log_analysis_live_enrichment_enabled),
                     explicit_date_required=(self._deps.log_analysis_explicit_date_required),
-                    timeout_message=self._deps.timeout_message,
                     logger=self._logger,
                 ),
             ),
@@ -357,7 +356,6 @@ class CompanyAssistantRuntime:
                 BarcodeLogAssistantRoute(
                     recordings,
                     self._deps.get_s3_client,
-                    composer,
                     s3_query_enabled=lambda: s3_query_enabled,
                     db_configured=lambda: db_configured,
                     live_enrichment_enabled=(self._deps.log_analysis_live_enrichment_enabled),
@@ -476,15 +474,24 @@ class CompanyAssistantTurn:
         # 저장 대화는 DB에서만 처리한다. 원문을 계획 모델이나 다른 도구에 넘기지 않는다.
         if stored_only:
             assert conversation is not None
-            return answer_selected_question(CONVERSATION, original_request, handlers, conversation)
+            if CONVERSATION not in handlers:
+                return question_message("이 기능은 사용할 수 없어.", reason="skill_unavailable", outcome="denied")
+            reading = read_question(CONVERSATION, original_request, handlers[CONVERSATION], conversation)
+            return compose_single_answer(CONVERSATION, reading, agent.composer)
 
         summary = RecordingSummary(self.recordings)
 
         def is_completed_followup(question: str) -> bool:
             return not SUMMARY_TOOLS.isdisjoint(agent.history.previous(original_request, question))
 
-        def execute(tool: str) -> CompanyAssistantResult | None:
+        # 등록과 권한 검사를 통과한 실행기만 이름으로 찾는다. 실행 인자를 모델에서 받지 않는다.
+        exclusive = {skill.name: skill for skill in handlers}
+
+        def execute(tool: str) -> SkillResult | None:
             """모델은 이름만 정한다. 원문에서 검증한 대상과 날짜만 도구에 전달한다."""
+            if skill := exclusive.get(tool):
+                assert conversation is not None
+                return read_question(skill, original_request, handlers[skill], conversation)
             if tool in DEVICE_TOOLS:
                 return device_reads.read(tool) if device_reads else None
             decision = interpreter.interpret(
@@ -494,18 +501,13 @@ class CompanyAssistantTurn:
             )
             if decision is None:
                 return None
-            return self._answer_interpreted_read(decision, original_request, summary=summary)
-
-        def delegate(skill: Skill) -> CompanyAssistantResult:
-            assert conversation is not None
-            return answer_selected_question(skill, original_request, handlers, conversation)
+            return self._read_selected(decision, original_request, summary=summary)
 
         return agent.run(
             original_request,
             execute,
             device_context=device_reads.thread_context() if device_reads else None,
             delegated_skills=tuple(handlers),
-            delegate=delegate if handlers else None,
         )
 
     def _answer_single_read(
@@ -539,7 +541,17 @@ class CompanyAssistantTurn:
         if decision is None:
             return None
 
-        result = self._answer_interpreted_read(decision, original_request)
+        # 구버전은 기존 출처와 단일 메시지 형식만 지원한다. 에이전트에서 이 경로로 재실행하지 않는다.
+        if decision.intent in PLAYBOOK_TOPICS:
+            result = self._legacy_playbook(decision.intent, original_request)
+        else:
+            reading = self._read_selected(decision, original_request, summary=None)
+            result = reading.response if reading else None
+            if reading and reading.notice:
+                result = build_message_result(
+                    route="natural_language_read", outcome=reading.outcome,
+                    body=reading.notice, fallback_reason=reading.reason,
+                )
         if result is None:
             result = _natural_language_read_message(
                 "지금은 녹화 날짜를 확인할 수 없어",
@@ -548,86 +560,84 @@ class CompanyAssistantTurn:
         # 영상 개수처럼 기존 실행 함수가 모델 없이 답해도 해석 호출은 기록한다.
         return replace(result, used_llm=result.used_llm or decision.used_llm)
 
-    def _answer_interpreted_read(
+    def _read_selected(
         self,
         decision: NaturalLanguageReadDecision,
         original_request: CompanyAssistantRequest,
         *,
-        summary: RecordingSummary | None = None,
-    ) -> CompanyAssistantResult | None:
-        """검증한 조회 인자로 고정된 읽기 실행 함수만 호출한다."""
+        summary: RecordingSummary | None,
+    ) -> SkillResult | None:
+        """서버가 검증한 범위로 읽는다. 추가 선택이나 답변 생성은 하지 않는다."""
         if decision.intent == "clarify":
-            return _natural_language_read_message(
-                decision.clarification or "어떤 정보를 확인할지 조금 더 알려줘",
-                reason="ambiguous_request",
-                outcome="needs_input",
+            return SkillResult(
+                outcome="needs_input", reason="ambiguous_request",
+                notice=decision.clarification or "어떤 정보를 확인할지 조금 더 알려줘",
             )
         if decision.intent in PLAYBOOK_TOPICS:
-            # 기존 단일 조회의 문서 응답은 출처 형식을 유지한다. 에이전트와 버전별
-            # 확정 정책은 등록된 주제만 사용하고 문서 검색에서 정책을 재선택하지 않는다.
-            if summary is not None or decision.intent in DEVICE_POLICIES:
-                return search_operating_knowledge(original_request.question, topic=decision.intent)
-            playbook = self._read_routes.get(NotionPlaybookQAAssistantRoute.name)
-            if not isinstance(playbook, NotionPlaybookQAAssistantRoute):
-                return _natural_language_read_message(
-                    "지금은 운영 문서 조회를 사용할 수 없어",
-                    reason="playbook_unavailable",
-                )
-            return playbook.answer_playbook_question(
-                self.request, search_topic=PLAYBOOK_TOPICS[decision.intent]
-            )
+            return search_operating_knowledge(original_request.question, topic=decision.intent)
         if decision.intent in STRUCTURED_READ_INTENTS:
             # 이전 영상 질문에서 복원한 바코드를 새 병원이나 장비 질문에 섞지 않는다.
             structured = self._read_routes[StructuredAssistantRoute.name]
             assert isinstance(structured, StructuredAssistantRoute)
-            return structured.answer_selected(original_request, decision.intent)
+            response = structured.answer_selected(original_request, decision.intent)
+            return SkillResult.direct(response) if response else None
 
-        # 해석 단계가 가리킨 번호는 원본과 기존 스코프 파서가 확정한 요청 캐시와
-        # 일치해야 한다. 동의 표현이 조회 대상을 변경하는 통로가 되지 않게 한다.
+        # 원문과 서버가 확정한 요청 캐시가 일치해야 한다. 로그는 장비와 병실도 별도로 검증한다.
         barcode = decision.barcode
         if not barcode or barcode != self.recordings.barcode:
-            return _natural_language_read_message(
-                "어느 바코드로 조회할지 번호를 알려줘",
-                reason="barcode_confirmation_required",
-                outcome="needs_input",
+            return SkillResult(
+                outcome="needs_input", reason="barcode_confirmation_required",
+                notice="어느 바코드로 조회할지 번호를 알려줘",
             )
-        # 로그 분석은 전용 범위 검사기가 장비나 병실까지 검증한다. 위치를
-        # 지정했더라도 앞의 바코드, 작성자, 날짜 검사와 요청 캐시를 공유한다.
         skill = BUILTIN_SKILLS.get(decision.intent)
         if skill and skill.group == "analysis":
-            # 같은 실행기를 공유해도 서버가 허용한 스킬 이름을 그대로 전달한다.
             analyzer = self._read_routes[skill.route_name]
             assert isinstance(analyzer, (BarcodeLogAssistantRoute, RecordingFailureAssistantRoute))
-            return analyzer.handle(
-                self.request, interpreted=InterpretedAnalysisScope(skill.name, barcode, decision.target_date)
-            )
+            scope = InterpretedAnalysisScope(skill.name, barcode, decision.target_date)
+            return analyzer.read_evidence(self.request, interpreted=scope)
+
         requested_scope = resolve_assistant_request_scope(self.request)
         if error := barcode_scope_error(original_request.question, requested_scope):
-            return _natural_language_read_message(
-                error, reason="unsupported_recordings_scope", outcome="needs_input",
-            )
-        if summary is not None and decision.intent in SUMMARY_TOOLS:
+            return SkillResult(outcome="needs_input", reason="unsupported_recordings_scope", notice=error)
+        if decision.intent not in SUMMARY_TOOLS:
+            return None
+        if summary is not None:
             return summary.read(decision)
-        barcode_route = self._read_routes[BarcodeQueryAssistantRoute.name]
-        assert isinstance(barcode_route, BarcodeQueryAssistantRoute)
-        if decision.intent == "video_count":
-            return barcode_route.answer_video_count(
-                self.request, barcode, decision.target_date, decision.end_date
+        response = self._legacy_summary(decision, barcode)
+        return SkillResult.direct(response) if response else None
+
+    def _legacy_playbook(
+        self, intent: str, request: CompanyAssistantRequest,
+    ) -> CompanyAssistantResult | None:
+        """이전 API는 버전별 고정 근거와 문서 링크를 원래 계약으로 반환한다."""
+        if intent in VERIFIED_KNOWLEDGE:
+            reading = search_operating_knowledge(request.question, topic=intent)
+            return build_message_result(
+                route=NotionPlaybookQAAssistantRoute.name, outcome=reading.outcome,
+                body=reading.notice or "\n\n".join([*reading.facts["statements"], *reading.references]),
+                fallback_reason=reading.reason,
             )
-        if decision.intent == "last_recorded_at":
-            return barcode_route.answer_last_recorded_at(self.request, barcode, decision.target_date)
-        if decision.intent == "recorded_on_date":
-            if decision.target_date is not None:
-                return barcode_route.answer_recorded_on_date(self.request, barcode, decision.target_date)
+        playbook = self._read_routes.get(NotionPlaybookQAAssistantRoute.name)
+        if not isinstance(playbook, NotionPlaybookQAAssistantRoute):
             return _natural_language_read_message(
-                "확인할 녹화 날짜를 하루로 지정해줘",
-                reason="date_confirmation_required",
-                outcome="needs_input",
+                "지금은 운영 문서 조회를 사용할 수 없어", reason="playbook_unavailable",
             )
+        return playbook.answer_playbook_question(self.request, search_topic=PLAYBOOK_TOPICS[intent])
+
+    def _legacy_summary(
+        self, decision: NaturalLanguageReadDecision, barcode: str,
+    ) -> CompanyAssistantResult | None:
+        """이전 API의 단일 집계에는 기존 라우트명과 날짜 표시를 유지한다."""
+        route = self._read_routes[BarcodeQueryAssistantRoute.name]
+        assert isinstance(route, BarcodeQueryAssistantRoute)
+        if decision.intent == "video_count":
+            return route.answer_video_count(self.request, barcode, decision.target_date, decision.end_date)
+        if decision.intent == "last_recorded_at":
+            return route.answer_last_recorded_at(self.request, barcode, decision.target_date)
+        if decision.intent == "recorded_on_date" and decision.target_date is not None:
+            return route.answer_recorded_on_date(self.request, barcode, decision.target_date)
         return _natural_language_read_message(
-            "어떤 기록을 확인할지 조금 더 알려줘",
-            reason="ambiguous_request",
-            outcome="needs_input",
+            "확인할 녹화 날짜를 하루로 지정해줘", reason="date_confirmation_required", outcome="needs_input",
         )
 
     def answer(

@@ -13,6 +13,7 @@ from boxer_company.recordings import (
     analysis_scope,
     barcode_log,
     barcode_log_route,
+    failure_analysis,
     failure_route,
 )
 
@@ -95,6 +96,43 @@ def test_interpreted_analysis_uses_confirmed_day_and_existing_db_s3_analyzers(
     loader.assert_called_once_with(BARCODE)
     assert analyze.call_args.args == ("mock-s3", BARCODE, "2026-12-10")
     assert analyze.call_args.kwargs["include_live_enrichment"] is False
+
+
+@pytest.mark.parametrize(("stage", "module"), [("failure", failure_route), ("log", barcode_log_route)])
+def test_log_skills_share_only_verified_counts_and_findings(stage, module, tmp_path):
+    # 서버가 보여줄 원문과 코드 참고 자료가 있어도 모델에는 판정만 전달한다.
+    turn, _ = _turn(f"{BARCODE} 2026-12-10 구버전 장비의 녹화 실패 원인 분석")
+    route = turn.routes_for_stage(stage)[0]
+    skill = "barcode_log_errors" if stage == "log" else route.name
+    source = tmp_path / "lib" / "Recorder"
+    source.mkdir(parents=True)
+    (source / "index.js").write_text("finishRecording('private-code')", encoding="utf-8")
+    log = {
+        "request": {"barcode": BARCODE, "date": "2026-12-10"},
+        "summary": {"errorLineCount": 2},
+        "records": [{
+            "deviceName": "MB2-X00001", "hospitalName": "테스트병원", "recordingsOnDateCount": 0,
+            "sessions": {"sessionCount": 1, "abnormalCount": 0},
+            "errorLineCount": 2, "scanEventCount": 3, "classificationTags": ["untrusted"],
+            "errorGroups": [{"component": "ffmpeg", "signature": "https://private.invalid/log"}],
+        }],
+    }
+    scope = analysis_scope.InterpretedAnalysisScope(skill, BARCODE, date(2026, 12, 10))
+    with (
+        patch.object(failure_analysis, "_resolve_snapshot_path", return_value=tmp_path) as snapshot,
+        patch.object(module, "_analyze_barcode_log_errors", return_value=(f"{BARCODE} 원문", log)) as analyze,
+    ):
+        result = route.read_evidence(turn.request, interpreted=scope)
+    analyze.assert_called_once()
+    assert BARCODE in result.response.messages[0].body
+    assert not result.response.used_llm
+    assert result.facts["errorLineCount"] == 2
+    assert result.facts["assessment"] == "녹화 & 업로드 실패로 판단"
+    if stage == "failure":
+        snapshot.assert_called_once_with("legacy")
+        assert result.facts["codeReferenceTopics"]
+    for raw in (BARCODE, "MB2-X00001", "테스트병원", "private", "원문", "untrusted"):
+        assert raw not in str(result.evidence())
 
 
 @pytest.mark.parametrize("day", [date(2026, 12, 10), None])

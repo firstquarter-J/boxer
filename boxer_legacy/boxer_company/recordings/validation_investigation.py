@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from functools import cached_property
 from typing import Any
@@ -20,6 +21,7 @@ from boxer_company.accounts.barcode_validation import (
     _load_restriction_history,
     _normalize_special_barcode_type,
 )
+from boxer_company.assistant.agent.result import SkillResult
 from boxer_company.config import settings
 from boxer_company.config.deployment import (
     get_deployment_profile,
@@ -47,7 +49,11 @@ _SYNC_FAILURE = re.compile(
     r"Scheduled barcode sync failed|Initial barcode sync (?:failed|did not complete)"
 )
 _KNOWN_RESULTS = _BLOCKING_BARCODE_RESULTS | {"EXPIRED", "VALID", "NOT_REGISTERED"}
-_LOOKUP_ERROR = "조회 중 오류가 발생해 해당 근거를 확인하지 못했어."
+
+
+def _failure(source: str, notice: str = "조회 중 오류가 발생해 해당 근거를 확인하지 못했어.") -> SkillResult:
+    """공급자 예외나 접근 제한을 정상 조회 후 근거가 없는 경우와 구분한다."""
+    return SkillResult(source=source, outcome="failed", notice=notice, reason="validation_lookup_failed")
 
 
 @dataclass(frozen=True)
@@ -91,18 +97,19 @@ def _config(stamp: str, payload: str) -> _Config | None:
     return _Config(stamp, version, check, cursor)
 
 
-def _sync_event(line: str) -> str:
+def _sync_event(line: str) -> tuple[str, str | None] | None:
+    """서버 표시 문장을 재해석할 필요 없이 이벤트 종류와 기준일만 분리한다."""
     if _SYNC_FAILURE.search(line):
-        return "동기화 실패"
+        return "동기화 실패", None
     if "Barcode sync stopped without date progress" in line:
-        return "기준일 미전진"
+        return "기준일 미전진", None
     if "Scheduled barcode sync completed" in line:
-        return "예약 동기화 종료"
+        return "예약 동기화 종료", None
     match = _SYNC_DATE.search(line)
     if match:
         event = "증분 요청" if "requestSyncDate=" in line else "기준일 저장"
-        return f"{event} {match[1]}"
-    return ""
+        return event, match[1]
+    return None
 
 
 def _log_clock(line: str, date_label: str) -> str | None:
@@ -157,15 +164,17 @@ class ValidationInvestigation:
         self._date = log_date
         self._get_s3_client = get_s3_client
         self._configs: list[_Config] = []
-        self._sync: list[str] = []
+        # 출력과 모델이 함께 쓰는 최근 세 건만 보관한다. 동기화 재시도 횟수만큼 메모리가 늘지 않는다.
+        self._sync: deque[dict[str, str | None]] = deque(maxlen=3)
         self._missing: list[str] = []
-        self._answers: dict[str, str] = {}
+        self._failed_days: list[str] = []
+        self._answers: dict[str, SkillResult] = {}
         self._scan_evidence: _Scan | None = None
         self._registration: datetime | None = None
         self._updated: datetime | None = None
         self._pink_without_exception = False
         self._checked_sync = False
-        self._clarification = ""
+        self._clarification: SkillResult | None = None
         self.resolved_date: str | None = None
 
     @property
@@ -173,22 +182,17 @@ class ValidationInvestigation:
         return bool(self._clarification)
 
     @property
-    def has_scan_evidence(self) -> bool:
-        # 서버 등록 이력이나 동기화 기록만으로는 해당 스캔의 판정을 확인할 수 없다.
-        return self._scan_evidence is not None
-
-    @property
     def verified_version(self) -> str | None:
         return self._scan_evidence.version if self._scan_evidence else None
 
-    def _clarify(self, message: str) -> str:
-        self._clarification = message
-        return message
+    def _clarify(self, message: str) -> SkillResult:
+        self._clarification = SkillResult(outcome="needs_input", notice=message, reason="scan_target_required")
+        return self._clarification
 
     def conclusion(self) -> str:
         """이미 조회한 관찰값만 대조한다. 모델의 계획과 무관하게 추가 DB/S3 호출을 하지 않는다."""
-        if self.needs_input:
-            return self._clarification
+        if self._clarification:
+            return self._clarification.notice
         scan = self._scan_evidence
         if not scan:
             return "해당 녹화의 장비 검증 판정을 확인하지 못해 허용 원인은 미확정이야."
@@ -227,24 +231,27 @@ class ValidationInvestigation:
             )
         return answer + " 장비의 목록 반영 시점은 확인이 필요해."
 
-    def lookup(self, tool: str) -> str:
+    def lookup(self, tool: str) -> SkillResult:
+        """도구별 관측값과 서버 표시를 분리한다. 실패한 조회도 같은 요청 안에서 재시도하지 않는다."""
         if tool not in {"restriction_history", "scan_validation", "sync_history"}:
             raise ValueError("unknown_validation_tool")
-        if self.needs_input:
+        if self._clarification:
             return self._clarification
         if tool not in self._answers:
             try:
                 self._answers[tool] = self._lookup(tool)
             except (KeyError, MySQLError, OSError, OverflowError, RuntimeError, ValueError):
                 # 외부 예외에는 SQL, 연결 정보나 S3 키가 포함될 수 있다.
-                self._answers[tool] = _LOOKUP_ERROR
+                self._answers[tool] = _failure("DB" if tool == "restriction_history" else "DB+S3")
         return self._answers[tool]
 
-    def _lookup(self, tool: str) -> str:
+    def _lookup(self, tool: str) -> SkillResult:
         # 한국용 마미박스 검증 정책과 장비 로그 시각을 다른 배포에 적용하지 않는다.
         profile = get_deployment_profile()
         if profile.country != "kr" or profile.timezone_name != "Asia/Seoul":
-            return "이 바코드 검증 분석은 한국 장비만 지원해."
+            return SkillResult(
+                outcome="no_evidence", notice="이 바코드 검증 분석은 한국 장비만 지원해.", reason="unsupported_country",
+            )
         if not re.fullmatch(r"[0-9]{11}", self._barcode) or not re.fullmatch(
             r"MB2-[A-Z0-9]{1,32}", self._device
         ):
@@ -256,20 +263,21 @@ class ValidationInvestigation:
             except ValueError:
                 return self._clarify("녹화 날짜를 YYYY-MM-DD 형식으로 알려줘.")
         if not all((core.DB_HOST, core.DB_USERNAME, core.DB_PASSWORD, core.DB_DATABASE)):
-            return "DB 설정이 없어 이력을 확인할 수 없어."
+            return _failure("DB", "DB 설정이 없어 이력을 확인할 수 없어.")
         if tool == "restriction_history":
             return self._restriction()
         if not core.S3_QUERY_ENABLED or not settings.S3_LOG_BUCKET:
-            return "저장 로그 조회가 비활성화되어 장비 판정을 확인할 수 없어."
-        if isinstance(self._target, str):
+            return _failure("S3", "저장 로그 조회가 비활성화되어 장비 판정을 확인할 수 없어.")
+        if isinstance(self._target, SkillResult):
             return self._target
         if tool == "scan_validation":
             return self._scan(self._target)
         return self._sync_history(self._target)
 
-    def _restriction(self) -> str:
+    def _restriction(self) -> SkillResult:
         row, exception = _load_restriction_history(self._barcode)
         parts = ["서버 제한 목록(KST)"]
+        facts: dict[str, object] = {}
         if row:
             kind = _normalize_special_barcode_type(row.get("type"))
             label = kind if kind in _BLOCKING_SPECIAL_TYPE_LABELS else "기타"
@@ -278,6 +286,8 @@ class ValidationInvestigation:
             self._pink_without_exception = kind == "FREE" and not exception
             registered = _format_local_datetime(row.get("createdAt"))
             updated = _format_local_datetime(row.get("updatedAt"))
+            # 사유, 등록자나 바코드는 제외하고 현재 유형과 변경 이력만 대조한다.
+            facts["restriction"] = {"type": label, "createdAt": registered, "updatedAt": updated}
             if self._registration and self._registration == self._updated:
                 parts.append(f"{label} 등록과 최종 갱신 {registered}.")
             else:
@@ -285,17 +295,21 @@ class ValidationInvestigation:
         else:
             parts.append("현재 등록 기록 없음.")
         if exception:
+            dates = {
+                key: _format_local_datetime(exception.get(key)) for key in ("createdAt", "updatedAt", "deletedAt")
+            }
+            facts["exception"] = dates
             parts.append(
-                f"핑크 예외 등록 {_format_local_datetime(exception.get('createdAt'))}, "
-                f"변경 {_format_local_datetime(exception.get('updatedAt'))}, "
-                f"해제 {_format_local_datetime(exception.get('deletedAt'))}."
+                f"핑크 예외 등록 {dates['createdAt']}, 변경 {dates['updatedAt']}, 해제 {dates['deletedAt']}."
             )
         else:
             parts.append("핑크 예외 이력 없음.")
-        return " ".join(parts)
+        return SkillResult(
+            source="DB", outcome="answered" if facts else "no_evidence", facts=facts, notice=" ".join(parts),
+        )
 
     @cached_property
-    def _target(self) -> datetime | str:
+    def _target(self) -> datetime | SkillResult:
         # 날짜가 없을 때 최신 30건이나 첫 녹화 장비로 추정하지 않는다.
         start, end = _local_date_to_utc_range(self._date) if self._date else (None, None)
         try:
@@ -307,14 +321,20 @@ class ValidationInvestigation:
             )
         except (MySQLError, OSError, RuntimeError):
             # 두 로그 도구의 공통 선행 조회 실패도 캐시해 한 요청에서 재접속하지 않는다.
-            return _LOOKUP_ERROR
+            return _failure("DB")
         count = int(row["recordingCount"])
         if not count:
-            return "지정한 바코드와 장비에 일치하는 녹화 DB 기록이 없어 장비 로그는 조회하지 않았어."
+            return SkillResult(
+                source="DB", outcome="no_evidence", reason="missing_scan_result",
+                notice="지정한 바코드와 장비에 일치하는 녹화 DB 기록이 없어 장비 로그는 조회하지 않았어.",
+            )
         first = _to_local_datetime(row.get("firstRecordedAt"))
         last = _to_local_datetime(row.get("lastRecordedAt"))
         if not first or not last or (self._date and first.date().isoformat() != self._date):
-            return "녹화 시각이 확인되지 않아 장비 로그는 조회하지 않았어."
+            return SkillResult(
+                source="DB", outcome="no_evidence", reason="missing_scan_result",
+                notice="녹화 시각이 확인되지 않아 장비 로그는 조회하지 않았어.",
+            )
         if first.date() != last.date():
             return self._clarify("해당 장비에서 같은 바코드가 여러 날 녹화됐어. 조사할 날짜를 알려줘.")
         if count > 1:
@@ -330,8 +350,13 @@ class ValidationInvestigation:
         label = day.isoformat()
         try:
             data = _fetch_s3_device_log_lines(self._s3, self._device, label, tail_only=False)
-        except (BotoCoreError, ClientError, OSError, RuntimeError):
-            data = {}
+        except (BotoCoreError, ClientError, OSError, RuntimeError, ValueError):
+            self._failed_days.append(label)
+            return []
+        # GetObject 전용 권한으로 파일 부재와 접근 제한을 구분할 수 없을 때도 실패로 둔다.
+        if data.get("lookup_status") == "not_found_or_forbidden":
+            self._failed_days.append(label)
+            return []
         if not data.get("found") or not data.get("lines"):
             self._missing.append(label)
             return []
@@ -348,7 +373,7 @@ class ValidationInvestigation:
                 if cfg:
                     self._configs.append(cfg)
             elif event := _sync_event(line):
-                self._sync.append(f"{stamp} {event}")
+                self._sync.append({"at": stamp, "kind": event[0], "cursor": event[1]})
         return lines
 
     @cached_property
@@ -368,11 +393,17 @@ class ValidationInvestigation:
         after = next((c for c in self._configs if c.stamp >= stamp), None)
         return before, after
 
-    def _scan(self, target: datetime) -> str:
+    def _scan(self, target: datetime) -> SkillResult:
+        """녹화 당일의 판정만 성공으로 본다. 전후 로그의 누락은 앱 버전 판정에만 영향을 준다."""
         result, failure, started = self._observation
         parts = [f"녹화 DB(KST) {target:%Y-%m-%d %H:%M:%S}."]
         if not result:
-            return " ".join(parts + ["같은 시각의 장비 스캔 판정을 확인할 수 없어."])
+            if target.date().isoformat() in self._failed_days:
+                return _failure("S3", f"{parts[0]} 당일 로그 조회 실패로 장비 스캔 판정을 확인할 수 없어.")
+            return SkillResult(
+                source="DB+S3", outcome="no_evidence", reason="missing_scan_result",
+                notice=f"{parts[0]} 같은 시각의 장비 스캔 판정을 확인할 수 없어.",
+            )
         parts.append(f"스캔 판정 {result}.")
         before, after = self._bracket(target)
         # v2.11.314~322의 BarcodeManager.isValidBarcode와 app.js에서 확인한 정책이다.
@@ -398,30 +429,61 @@ class ValidationInvestigation:
                 parts.append("스캔 당시 버전의 미등록 처리 정책은 확인이 필요해.")
         if started:
             parts.append(f"장비 녹화 시작 {started}.")
-        return " ".join(parts)
+        # 장비 자체의 바코드 DB 조회 오류는 실제 스캔에서 관측한 사건이다.
+        # 박서가 S3 조회에 실패한 경우와 구분해서 모델의 추가 조사 근거로 전달한다.
+        return SkillResult(
+            source="DB+S3", notice=" ".join(parts),
+            facts={
+                "recordedAt": target.isoformat(), "result": result, "deviceQueryError": failure,
+                "verifiedVersion": version, "recordingStartedAt": started or None,
+            },
+        )
 
-    def _sync_history(self, target: datetime) -> str:
+    def _sync_history(self, target: datetime) -> SkillResult:
+        """스캔 전후 설정과 최근 동기화만 공유한다. 일부 날짜에 실패해도 확인한 관측값은 보존한다."""
         _ = self._observation
         before, after = self._bracket(target)
+        configs = [c for c in (before, after) if c]
         parts = ["장비 설정과 동기화 이력(KST)"]
         if before and after and before == after:
             parts.append(before.describe(after.stamp))
         else:
-            parts.extend(c.describe() for c in (before, after) if c)
+            parts.extend(c.describe() for c in configs)
         if after:
             changed = next(
                 (c for c in self._configs if c.stamp > after.stamp and c.cursor != after.cursor), None
             )
             if changed:
+                configs.append(changed)
                 parts.append(changed.describe())
-        self._checked_sync = bool(before or after or self._sync)
-        parts.extend(event + "." for event in self._sync[-3:])
-        if not self._sync:
-            parts.append("조회 범위에 증분 요청과 결과 기록이 없어 실행 여부는 미확인.")
+        events = list(self._sync)
+        # 빈 설정도 스캔과 가장 가까운 시점이면 보존해야 낡은 앱 버전을 대신 쓰지 않는다.
+        # 다만 시각만 있고 세 항목이 전부 미확인이면 동기화 근거가 확보된 것은 아니다.
+        self._checked_sync = bool(events) or any(
+            value != "미확인" for config in configs for value in (config.version, config.check, config.cursor)
+        )
+        for event in events:
+            cursor = f" {event['cursor']}" if event["cursor"] else ""
+            parts.append(f"{event['at']} {event['kind']}{cursor}.")
+        if not events:
+            parts.append("증분 요청과 결과 기록을 확인하지 못해 실행 여부는 미확인.")
         if self._missing:
-            parts.append(f"로그 확인 불가 {', '.join(self._missing)}.")
+            parts.append(f"로그 미수집 {', '.join(self._missing)}.")
+        if self._failed_days:
+            parts.append(f"로그 확인 불가(조회 실패) {', '.join(self._failed_days)}.")
         parts.append(
             "cfg1_barcode_sync_date는 다음 증분 조회 시작일(당일 포함)이야. "
             "마지막 성공 시각이나 그날까지 전체 반영을 뜻하지 않아."
         )
-        return "\n".join(parts)
+        notice = "\n".join(parts)
+        if not self._checked_sync:
+            if self._failed_days:
+                return _failure("S3", notice)
+            return SkillResult(source="S3", outcome="no_evidence", notice=notice)
+        return SkillResult(
+            source="S3", notice=notice,
+            facts={
+                "configs": [asdict(config) for config in configs], "events": events,
+                "missingDays": self._missing, "failedDays": self._failed_days,
+            },
+        )

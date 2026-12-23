@@ -10,6 +10,7 @@ from boxer_company.assistant.answer_composer import (
     CompanyEvidenceAnswerComposer,
     CompanyEvidenceAnswerComposerDeps,
     CompanyEvidenceAnswerPolicy,
+    EvidenceAnswer,
 )
 from boxer_company.assistant.contracts import (
     CompanyAssistantRequest,
@@ -84,7 +85,14 @@ class CompanyNotionAssistantRoute:
         request: CompanyAssistantRequest,
         skill: str,
     ) -> CompanyAssistantResult | None:
-        """노션을 선택한 뒤에는 표현을 재분류하지 않고 현재 질문의 검색어만 사용한다."""
+        """기존 직접 호출에서만 검색과 답변 작성을 함께 마친다."""
+        answer = self.read_selected(request, skill)
+        return answer.resolve() if isinstance(answer, EvidenceAnswer) else answer
+
+    def read_selected(
+        self, request: CompanyAssistantRequest, skill: str,
+    ) -> EvidenceAnswer | CompanyAssistantResult | None:
+        """허용된 노션 검색만 실행하고 본문 근거가 있으면 답변 정책과 출처를 반환한다."""
         if skill != self.name:
             return None
 
@@ -156,7 +164,7 @@ class CompanyNotionAssistantRoute:
                 },
                 "companyNotionReferences": notion_references,
             }
-            return self._answer_with_evidence(
+            return self._evidence_answer(
                 request,
                 evidence_payload=evidence_payload,
                 sources=sources,
@@ -175,20 +183,20 @@ class CompanyNotionAssistantRoute:
                 fallback_reason="retrieval_error",
             )
 
-    def _answer_with_evidence(
+    def _evidence_answer(
         self,
         request: CompanyAssistantRequest,
         *,
         evidence_payload: dict[str, Any],
         sources: tuple[SourceReference, ...],
-    ) -> CompanyAssistantResult:
+    ) -> EvidenceAnswer:
         fallback_body = (
             "**회사 Notion 문서 답변**\n"
             "관련 문서는 찾았지만 지금은 답변을 만들지 못했어. 아래 원문을 확인해줘"
         )
         # 전사 Work Board 답변은 Slack/Web 과거 대화 대신 조회한 문서 발췌만 근거로 쓴다.
-        result = self._composer.compose(
-            request,
+        return EvidenceAnswer(
+            self._composer, request,
             evidence=evidence_payload,
             policy=CompanyEvidenceAnswerPolicy(
                 route="company_notion_qa",
@@ -207,7 +215,12 @@ class CompanyNotionAssistantRoute:
                 ),
             ),
             sources=sources,
+            finish=self._finish_answer,
         )
+
+    @staticmethod
+    def _finish_answer(result: CompanyAssistantResult) -> CompanyAssistantResult:
+        """원문 노출 위험이 있는 생성 결과는 공통 답변 단계에서도 출처까지 제거한다."""
         if result.fallback_reason == "answer_validation_failed":
             # 생성 결과가 내부 지시문이나 과도한 문서 원문을 포함하면
             # 근거 링크도 덧붙이지 않고 동일한 보안 거부문으로 종료한다.

@@ -19,6 +19,8 @@ records = validation_fixtures.records
 def runtime(monkeypatch):
     monkeypatch.setattr(settings, "AGENT_ENABLED", True)
     monkeypatch.setattr(factory.core_settings, "LLM_PROVIDER", "ollama")
+    monkeypatch.setattr(factory.core_settings, "LLM_SYNTHESIS_ENABLED", True)
+    monkeypatch.setattr(factory, "_create_cached_ollama_health_loader", lambda: lambda: {"ok": True})
     monkeypatch.setattr(factory, "_build_s3_client", Mock(return_value=object()))
     return factory.create_company_assistant_runtime(natural_language_read_enabled=True)
 

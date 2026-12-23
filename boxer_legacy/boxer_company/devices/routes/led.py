@@ -11,6 +11,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from boxer_company.assistant.answer_composer import (
     CompanyEvidenceAnswerComposer,
     CompanyEvidenceAnswerPolicy,
+    EvidenceAnswer,
 )
 from boxer_company.assistant.commonmark import slack_mrkdwn_to_commonmark
 from boxer_company.assistant.contracts import (
@@ -224,7 +225,7 @@ class DeviceLedLogAssistantRoute:
 
 
 class DeviceLedPatternGuideAssistantRoute:
-    """LED 상태표와 Notion 참고 근거를 composer로 답변한다."""
+    """LED 상태표와 Notion 참고 자료를 조회해 최종 답변의 근거로 제공한다."""
 
     name = "device_led_pattern_guide"
 
@@ -261,12 +262,13 @@ class DeviceLedPatternGuideAssistantRoute:
             return None
         return self.answer_selected(request, self.name)
 
-    def answer_selected(
-        self,
-        request: CompanyAssistantRequest,
-        skill: str,
-    ) -> CompanyAssistantResult | None:
-        """서버가 선택을 확인한 뒤 LED 상태표와 문서로 안내한다. 장비에 접속하지 않는다."""
+    def answer_selected(self, request: CompanyAssistantRequest, skill: str) -> CompanyAssistantResult | None:
+        """기존 직접 호출만 조회와 답변 생성을 한 번에 처리한다."""
+        answer = self.read_selected(request, skill)
+        return answer.resolve() if isinstance(answer, EvidenceAnswer) else answer
+
+    def read_selected(self, request: CompanyAssistantRequest, skill: str) -> EvidenceAnswer | None:
+        """서버가 선택을 확인한 뒤 LED 상태표와 문서만 읽는다. 장비에 접속하지 않는다."""
         if skill != self.name:
             return None
         request = replace(request, question=_clean_message(request.question))
@@ -282,17 +284,14 @@ class DeviceLedPatternGuideAssistantRoute:
             evidence_payload["notionPlaybooks"] = notion_references
             evidence_payload["notionReferences"] = notion_references
 
-        fallback_with_references = _append_notion_reference_section(
-            fallback_text,
-            notion_references,
-        )
-        sources = _build_sources(notion_references)
-        result = self._composer.compose(
+        # 모델 답변과 기본 안내 모두 같은 출처를 사용한다. 답변이 정해진 뒤 링크를 한 번만 붙인다.
+        return EvidenceAnswer(
+            self._composer,
             request,
             evidence=evidence_payload,
             policy=CompanyEvidenceAnswerPolicy(
                 route=self.name,
-                fallback_message=fallback_with_references,
+                fallback_message=fallback_text,
                 timeout_message=self._timeout_message,
                 # 상태표와 문서로 답할 때는 스레드에 있는 타인의 발화나 지시를 재전송하지 않는다.
                 include_context=False,
@@ -302,11 +301,8 @@ class DeviceLedPatternGuideAssistantRoute:
                 max_tokens=280,
                 answer_validator=_is_valid_led_pattern_answer,
             ),
-            sources=sources,
-        )
-        return _normalize_result_messages(
-            result,
-            notion_references=notion_references,
+            sources=_build_sources(notion_references),
+            finish=lambda result: _normalize_result_messages(result, notion_references=notion_references),
         )
 
     def _load_notion_references(

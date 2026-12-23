@@ -39,13 +39,14 @@ def test_db_query_errors_and_sync_failures_are_distinct(records):
     )
     case = _case()
     restriction = case.lookup("restriction_history")
-    assert "현재 등록 기록 없음" in restriction and "해제 2026-12-03 09:40:31" in restriction
+    assert "현재 등록 기록 없음" in restriction.notice and "해제 2026-12-03 09:40:31" in restriction.notice
     sync = case.lookup("sync_history")
-    assert not case.has_scan_evidence
+    assert case.verified_version is None
     scan = case.lookup("scan_validation")
-    assert "장비 DB 조회 오류로" in scan and "목록 누락 여부는 미확정" in scan
-    assert "증분 요청 2026-11-26" in sync and "동기화 실패" in sync
-    assert _PRIVATE not in scan + sync
+    assert scan.outcome == "answered" and scan.facts["deviceQueryError"] is True
+    assert "장비 DB 조회 오류로" in scan.notice and "목록 누락 여부는 미확정" in scan.notice
+    assert "증분 요청 2026-11-26" in sync.notice and "동기화 실패" in sync.notice
+    assert _PRIVATE not in str((scan, sync))
 
 
 @pytest.mark.parametrize(
@@ -56,8 +57,9 @@ def test_empty_or_ambiguous_device_match_never_reads_device_logs(count, last, as
     db, _, fetch, _, row = records
     row.update(recordingCount=count, lastRecordedAt=last)
     case = _case(None)
-    assert case.lookup("sync_history") == case.lookup("scan_validation")
-    assert case.needs_input == ask and not case.has_scan_evidence
+    scan = case.lookup("scan_validation")
+    assert case.lookup("sync_history") == scan
+    assert scan.outcome == ("needs_input" if ask else "no_evidence")
     assert case.resolved_date is None
     db.assert_called_once()
     fetch.assert_not_called()
@@ -74,8 +76,7 @@ def test_scan_validation_does_not_borrow_next_scan_or_other_date(changed, record
         daily[_DAY][3] = daily[_DAY][3].replace(_BARCODE, "00000000001")
     case = _case()
     answer = case.lookup("scan_validation")
-    assert "NOT_REGISTERED" not in answer and "확인할 수 없어" in answer
-    assert not case.has_scan_evidence
+    assert answer.outcome == "no_evidence" and not answer.facts and "확인할 수 없어" in answer.notice
 
 
 def test_unknown_firmware_does_not_borrow_another_versions_policy(records):
@@ -84,8 +85,8 @@ def test_unknown_firmware_does_not_borrow_another_versions_policy(records):
     case = _case()
     scan = case.lookup("scan_validation")
     assert case.verified_version is None
-    assert "NOT_REGISTERED" in scan and "정책은 확인이 필요" in scan
-    assert "녹화를 허용" not in scan
+    assert scan.facts["result"] == "NOT_REGISTERED" and "정책은 확인이 필요" in scan.notice
+    assert "녹화를 허용" not in scan.notice
 
 
 def test_us_deployment_cannot_read_korean_restriction_evidence(monkeypatch, records):
@@ -97,7 +98,7 @@ def test_us_deployment_cannot_read_korean_restriction_evidence(monkeypatch, reco
     case.lookup("scan_validation")
     case.lookup("sync_history")
     case.lookup("restriction_history")
-    assert not case.has_scan_evidence and case.resolved_date is None
+    assert case.resolved_date is None
     db.assert_not_called()
     history.assert_not_called()
     fetch.assert_not_called()
@@ -111,9 +112,9 @@ def test_provider_exceptions_and_missing_logs_never_leak_raw_details(records):
     restriction = case.lookup("restriction_history")
     scan = case.lookup("scan_validation")
     sync = case.lookup("sync_history")
-    assert "오류" in restriction and "확인할 수 없어" in scan and "로그 확인 불가" in sync
-    assert _PRIVATE not in restriction + scan + sync
-    assert not case.has_scan_evidence
+    assert all(result.outcome == "failed" and not result.facts for result in (restriction, scan, sync))
+    assert "오류" in restriction.notice and "확인할 수 없어" in scan.notice and "로그 확인 불가" in sync.notice
+    assert _PRIVATE not in str((restriction, scan, sync))
 
 
 @pytest.mark.parametrize("variant", ["later", "exception", "disabled", "error"])

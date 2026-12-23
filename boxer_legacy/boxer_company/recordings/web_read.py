@@ -13,21 +13,25 @@ from pymysql import MySQLError
 
 from boxer.core import settings as core_settings
 from boxer_company.assistant.agent.loop import ReadAgent
+from boxer_company.assistant.agent.result import SkillResult
 from boxer_company.assistant.agent.skills import SUMMARY_TOOLS
 from boxer_company.assistant.contracts import (
     CompanyAssistantRequest,
     CompanyAssistantResult,
     build_message_result,
 )
-from boxer_company.assistant.natural_language_read import _barcodes, _clean_message
+from boxer_company.assistant.natural_language_read import (
+    NATURAL_LANGUAGE_READ_TIMEOUT_SEC,
+    _barcodes,
+    _clean_message,
+)
 from boxer_company.assistant.prompt_security import is_prompt_exfiltration_attempt
 from boxer_company.assistant.routing.common import _DEVICE_NAME_TOKEN_PATTERN
 from boxer_company.assistant.routing.read import (
     has_recording_status_filter,
     has_structured_location_filter,
 )
-from boxer_company.integrations import box_db
-from boxer_company.recordings.agent_summary import load_barcode_summary
+from boxer_company.recordings.agent_summary import load_barcode_summary, summary_result
 from boxer_company.recordings.device_summary import load_recording_summary
 from boxer_company.recordings.query_dates import recording_count_dates
 
@@ -92,6 +96,10 @@ class WebRecordingQuery:
     def expired(self) -> bool:
         return self.clock() >= self.deadline
 
+    def can_call_model(self) -> bool:
+        """계획과 답변 모두 현재 웹 요청의 남은 시간 내에 시도할 수 있을 때만 시작한다."""
+        return (self.deadline - self.clock()).total_seconds() >= NATURAL_LANGUAGE_READ_TIMEOUT_SEC
+
     def validate(self, tools: tuple[str, ...]) -> CompanyAssistantResult | None:
         """이어 쓰는 도구도 최초 선택과 같은 장비, 날짜 조건으로 제한한다."""
         if not tools or not set(tools) <= SUMMARY_TOOLS:
@@ -106,21 +114,18 @@ class WebRecordingQuery:
         if device_seq is not None:
             assert self.start is not None
             row = load_recording_summary([device_seq], self.start)
-            last = row["lastRecordedAt"]
         else:
             assert self.barcode is not None
             row = load_barcode_summary(self.barcode, self.start, self.end)
-            recorded_at = box_db._to_local_datetime(row.get("lastRecordedAt"))
-            last = recorded_at.isoformat(timespec="seconds") if recorded_at else None
         return {
             "source": "recordings", "deviceSeq": device_seq, "deviceName": device_name,
             "startDate": self.start.isoformat() if self.start else None,
             "endDate": (self.end or self.start).isoformat() if self.start else None,
             "queriedAt": self.clock().astimezone(KST).isoformat(timespec="seconds"),
-            "count": int(row["recordingCount"]), "lastRecordedAt": last,
+            "count": row["recordingCount"], "lastRecordedAt": row["lastRecordedAt"],
         }
 
-    def read(self, name: str) -> CompanyAssistantResult:
+    def read(self, name: str) -> SkillResult:
         """건수와 마지막 시각은 같은 행을 공유한다. 조회 실패도 같은 질문에서 재시도하지 않는다."""
         if not self.tools and core_settings.DB_QUERY_ENABLED and not self.expired():
             try:
@@ -129,16 +134,14 @@ class WebRecordingQuery:
                 self.evidence = None
         self.tools.append(name)
         if self.evidence is None or self.expired():
-            return build_message_result(route=name, outcome="failed", body=_UNAVAILABLE)
-        count, last = self.evidence["count"], self.evidence["lastRecordedAt"]
-        if not count:
-            text = "녹화 기록은 0건이에요. 촬영 시도 여부는 기록만으로 확인할 수 없어요."
-        elif name == "last_recorded_at":
-            text = (f"마지막 녹화 시각은 {datetime.fromisoformat(last):%Y-%m-%d %H:%M:%S}이에요."
-                    if last else "마지막 녹화 시각은 확인할 수 없어요.")
-        else:
-            text = f"녹화 기록은 {count:,}건이에요."
-        return build_message_result(route=name, outcome="answered", body=text)
+            return SkillResult(
+                source="recordings", outcome="failed", notice=_UNAVAILABLE, reason="recording_summary_failed",
+            )
+        # 화면에 표시할 원본 근거와 달리, 모델은 이 질의에 필요한 숫자와 날짜만 본다.
+        return summary_result(
+            name, start=self.start, end=self.end,
+            count=self.evidence["count"], last=self.evidence["lastRecordedAt"],
+        )
 
 
 def answer_web_recording(
@@ -214,7 +217,7 @@ def answer_web_recording(
     resume = previous.tools if date_only and previous else ()
     query = WebRecordingQuery(device, barcode, start, end, resume, deadline, clock)
     result = agent.run(request, query.read, web=query)
-    if query.expired():
+    if query.expired() or (result and result.fallback_reason == "timeout"):
         return WebRecordingAnswer("failed", _TIMEOUT, used_llm=bool(result and result.used_llm))
     if result is None or result.outcome == "needs_input":
         text = _DATE_REQUIRED if result and result.route == "web_recording_read" else _UNSUPPORTED
@@ -222,7 +225,8 @@ def answer_web_recording(
     if result.outcome == "denied":
         return WebRecordingAnswer("denied", _UNSUPPORTED, used_llm=result.used_llm)
     # 후속 선택이 잘못되었거나 시간 제한에 걸리면 부분 결과를 다음 질문의 범위로 저장하지 않는다.
-    if result.outcome != "answered" or result.fallback_reason or not query.evidence:
+    # 집계는 읽었지만 마지막 시각이 비어 있으면 웹에서도 그 안내를 그대로 표시한다.
+    if result.outcome not in {"answered", "no_evidence"} or result.fallback_reason or not query.evidence:
         text = _UNAVAILABLE if query.tools else "질문의 조회 범위를 해석할 수 없어요. 다시 시도해 주세요."
         return WebRecordingAnswer("failed", text, used_llm=result.used_llm)
 

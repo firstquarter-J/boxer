@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import logging
 import re
+from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 from urllib.parse import urlsplit
 
@@ -36,7 +36,6 @@ from boxer_company.knowledge.answer_safety import (
 )
 from boxer_company.knowledge.evidence_rules import (
     _build_company_retrieval_rules,
-    _is_notion_doc_general_overview_question,
     _transform_company_retrieval_payload,
 )
 from boxer_company.knowledge.playbooks import (
@@ -46,7 +45,6 @@ from boxer_company.knowledge.playbooks import (
     _resolve_playbook_page_id,
     _select_notion_references,
 )
-
 
 NotionReferenceSelector = Callable[
     [str, dict[str, Any]],
@@ -158,68 +156,20 @@ def sanitize_notion_playbook_references(
     return sanitized
 
 
+_ANSWER_UNAVAILABLE = "운영 문서는 찾았지만 답변을 작성하지 못했어. 잠시 후 다시 시도해줘."
+
+
 def build_notion_playbook_fallback(
     question: str,
     references: list[dict[str, Any]],
 ) -> str:
-    """세부 전용 formatter가 없어도 문서 발췌만으로 안전한 최소 답변을 만든다."""
+    """검증된 차단 정책 외에는 문서 발췌로 답변을 대신 만들지 않는다."""
     if not references:
-        return (
-            "**문서 기반 답변**\n"
-            "• 결론: 관련 운영 문서를 찾지 못했어\n"
-            "• 확인: 증상이나 키워드를 더 구체적으로 말해줘\n"
-            "• 조치: 문서 제목이나 장애 증상을 같이 보내줘"
-        )
-
-    # 차단 정책은 일반 fallback의 세 줄 제한으로 예시와 설정 조합을 잃지 않게 한다.
+        return "관련 운영 문서를 찾지 못했어."
     if references[0].get("title") == _BARCODE_BLOCKING_POLICY_TITLE:
         lines = [str(line).strip() for line in references[0].get("previewLines") or []]
-        return "**문서 기반 답변**\n\n" + "\n".join(
-            f"- {line}" for line in lines if line
-        )
-
-    preview_lines: list[str] = []
-    for reference in references[:3]:
-        for raw_line in reference.get("previewLines") or []:
-            line = re.sub(r"^#+\s*|^[-*•]\s*", "", str(raw_line).strip())
-            line = re.sub(r"\s+", " ", line).strip()
-            line = re.sub(
-                r"^(결론|확인|조치|원인|상태|주의|전환|순서)\s*:\s*",
-                "",
-                line,
-            )
-            if not line or line in preview_lines:
-                continue
-            preview_lines.append(line[:180])
-            if len(preview_lines) >= 3:
-                break
-        if len(preview_lines) >= 3:
-            break
-
-    if _is_notion_doc_general_overview_question(question):
-        summary = " ".join(preview_lines[:3]).strip()
-        if not summary:
-            summary = "마미박스 운영 범위는 문서 기준 확인이 필요해."
-        return f"**문서 기반 답변**\n{summary}"
-
-    title = str(references[0].get("title") or "관련 운영 문서").strip()
-    conclusion = preview_lines[0] if preview_lines else f"`{title}` 기준 확인 필요"
-    confirmation = (
-        preview_lines[1]
-        if len(preview_lines) >= 2
-        else f"`{title}`의 전제와 현장 상태를 같이 확인해"
-    )
-    action = (
-        preview_lines[2]
-        if len(preview_lines) >= 3
-        else "문서 기준에 맞춰 우선 조치해"
-    )
-    return (
-        "**문서 기반 답변**\n"
-        f"• 결론: {conclusion}\n"
-        f"• 확인: {confirmation}\n"
-        f"• 조치: {action}"
-    )
+        return "**문서 기반 답변**\n\n" + "\n".join(f"- {line}" for line in lines if line)
+    return _ANSWER_UNAVAILABLE
 
 
 class PlaybookReferenceLookup(Protocol):
@@ -273,29 +223,12 @@ def _safe_notion_source(reference: dict[str, Any]) -> SourceReference | None:
     )
 
 
-def _notion_answer_preserves_fallback(
-    answer: str,
-    fallback: str,
-    *,
-    overview: bool,
-) -> bool:
-    normalized = (answer or "").strip()
-    if not normalized.startswith("**문서 기반 답변**"):
-        return False
-    if overview:
-        lowered = normalized.lower()
-        return "마미박스" in normalized and any(
-            token in lowered for token in ("운영", "녹화", "업로드", "병원")
-        )
-
-    if any(
-        required not in normalized
-        for required in ("• 결론:", "• 확인:", "• 조치:")
-    ):
-        return False
-    normalized_lower = normalized.lower()
-    fallback_lower = (fallback or "").lower()
-    # 운영상 중요한 고정 사실은 더 짧은 생성 답변에서 빠져도 fallback으로 닫는다.
+def _preserves_operating_facts(answer: str, references: list[dict[str, Any]]) -> bool:
+    """기존 문서 API가 요구하는 필수 정책을 누락한 답변은 전달하지 않는다."""
+    normalized_lower = answer.lower()
+    evidence = " ".join(
+        line for reference in references for line in reference.get("previewLines", ())[:3]
+    ).lower()
     critical_pairs = (
         ("cfg1_barcode_sync_date", "cfg1_barcode_sync_date"),
         ("약 10초 이상", "10초"),
@@ -305,7 +238,7 @@ def _notion_answer_preserves_fallback(
         ("ssh 연결 불가만으로는", "단정 못 해"),
     )
     return all(
-        source not in fallback_lower or target in normalized_lower
+        source not in evidence or target in normalized_lower
         for source, target in critical_pairs
     )
 
@@ -433,9 +366,12 @@ class NotionPlaybookQAAssistantRoute:
             sanitized = self._deps.sanitize_references(references)
             evidence["notionPlaybooks"] = sanitized
             evidence["notionReferences"] = sanitized
-            fallback = slack_mrkdwn_to_commonmark(
-                self._deps.build_fallback(request.question, sanitized)
-            ).strip()
+            # 제목이 같은 일반 문서는 고정 정책이 아니다. 서버에서 결정한 페이지 ID까지 대조한다.
+            fixed = references[0].get("pageId") == _resolve_playbook_page_id(_BARCODE_BLOCKING_POLICY_PAGE_ID)
+            fallback = (
+                slack_mrkdwn_to_commonmark(self._deps.build_fallback(request.question, sanitized)).strip()
+                if fixed else _ANSWER_UNAVAILABLE
+            )
             sources = tuple(
                 source
                 for source in (
@@ -465,7 +401,7 @@ class NotionPlaybookQAAssistantRoute:
             )
 
         # 확정된 세 정책은 그대로 답해 예시, 설정 조합과 설명 제외 범위를 보존한다.
-        if references[0].get("pageId") == _resolve_playbook_page_id(_BARCODE_BLOCKING_POLICY_PAGE_ID):
+        if fixed:
             return build_message_result(
                 route=self.name,
                 outcome="answered",
@@ -479,7 +415,7 @@ class NotionPlaybookQAAssistantRoute:
             policy=CompanyEvidenceAnswerPolicy(
                 route=self.name,
                 fallback_message=fallback,
-                fallback_outcome="answered",
+                fallback_outcome="failed",
                 fallback_on_timeout=True,
                 timeout_message=self._deps.timeout_message,
                 include_context=self._deps.looks_like_followup(
@@ -505,18 +441,9 @@ class NotionPlaybookQAAssistantRoute:
                 body=build_notion_document_security_refusal(),
                 fallback_reason="unsafe_generated_answer",
             )
-        if result.used_llm and not _notion_answer_preserves_fallback(
-            result.messages[0].body,
-            fallback,
-            overview=_is_notion_doc_general_overview_question(
-                request.question
-            ),
-        ):
+        if result.used_llm and not _preserves_operating_facts(result.messages[0].body, sanitized):
             return build_message_result(
-                route=self.name,
-                outcome="answered",
-                body=fallback,
-                sources=sources,
+                route=self.name, outcome="failed", body=fallback, sources=sources,
                 fallback_reason="answer_contract_mismatch",
             )
         return result

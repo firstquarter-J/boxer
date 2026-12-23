@@ -192,7 +192,7 @@ class MemoryEndToEndTests(unittest.TestCase):
         planner.answer.return_value = AnswerResult('{"action":"read","tools":["conversation"]}', "claude", True)
         assistant = CompanyAssistantRuntime(CompanyAssistantRuntimeDeps(
             answer_engine=planner, provider_ready=lambda: True, get_s3_client=Mock(),
-            read_agent=ReadAgent(planner, logging.getLogger(__name__)), freeform_routes=(self.runtime.route,),
+            read_agent=ReadAgent(planner, logging.getLogger(__name__), composer=Mock()), freeform_routes=(self.runtime.route,),
         ))
         with (
             patch.object(company_settings, "AGENT_ENABLED", True),

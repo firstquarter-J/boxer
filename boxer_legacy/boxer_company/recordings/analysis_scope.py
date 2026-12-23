@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 from datetime import date
 from typing import Any, Literal
@@ -36,10 +37,11 @@ from boxer_company.integrations.box_db import (
     _lookup_device_contexts_by_hospital_room,
 )
 from boxer_company.recordings.context import RequestScopedRecordingsContext
-from boxer_company.recordings.failure_analysis import _extract_session_selector
+from boxer_company.recordings.failure_analysis import SESSION_CHOICE_LIMIT
 from boxer_company.recordings.query_dates import (
     _VAGUE_RECENCY,
     _DateCandidate,
+    log_date_candidate,
     recording_count_dates,
 )
 
@@ -169,6 +171,40 @@ def resolve_daily_log_targets(
     return DailyLogTargets("recordings", devices, context)
 
 
+# 조회 의도는 이미 스킬로 정해졌다. 여기서는 선택할 세션 번호만 검증한다.
+_SESSION_CONDITION = re.compile(
+    r"(?:세션|session)\s*[#+-]?\s*\d|(?:\d+\s*번(?:째)?|첫(?:\s*번째)?|마지막|최신)\s*세션", re.IGNORECASE
+)
+_SESSION_NUMBER = re.compile(
+    r"(?:세션|session)\s*#?\s*([1-9]\d*)|(?<!\d)([1-9]\d*)\s*번(?:째)?\s*세션", re.IGNORECASE
+)
+
+
+def _session_number(question: str, scope: AssistantRequestScope, barcode: str, day: date | None) -> int | None:
+    """번호 선택에는 현재 원문의 바코드 하나와 조회일 하루가 모두 필요하다."""
+    text = _clean_message(question)
+    dates = log_date_candidate(text, _current_local_date())
+    if (
+        not day or dates.target_date != day or dates.ambiguous or dates.end_date or not dates.text
+        or _barcodes(text) != (barcode,)
+    ):
+        return None
+    # 날짜, 바코드와 검증한 위치 이외의 숫자가 남으면 '세션 1, 2'처럼 단일 번호가 아니다.
+    text = text.replace(barcode, " ", 1).replace(dates.text, " ", 1)
+    if scope.device_name:
+        text = re.sub(re.escape(scope.device_name), " ", text, count=1, flags=re.IGNORECASE)
+    elif scope.hospital_name and scope.room_name:
+        text = remove_command_location(text, scope.hospital_name, scope.room_name)
+    match = _SESSION_NUMBER.search(text)
+    if not match:
+        return None
+    rest = text[:match.start()] + " " + text[match.end():]
+    if re.search(r"\d|세션|session", rest, re.IGNORECASE):
+        return None
+    index = int(match[1] or match[2])
+    return index if index <= SESSION_CHOICE_LIMIT else None
+
+
 @dataclass(frozen=True, slots=True)
 class InterpretedAnalysisScope:
     """서버가 허용한 분석 스킬 이름과 원문에서 검증한 바코드, 선택적인 하루를 전달한다."""
@@ -184,7 +220,8 @@ class InterpretedAnalysisScope:
         *,
         route: str,
         live_enrichment_enabled: bool,
-    ) -> CompanyAssistantRequest | CompanyAssistantResult:
+    ) -> tuple[CompanyAssistantRequest, int | None] | CompanyAssistantResult:
+        """검증한 요청과 현재 발화의 세션 번호만 돌려준다. 범위가 모호하면 조회 전에 중단한다."""
         # 지정 위치 분석도 DB와 저장 로그만 쓴다. 실시간 보강과 중복 대상은 거부한다.
         if live_enrichment_enabled or not self.barcode or self.barcode != scope.barcode:
             return build_message_result(
@@ -205,16 +242,27 @@ class InterpretedAnalysisScope:
                 route=route, outcome="needs_input", fallback_reason="unsupported_analysis_filter",
                 body="위치를 지정하려면 바코드와 날짜 하루, 장비명 또는 병원명과 병실명을 알려줘.",
             )
-        if _extract_session_selector(request.question) is not None or _VAGUE_RECENCY.search(request.question):
-            # 누락된 조건으로 여러 장비나 세션을 조회하기 전에 지원 범위를 안내한다.
+        if _VAGUE_RECENCY.search(request.question):
             return build_message_result(
-                route=route,
-                outcome="needs_input",
-                body="분석할 바코드 하나와 날짜 하루를 알려줘. 병원, 장비, 세션 조건은 빼줘.",
-                fallback_reason="unsupported_analysis_filter",
+                route=route, outcome="needs_input", fallback_reason="unsupported_analysis_filter",
+                body="분석할 바코드 하나와 날짜 하루를 알려줘.",
             )
+        index = None
+        if _SESSION_CONDITION.search(request.question):
+            # 로그 조회는 세션 조건을 지원하지 않는다. 조건을 버리고 전체 로그를 조회하지 않는다.
+            if self.skill != "recording_failure_analysis" or route != self.skill:
+                return build_message_result(
+                    route=route, outcome="needs_input", fallback_reason="unsupported_analysis_filter",
+                    body="로그 조회는 세션 번호를 빼고 바코드 하나와 날짜 하루를 알려줘.",
+                )
+            index = _session_number(request.question, scope, self.barcode, self.target_date)
+            if index is None:
+                return build_message_result(
+                    route=route, outcome="needs_input", fallback_reason="unsupported_analysis_filter",
+                    body="이번 질문에 바코드 하나, 날짜 하루와 목록에 표시된 세션 번호 하나를 함께 적어줘.",
+                )
         # 다른 발화나 전송 메타데이터로 장비, 일자, 세션 선택을 덮어쓰지 않는다.
-        return replace(request, metadata={"barcode": self.barcode}, context_entries=())
+        return replace(request, metadata={"barcode": self.barcode}, context_entries=()), index
 
     def log_date(self) -> tuple[str, bool]:
         # 날짜가 없으면 지정일 조회 대신 기존의 탐색 일수 제한을 적용한다.

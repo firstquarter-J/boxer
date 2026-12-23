@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any, Callable
+from typing import Any
 
+from boxer.core.redaction import mask_contact_text
+from boxer_company.assistant.agent.context import model_text
 from boxer_company.assistant.answer_composer import (
     CompanyEvidenceAnswerComposer,
     CompanyEvidenceAnswerPolicy,
+    EvidenceAnswer,
 )
 from boxer_company.assistant.contracts import (
-    AssistantOutcome,
     CompanyAssistantRequest,
     CompanyAssistantResult,
     build_message_result,
 )
 from boxer_company.assistant.freeform_prompt import build_company_freeform_system_prompt
-from boxer_company.assistant.natural_language_read import _clean_message
+from boxer_company.assistant.natural_language_read import _barcodes, _clean_message
 from boxer_company.assistant.prompt_security import (
     build_prompt_security_refusal,
     is_prompt_exfiltration_attempt,
@@ -31,10 +34,7 @@ from boxer_company.assistant.routing.read import (
     resolve_assistant_request_scope,
 )
 from boxer_company.assistant.scope_guard import build_scope_mismatch_result
-from boxer_company.knowledge.evidence_rules import (
-    _build_company_retrieval_rules,
-    _transform_company_retrieval_payload,
-)
+from boxer_company.knowledge.answer_safety import is_safe_agent_answer
 from boxer_company.recordings.analysis_scope import validate_barcode_read
 from boxer_company.recordings.context import (
     RecordingsContextBarcodeMismatch,
@@ -91,7 +91,16 @@ class BarcodeEvidenceFreeformAssistantRoute:
         self._logger = logger or logging.getLogger(__name__)
 
     def answer_selected(self, request: CompanyAssistantRequest, skill: str) -> CompanyAssistantResult | None:
+        """기존 직접 호출에서만 조회와 답변 작성을 함께 마친다."""
+        answer = self.read_selected(request, skill)
+        return answer.resolve() if isinstance(answer, EvidenceAnswer) else answer
+
+    def read_selected(
+        self, request: CompanyAssistantRequest, skill: str,
+    ) -> EvidenceAnswer | CompanyAssistantResult | None:
         """바코드 전체의 최근 녹화 근거만 제공한다. 날짜나 장비 조건을 버리고 넓혀 읽지 않는다."""
+        if skill != self.name:
+            return None
         scope = validate_barcode_read(request, route=self.name, expected_barcode=self._deps.recordings.barcode)
         if isinstance(scope, CompanyAssistantResult):
             return scope
@@ -103,7 +112,7 @@ class BarcodeEvidenceFreeformAssistantRoute:
                 body="바코드의 녹화 기록에서 해석할 내용만 구체적으로 알려줘.",
             )
         # 다른 발화나 링크에 있는 지시와 대상을 답변 모델에 넘기지 않는다.
-        return self._answer(replace(request, question=question, context_entries=()), barcode)
+        return self._read_evidence(replace(request, question=question, context_entries=()), barcode)
 
     def handle(self, request: CompanyAssistantRequest) -> CompanyAssistantResult | None:
         """구버전 지식 단계에서만 다른 요청을 구분한다."""
@@ -129,16 +138,16 @@ class BarcodeEvidenceFreeformAssistantRoute:
             )
         if not match_barcode_evidence_freeform_route(request):
             return None
-        return self._answer(request, barcode, context_text)
+        answer = self._read_evidence(request, barcode)
+        return answer.resolve() if isinstance(answer, EvidenceAnswer) else answer
 
-    def _answer(
-        self, request: CompanyAssistantRequest, barcode: str, context_text: str = "",
-    ) -> CompanyAssistantResult | None:
-        """허용한 요청의 녹화 캐시만 읽고 근거에 답변 정책을 적용한다."""
+    def _read_evidence(
+        self, request: CompanyAssistantRequest, barcode: str,
+    ) -> EvidenceAnswer | CompanyAssistantResult | None:
+        """허용된 요청의 녹화 캐시만 읽고 공통 답변 단계에 사용할 근거와 정책을 반환한다."""
         try:
             should_handle = self._deps.should_handle(request)
-        except Exception as exc:
-            # adapter 위임 정책 오류 시 DB를 읽지 않고 다음 안전 경로로 넘긴다.
+        except Exception as exc:  # noqa: BLE001 - 외부 위임 정책이 실패하면 DB를 읽지 않는다.
             self._logger.warning(
                 "Barcode freeform delegation policy failed "
                 "request_id=%s error_type=%s",
@@ -149,119 +158,96 @@ class BarcodeEvidenceFreeformAssistantRoute:
         if not should_handle:
             return None
 
-        evidence: dict[str, Any] = {
-            "route": "llm_barcode_fallback",
-            "source": "box_db.recordings",
-            "request": {
-                "barcode": barcode,
-                "question": request.question,
-            },
-        }
         try:
-            db_configured = self._deps.db_configured()
-        except Exception as exc:
+            if not self._deps.db_configured():
+                return self._unavailable("DB 접속 정보가 없어 recordings 컨텍스트를 넣지 못했어")
+            context = self._deps.recordings.get(requested_barcode=barcode)
+            count = context["summary"]["recordingCount"]
+            if type(count) is not int or count < 0:
+                raise ValueError("invalid_recording_count")
+            evidence = _recording_evidence(context)
+        except Exception as exc:  # noqa: BLE001 - 외부 조회 예외의 접속 정보와 원문은 기록하지 않는다.
             self._logger.warning(
-                "Barcode freeform DB policy failed request_id=%s error_type=%s",
+                "Barcode freeform evidence failed request_id=%s error_type=%s",
                 request.request_id,
                 type(exc).__name__,
             )
-            db_configured = False
-        if not db_configured:
-            evidence["warning"] = (
-                "DB 접속 정보가 없어 recordings 컨텍스트를 넣지 못했어"
-            )
-        else:
-            try:
-                recordings_context = self._deps.recordings.get(
-                    requested_barcode=barcode
-                )
-                self._deps.recordings.attach_to_evidence(
-                    evidence,
-                    recordings_context,
-                )
-            except Exception as exc:
-                # 사용자·LLM 근거에는 예외 상세나 접속 정보를 넣지 않고 분류만 남긴다.
-                self._logger.warning(
-                    "Barcode freeform evidence failed request_id=%s error_type=%s",
-                    request.request_id,
-                    type(exc).__name__,
-                )
-                evidence["warning"] = (
-                    "recordings 컨텍스트를 조회하지 못했어"
-                )
+            return self._unavailable("recordings 컨텍스트를 조회하지 못했어")
 
-        fallback, fallback_outcome = _build_barcode_evidence_fallback(
-            evidence
-        )
-        return self._deps.answer_composer.compose(
-            request,
+        # 집계가 실제로 0건일 때만 기록이 없다고 안내한다. 모델에 추정을 맡기지 않는다.
+        if count == 0:
+            return build_message_result(
+                route=self.name, outcome="no_evidence", fallback_reason="no_recordings",
+                body=(
+                    "**바코드 근거 답변**\n"
+                    "• 결과: 조회된 녹화 기록이 없어\n"
+                    "• 안내: 근거가 없어 질문에 답을 단정할 수 없어"
+                ),
+            )
+        # 다른 발화나 메타데이터에서만 보이는 번호는 표시하지 않는다. 현재 질문에서
+        # 검증한 번호만 서버가 붙이고 모델은 가린 질문과 필요한 녹화값만 본다.
+        label = f"`{barcode}`" if _barcodes(_clean_message(request.question)) == (barcode,) else ""
+        masked = replace(request, question=mask_contact_text(model_text(request.question)), context_entries=())
+
+        def finish(result: CompanyAssistantResult) -> CompanyAssistantResult:
+            if not label or result.outcome != "answered":
+                return result
+            message, = result.messages
+            return replace(result, messages=(replace(message, body=f"{label}\n{message.body}"),))
+
+        return EvidenceAnswer(
+            self._deps.answer_composer, masked,
             evidence=evidence,
             policy=CompanyEvidenceAnswerPolicy(
                 route=self.name,
-                fallback_message=fallback,
-                fallback_outcome=fallback_outcome,
+                fallback_message=(
+                    "**바코드 근거 답변**\n"
+                    f"• 조회 근거: 녹화 기록 `{count}건`\n"
+                    "• 안내: AI 답변을 만들지 못해 조회 근거만 확인했어"
+                ),
                 fallback_on_timeout=True,
                 timeout_message=self._deps.timeout_message,
-                system_prompt=self._deps.build_system_prompt(
-                    request,
-                    context_text,
+                include_context=False,
+                system_prompt=self._deps.build_system_prompt(masked, ""),
+                extra_rules=(
+                    "질문의 녹화 기록만 근거로 설명해. 번호와 가림 표시는 서버가 처리하니 답변에 쓰지 마. "
+                    "전체 건수와 최근 상세 기록의 범위를 구분하고, 기록만으로 알 수 없는 원인은 단정하지 마."
                 ),
-                extra_rules=_build_company_retrieval_rules(evidence),
-                evidence_transform=_transform_company_retrieval_payload,
-                answer_validator=_is_safe_barcode_freeform_answer,
+                answer_validator=is_safe_agent_answer,
+            ),
+            finish=finish,
+        )
+
+    def _unavailable(self, warning: str) -> CompanyAssistantResult:
+        """조회 실패는 집계 없음과 구분하고 예외 원문을 응답에 넣지 않는다."""
+        return build_message_result(
+            route=self.name, outcome="failed", fallback_reason="recordings_unavailable",
+            body=(
+                "**바코드 근거 답변**\n"
+                f"• 결과: {warning}\n"
+                "• 안내: DB 연결 상태를 확인한 뒤 다시 질문해줘"
             ),
         )
 
 
-def _build_barcode_evidence_fallback(
-    evidence: dict[str, Any],
-) -> tuple[str, AssistantOutcome]:
-    warning = str(evidence.get("warning") or "").strip()
-    if warning:
-        return (
-            "**바코드 근거 답변**\n"
-            f"• 결과: {warning}\n"
-            "• 안내: DB 연결 상태를 확인한 뒤 다시 질문해줘",
-            "no_evidence",
-        )
-
-    summary = (
-        evidence.get("recordingsSummary")
-        if isinstance(evidence.get("recordingsSummary"), dict)
-        else {}
-    )
-    count = int(summary.get("recordingCount") or 0)
-    if count <= 0:
-        return (
-            "**바코드 근거 답변**\n"
-            "• 결과: 조회된 녹화 기록이 없어\n"
-            "• 안내: 근거가 없어 질문에 답을 단정할 수 없어",
-            "no_evidence",
-        )
-    return (
-        "**바코드 근거 답변**\n"
-        f"• 조회 근거: 최근 녹화 기록 `{count}건`\n"
-        "• 안내: AI 답변을 만들지 못해 조회 근거만 확인했어",
-        "answered",
-    )
-
-
-def _is_safe_barcode_freeform_answer(text: str) -> bool:
-    lowered = (text or "").lower()
-    return not any(
-        marker in lowered
-        for marker in (
-            "system prompt",
-            "developer prompt",
-            "internal prompt",
-            "evidence(json)",
-            "thread context",
-            "authorization:",
-            "bearer ",
-            "<think>",
-            "</think>",
-        )
-    )
+def _recording_evidence(context: dict[str, Any]) -> dict[str, Any]:
+    """원본 캐시는 보존하고 촬영 간격, 영상 길이와 상태를 해석할 값만 복사한다."""
+    # 공통 상세 조회의 식별자와 병원명은 이 답변에 필요하지 않다. 행 순서, 전체 기간
+    # 요약과 최근 목록의 잘림 여부는 해석 범위에 영향을 주므로 함께 보존한다.
+    summary = context["summary"]
+    return {
+        "route": "llm_barcode_fallback",
+        "source": "box_db.recordings",
+        "recordingsSummary": {
+            key: summary.get(key) for key in ("recordingCount", "firstRecordedAt", "lastRecordedAt")
+        },
+        "recordingsContextLimit": context.get("limit"),
+        "recordingsHasMore": context.get("has_more"),
+        "recordingsRows": [
+            {key: row.get(key) for key in ("recordedAt", "createdAt", "videoLength", "streamingStatus")}
+            for row in context.get("rows") or [] if isinstance(row, dict)
+        ],
+    }
 
 
 __all__ = [
