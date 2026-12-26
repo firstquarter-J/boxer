@@ -3,12 +3,28 @@ import type { Model } from '../../agent/model.js'
 import { run } from '../../agent/run.js'
 import type { Caller, Config } from '../../config.js'
 import type { loadProducts } from '../../knowledge/products.js'
+import type { createSearch, DocumentAccess } from '../../knowledge/search.js'
 import type { Skill } from '../../skills/contract.js'
 import { createExecution, type Evidence, type OnExecution, within } from '../execute-skill.js'
 import { type Answer, answerSchema, canDeliver, type Question, questionSchema } from './questions.schema.js'
 
 type Request = { authorization?: string; country?: string | string[]; body: unknown }
 type Result = Answer | 400 | 401 | 403 | 409 | 429
+
+/** 모델이 설명을 작성하는 동안 또는 재전송 전에 원본 접근이 달라졌다면 이전 답변을 폐기한다. */
+async function checkedAnswer(result: Answer, documents: DocumentAccess | undefined, signal: AbortSignal) {
+  if (!documents) return result
+  try {
+    if (await within(signal, Promise.resolve(documents.revalidate(signal)))) return result
+  } catch {
+    // 접근 여부를 확인할 수 없는 경우에도 보호된 문서를 그대로 전달하지 않는다.
+  }
+  return {
+    request_id: result.request_id,
+    message: '문서의 최신 상태나 접근 권한을 확인할 수 없어.',
+    data: null,
+  }
+}
 
 function digest(value: string) {
   return createHash('sha256').update(value).digest()
@@ -32,13 +48,16 @@ export function createQuestionsService(
   config: Config,
   model: Model,
   skills: Map<string, Skill>,
-  knowledge: Awaited<ReturnType<typeof loadProducts>>,
+  knowledge: Awaited<ReturnType<typeof loadProducts>> & { forSections?: ReturnType<typeof createSearch> },
   onExecution?: OnExecution,
 ) {
   const credentials = config.callers.map((caller) => ({ caller, hash: digest(caller.token) }))
-  const recent = new Map<string, { fingerprint: Buffer; result: Promise<Answer>; expires: number }>()
+  const recent = new Map<
+    string,
+    { fingerprint: Buffer; result: Promise<Answer>; expires: number; documents?: DocumentAccess }
+  >()
 
-  async function ask(caller: Caller, question: Question, requestedAt: number) {
+  async function ask(caller: Caller, question: Question, requestedAt: number, documents?: DocumentAccess) {
     const { message, context, request_id } = question
     const signal = AbortSignal.timeout(config.limits.requestMs)
     const execution = createExecution(
@@ -48,6 +67,7 @@ export function createQuestionsService(
       // 모델 호출 중 자정이 지나도 상대 날짜는 요청을 접수한 시점으로 고정한다.
       {
         knowledge: knowledge.forProducts(caller.products),
+        searchDocuments: documents?.search,
         requestedAt,
         timeZone: config.timeZone,
         signal,
@@ -72,7 +92,7 @@ export function createQuestionsService(
       }
       if (!canDeliver(result.content, evidence.verified, evidence.dates))
         return answer(request_id, '답변의 근거를 확인할 수 없어.', evidence)
-      return answer(request_id, result.content, evidence)
+      return checkedAnswer(answer(request_id, result.content, evidence), documents, signal)
     } catch {
       const reason = signal.aborted ? '처리 시간이 지나 답변을 확인하지 못했어.' : '답변을 생성하지 못했어.'
       return answer(request_id, reason, evidence)
@@ -108,11 +128,19 @@ export function createQuestionsService(
     const cached = recent.get(key)
     if (cached) {
       if (!cached.fingerprint.equals(fingerprint)) return 409
-      return cached.result
+      if (!cached.documents) return cached.result
+      return checkedAnswer(
+        await cached.result,
+        cached.documents,
+        AbortSignal.timeout(config.limits.requestMs),
+      )
     }
     if (recent.size >= 1024) return 429
-    const result = ask(caller, parsed.data, now)
-    recent.set(key, { fingerprint, result, expires: now + config.limits.requestMs * 2 })
+    const documents = caller.knowledgeSections?.length
+      ? knowledge.forSections?.(caller.knowledgeSections)
+      : undefined
+    const result = ask(caller, parsed.data, now, documents)
+    recent.set(key, { fingerprint, result, expires: now + config.limits.requestMs * 2, documents })
     return result
   }
 }

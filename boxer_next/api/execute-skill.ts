@@ -73,6 +73,8 @@ export function createExecution(
   const permissions = new Set(caller.permissions)
   if (context.knowledge.hasProducts) permissions.add('knowledge.products.read')
   else permissions.delete('knowledge.products.read')
+  if (context.searchDocuments) permissions.add('knowledge.documents.read')
+  else permissions.delete('knowledge.documents.read')
   function allowed({ definition }: Skill) {
     return (
       definition.mode === 'agent' &&

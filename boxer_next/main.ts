@@ -5,7 +5,11 @@ import { registerQuestions } from './api/questions/questions.controller.js'
 import { createQuestionsService } from './api/questions/questions.service.js'
 import { type Config, readConfig, readModelKey } from './config.js'
 import { createAnthropicModel } from './integrations/llm/anthropic.js'
+import { createNotion } from './integrations/notion/client.js'
 import { loadProducts } from './knowledge/products.js'
+import { createSearch } from './knowledge/search.js'
+import { openStore } from './knowledge/store.js'
+import { scheduleSync } from './knowledge/sync.js'
 import { discoverSkills } from './skills/registry.js'
 
 /** 서버 시작 시 배포된 스킬과 문서를 읽고 질문 처리에 필요한 의존성만 연결한다. */
@@ -16,7 +20,22 @@ export async function createApp(config: Config, model: Model, onExecution?: OnEx
   ])
   const app = Fastify({ bodyLimit: 32 * 1024 })
   try {
-    registerQuestions(app, createQuestionsService(config, model, skills, products, onExecution))
+    let forSections: ReturnType<typeof createSearch> | undefined
+    if (config.documents) {
+      const settings = config.documents
+      const source = createNotion(settings.token, settings.root)
+      const store = openStore(settings.path)
+      forSections = createSearch(store, source, settings.root)
+      const stop = scheduleSync(store, source, settings)
+      app.addHook('onClose', async () => {
+        await stop()
+        store.close()
+      })
+    }
+    registerQuestions(
+      app,
+      createQuestionsService(config, model, skills, { ...products, forSections }, onExecution),
+    )
     return app
   } catch (error) {
     await app.close()

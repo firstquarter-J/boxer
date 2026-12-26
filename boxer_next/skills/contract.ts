@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import type { ProductAccess } from '../knowledge/products.js'
+import type { SearchDocuments } from '../knowledge/search.js'
 
 /** 대상 미확정과 권한 거절은 업무를 실행하기 전의 판정이다. */
 export type Resolution<T> =
@@ -16,6 +17,7 @@ export type SkillResult<T> = {
 
 export type ExecutionContext = {
   knowledge: ProductAccess
+  searchDocuments?: SearchDocuments
   requestedAt?: number
   timeZone?: string
   signal: AbortSignal
