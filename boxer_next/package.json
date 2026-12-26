@@ -11,7 +11,8 @@
     "build": "tsc",
     "knowledge:sync": "npm run build && node --env-file-if-exists=.env dist/knowledge/sync.js",
     "start": "node --env-file-if-exists=.env dist/main.js",
-    "test": "npm run build && node --test dist/tests/*.test.js"
+    "test": "npm run build && node --test dist/tests/*.test.js",
+    "test:live": "npm run build && node --env-file-if-exists=.env dist/tests/live.js"
   },
   "dependencies": {
     "fastify": "5.12.10",
