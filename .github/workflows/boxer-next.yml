@@ -1,0 +1,39 @@
+name: Boxer Next
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  open-source:
+    name: Open Source Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: boxer_next/.node-version
+          package-manager-cache: false
+
+      - name: Build and test public files only
+        working-directory: boxer_next
+        run: |
+          # 회사 스킬이나 설정에 의존하면 실패하도록 공개 대상만 빈 디렉터리에 복사한다.
+          public_root="$(mktemp -d "$RUNNER_TEMP/boxer-next.XXXXXX")"
+          rsync --recursive --relative --exclude='.env*' \
+            .node-version package.json package-lock.json tsconfig.json biome.json \
+            main.ts config.ts api/ agent/ skills/contract.ts skills/registry.ts \
+            skills/common/ knowledge/ integrations/llm/ integrations/notion/ \
+            tests/open-source.test.ts tests/fixtures/ "$public_root/"
+          cd "$public_root"
+          # 회사 전용 선택 의존성만 제외한다. 컴파일러와 린터의 플랫폼 바이너리는 필요하다.
+          npm pkg delete optionalDependencies
+          npm ci
+          test ! -d node_modules/mysql2 && test ! -d node_modules/aws-ssl-profiles
+          npm run check
+          npm run build
+          node --test dist/tests/open-source.test.js
