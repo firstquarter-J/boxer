@@ -10,6 +10,7 @@ const callerSchema = z.strictObject({
   conversation: id,
   permissions: z.array(id),
   products: z.array(id),
+  knowledgeSections: z.array(id).optional(),
 })
 export type Caller = z.infer<typeof callerSchema>
 export type Limits = { requestMs: number; skillMs: number; maxRounds: number; maxExecutions: number }
@@ -20,6 +21,37 @@ export type Config = {
   enabled: string[]
   callers: Caller[]
   limits: Limits
+  documents?: DocumentConfig
+}
+
+export type DocumentConfig = {
+  root: string
+  token: string
+  sections: string[]
+  path: string
+}
+
+/** 회사 배포에서만 명시한 루트를 읽는다. 개인 노션이나 기존 전사 검색 루트는 사용하지 않는다. */
+function readDocuments(env: NodeJS.ProcessEnv, country: string, callers: Caller[]): DocumentConfig {
+  const root = env.BOXER_KNOWLEDGE_ROOT_PAGE_ID?.trim().replaceAll('-', '').toLowerCase()
+  const token = env.NOTION_TOKEN_COMPANY?.trim()
+  if (!root || !/^[a-f0-9]{32}$/.test(root) || !token)
+    throw new Error('회사 지식보관소 설정 누락 또는 오류')
+  // 배포 전체의 수집 범위는 질문 권한이 있는 호출자들의 허용 섹션 합집합이다.
+  const sections = [
+    ...new Set(
+      callers
+        .filter((c) => c.permissions.includes('assistant.turn.read'))
+        .flatMap((c) => c.knowledgeSections ?? []),
+    ),
+  ].sort()
+  if (!sections.length) throw new Error('접근 가능한 문서 섹션 누락')
+  return {
+    root,
+    token,
+    sections,
+    path: join(import.meta.dirname, '..', 'data', country, 'knowledge.sqlite'),
+  }
 }
 
 /** 인증 정보는 검증 오류에 포함하지 않는다. 배포 유형이 불분명하면 외부 연결 전에 중단한다. */
@@ -70,6 +102,7 @@ export function readConfig(env: NodeJS.ProcessEnv): Config {
     limits,
     country,
     timeZone: zone,
+    documents: enabled.includes('knowledge_search') ? readDocuments(env, country, callers) : undefined,
     productDirectory: join(import.meta.dirname, '..', 'company', country, 'products'),
   }
 }

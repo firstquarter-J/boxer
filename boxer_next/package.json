@@ -9,6 +9,7 @@
   "scripts": {
     "check": "biome check . && tsc --noEmit",
     "build": "tsc",
+    "knowledge:sync": "npm run build && node --env-file-if-exists=.env dist/knowledge/sync.js",
     "start": "node --env-file-if-exists=.env dist/main.js",
     "test": "npm run build && node --test dist/tests/*.test.js"
   },
