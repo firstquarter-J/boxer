@@ -17,11 +17,51 @@ export type Limits = { requestMs: number; skillMs: number; maxRounds: number; ma
 export type Config = {
   country?: 'kr' | 'us'
   timeZone?: string
+  database?: DatabaseConfig
   productDirectory: string
   enabled: string[]
   callers: Caller[]
   limits: Limits
   documents?: DocumentConfig
+}
+
+export type DatabaseConfig = {
+  host: string
+  port: number
+  user: string
+  password: string
+  database: string
+}
+
+/** 기존 운영 DB_* 설정을 상속하지 않는다. 테스트용 주소 또는 배포 국가의 읽기 복제본만 받는다. */
+function readDatabase(env: NodeJS.ProcessEnv): DatabaseConfig | undefined {
+  const host = env.BOXER_NEXT_DB_HOST?.trim().toLowerCase()
+  if (!host) return undefined
+  const port = Number(env.BOXER_NEXT_DB_PORT ?? 3306)
+  const user = env.BOXER_NEXT_DB_USER?.trim() ?? ''
+  const password = env.BOXER_NEXT_DB_PASSWORD ?? ''
+  const database = env.BOXER_NEXT_DB_NAME?.trim() ?? ''
+  return { host, port, user, password, database }
+}
+
+/** DB를 요구하는 스킬이 활성화된 서버만 외부 연결 전에 국가와 조회 설정을 확인한다. */
+export function validateDatabase(
+  { host, port, user, password, database }: DatabaseConfig,
+  country: 'kr' | 'us',
+) {
+  const region = country === 'kr' ? 'ap-northeast-2' : 'us-east-1'
+  const reader = /^[a-z0-9-]+\.cluster-ro-[a-z0-9]+\.[a-z0-9-]+\.rds\.amazonaws\.com$/.test(host)
+  if (
+    (host !== '127.0.0.1' && !(reader && host.endsWith(`.${region}.rds.amazonaws.com`))) ||
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535 ||
+    !user ||
+    !password ||
+    !database
+  ) {
+    throw new Error('회사 조회 DB 설정 오류')
+  }
 }
 
 export type DocumentConfig = {
@@ -102,6 +142,7 @@ export function readConfig(env: NodeJS.ProcessEnv): Config {
     limits,
     country,
     timeZone: zone,
+    database: readDatabase(env),
     documents: enabled.includes('knowledge_search') ? readDocuments(env, country, callers) : undefined,
     productDirectory: join(import.meta.dirname, '..', 'company', country, 'products'),
   }
